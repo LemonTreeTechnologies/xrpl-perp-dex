@@ -20,6 +20,7 @@ mod enclave_ready;
 mod http_helpers;
 mod leader_gate; // O-H3 — validator leader-gate provenance decision (extracted + unit-tested)
 mod log_client; // client for the enclave's replicated-log routes
+mod log_entry; // canonical encoding of the trading entries (PLACE/CANCEL with inline owner authority, FILL)
 mod log_follower; // applies the replicated log in seq order; persists before APPLIED; alarms and halts
 mod log_node; // runs the log on a node: startup refusal, watcher, follower loop, status
 mod log_store; // durable per-node store of replicated-log records
@@ -70,6 +71,7 @@ mod tx_shamap; // #131 P3 — rebuild a ledger's tx SHAMap + read inclusion path
 #[cfg(test)]
 mod tx_shamap_vector; // real ledger 20808565, golden vector for the rebuild
 mod types;
+mod unl_e2; // the E2 (UNL_POLICY) log entry's auth blob: XCLK proof framing + the enclave's window pre-checks
 mod unl_policy; // AC-BASE-2″ §6 — UNL policy ceremony (quorum + freshness anchor)
 mod unl_refresh;
 mod upgrade_corpus;
