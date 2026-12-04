@@ -25,6 +25,7 @@ mod log_entry; // canonical encoding of the trading entries (PLACE/CANCEL with i
 mod log_follower; // applies the replicated log in seq order; persists before APPLIED; alarms and halts
 mod log_genesis; // inc 11 / 10d-1 S2: the genesis descriptor, its owner signature, and seeding one node
 mod log_node; // runs the log on a node: startup refusal, watcher, follower loop, status
+mod log_producer; // 10d-1c: the leader's batch producer (host matcher; the enclave re-derives it)
 mod log_rejoin; // 10d-1 S0/S1: the start decision and the D11.3 rejoin after every start
 mod log_store; // durable per-node store of replicated-log records
 mod log_sync; // the XRPL sync gate: server_state, peers, validated-ledger age vs the measured close rate
