@@ -509,6 +509,11 @@ pub async fn run_follower(
     if let Ok(h) = p.enclave.head().await {
         el.on_head(&h, p.health);
     }
+    // The XRPL sync check runs IN FLIGHT beside the loop, never inside an arm: a slow XRPL node must not
+    // delay the election arm (a leader's beats) by its timeout.
+    let mut xrpl_check: Option<
+        std::pin::Pin<Box<dyn std::future::Future<Output = Result<ServerInfo>> + Send + '_>>,
+    > = None;
     let mut elect_tick = tokio::time::interval(Duration::from_millis(200));
     elect_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
@@ -574,7 +579,13 @@ pub async fn run_follower(
                     }
                     p.health.record(&mut f, None, None, views.hold());
                 }
-                let verdict = match p.xrpl.server_info().await {
+                if xrpl_check.is_none() {
+                    xrpl_check = Some(p.xrpl.server_info());
+                }
+            }
+            r = async { xrpl_check.as_mut().expect("guarded").await }, if xrpl_check.is_some() => {
+                xrpl_check = None;
+                let verdict = match r {
                     Ok(si) => {
                         let v = gate.evaluate(&si, Instant::now());
                         let st = gate.status(&si, &v);
@@ -983,11 +994,19 @@ mod tests {
         }
     }
 
-    struct FixedXrpl(ServerInfo);
+    /// The local XRPL node: a fixed answer, after `delay` (a slow node).
+    struct FixedXrpl(ServerInfo, Duration);
+
+    impl From<ServerInfo> for FixedXrpl {
+        fn from(s: ServerInfo) -> Self {
+            Self(s, Duration::ZERO)
+        }
+    }
 
     #[async_trait]
     impl XrplSource for FixedXrpl {
         async fn server_info(&self) -> Result<ServerInfo> {
+            tokio::time::sleep(self.1).await;
             Ok(self.0.clone())
         }
     }
@@ -1028,7 +1047,7 @@ mod tests {
         election: Option<ElectionSetup>,
         code: i64,
         tick: Duration,
-        xrpl: ServerInfo,
+        xrpl: impl Into<FixedXrpl>,
         stages: Vec<(Vec<LogInbound>, Until)>,
         me: PeerId,
         members: Vec<PeerId>,
@@ -1047,7 +1066,7 @@ mod tests {
             seq: Mutex::new(0),
         };
         let net = Serves::default();
-        let x = FixedXrpl(xrpl);
+        let x: FixedXrpl = xrpl.into();
         let rj = NoRejoin {
             fork: rejoin == Rj::Fork,
             short: rejoin == Rj::Short,
@@ -1253,6 +1272,49 @@ mod tests {
                 .iter()
                 .any(|g| matches!(g, crate::log_wire::LogGossip::ElectVote { .. })));
         }
+    }
+
+    /// A slow XRPL node does not slow the election: the sync check runs beside the loop, so the election
+    /// keeps its own cadence (here: re-standing every 300 ms) while each check takes 1.5 s.
+    #[tokio::test]
+    async fn a_slow_xrpl_node_does_not_block_the_election() {
+        let me = PeerId::random();
+        let members = vec![me, PeerId::random(), PeerId::random()];
+        let d = tempfile::tempdir().unwrap();
+        let mut cfg = crate::log_election::ElectionCfg::new(me, members.clone(), 0);
+        cfg.timeout = Duration::from_millis(300);
+        cfg.jitter = Duration::ZERO;
+        let setup: ElectionSetup = (
+            cfg,
+            Box::new(crate::log_election::FileTermStore::new(
+                d.path().join("t.term"),
+            )),
+        );
+        let t0 = Instant::now();
+        let (_, published) = run_stages_with(
+            Rj::Ok,
+            Some(setup),
+            0,
+            Duration::from_millis(50),
+            FixedXrpl(synced(), Duration::from_millis(1500)),
+            vec![(
+                vec![],
+                Box::new(move |_: &LogStatus| t0.elapsed() > Duration::from_millis(4000)),
+            )],
+            me,
+            members,
+        )
+        .await;
+        let votes = published
+            .iter()
+            .filter(|g| matches!(g, crate::log_wire::LogGossip::ElectVote { .. }))
+            .count();
+        // in sync from ~1.5 s, then a pre-vote every ~300 ms: about 8 by 4 s; a loop blocked by each
+        // 1.5 s check would manage at most one per check (2)
+        assert!(
+            votes >= 5,
+            "{votes} pre-votes: the election waited on the XRPL check"
+        );
     }
 
     #[tokio::test]
