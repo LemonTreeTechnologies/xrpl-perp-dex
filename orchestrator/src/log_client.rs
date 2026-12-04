@@ -324,12 +324,34 @@ pub struct LogClient {
     client: reqwest::Client,
 }
 
+/// The error and every cause under it: reqwest's own text ("error sending request for url") names
+/// none of the reasons a request fails (refused, reset, closed, timed out), and those decide what to do.
+fn error_chain(e: &(dyn std::error::Error + 'static)) -> String {
+    let mut s = e.to_string();
+    let mut cur = e.source();
+    while let Some(c) = cur {
+        s.push_str(": ");
+        s.push_str(&c.to_string());
+        cur = c.source();
+    }
+    s
+}
+
 impl LogClient {
     /// Same loopback rule as the main enclave client: TLS checks are relaxed only for a loopback URL.
     pub fn new(base_url: &str) -> Result<Self> {
         crate::http_helpers::ensure_loopback_url(base_url)
             .context("LogClient requires a loopback enclave URL")?;
-        let client = crate::http_helpers::loopback_http_client(std::time::Duration::from_secs(30))
+        // A fresh connection per request. The enclave server closes every connection after one
+        // response (civetweb runs without keep-alive) yet does not say so on every route, so a pooled
+        // connection races that close: a read then fails and a write's outcome is unknown, which the
+        // producer must treat as a wedge. On loopback a new connection costs little; an unknown outcome
+        // costs the node.
+        let client = reqwest::Client::builder()
+            .danger_accept_invalid_certs(true)
+            .timeout(std::time::Duration::from_secs(30))
+            .pool_max_idle_per_host(0)
+            .build()
             .context("failed to build reqwest client")?;
         Ok(Self {
             base_url: base_url.trim_end_matches('/').to_string(),
@@ -341,12 +363,12 @@ impl LogClient {
         let resp = req
             .send()
             .await
-            .map_err(|e| LogError::Transport(e.to_string()))?;
+            .map_err(|e| LogError::Transport(error_chain(&e)))?;
         let status = resp.status().as_u16();
         let text = resp
             .text()
             .await
-            .map_err(|e| LogError::Transport(e.to_string()))?;
+            .map_err(|e| LogError::Transport(error_chain(&e)))?;
         if status != 200 {
             return Err(classify_failure(status, &text));
         }
@@ -808,6 +830,39 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         format!("http://{addr}/v1")
+    }
+
+    /// A server that answers one request per connection and then closes it, WITHOUT a `Connection:
+    /// close` header (the enclave server's log routes): requests in a row must all succeed, never land on
+    /// a connection the server is about to close.
+    #[tokio::test]
+    async fn requests_in_a_row_survive_a_server_that_closes_every_connection() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let (mut s, _) = listener.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let _ = s.read(&mut buf).await;
+                    let body = r#"{"status":"success","seq":3,"t_batch":9,"term":6,"chain_hash":"abababababababababababababababababababababababababababababababab","fenced":false,"on":true}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    );
+                    s.write_all(resp.as_bytes()).await.unwrap();
+                    // the close comes a moment after the answer, as it does on the real server
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                });
+            }
+        });
+        let c = LogClient::new(&format!("http://{addr}/v1")).unwrap();
+        for i in 0..5 {
+            let h = c.head().await;
+            assert!(h.is_ok(), "request {i}: {h:?}");
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
     }
 
     #[tokio::test]
