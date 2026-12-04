@@ -558,6 +558,15 @@ impl ManifestSource for VlManifests {
 /// The enclave's E1 answer: it changed the set, or changed nothing (stale/unknown masters only).
 const LOG_NOOP: i64 = -72;
 
+/// The record's signature bundle: the enclave's apply reads a QUORUM BUNDLE (version, count, entries),
+/// and commit returns this node's ONE entry (`[pk33 | u8 len | DER]`). An entry that does not parse is
+/// refused here rather than stored as a record no follower can apply.
+fn record_sig_bundle(entry: &[u8]) -> Result<Vec<u8>> {
+    let (pk, der) = crate::log_wire::parse_sig_entry(entry)
+        .map_err(|e| anyhow::anyhow!("the commit's member signature: {e:#}"))?;
+    Ok(crate::quorum_bundle::build(&[(pk.to_vec(), der)]))
+}
+
 /// What the producer needs besides the follower's parts.
 pub struct ProducerParts<'a> {
     pub enclave: &'a dyn crate::log_producer::ProducerEnclave,
@@ -1142,6 +1151,28 @@ async fn produce_tick(
                     code,
                 });
             }
+            let sig_bundle = match record_sig_bundle(&committed.sig) {
+                Ok(b) => b,
+                Err(e) => {
+                    // committed and sealed, but not as a record anyone can apply: as a store failure
+                    let why = format!("committed, but {e:#}");
+                    tracing::error!("log producer WEDGED ({why}): this node stops and resigns");
+                    f.halt_with(
+                        Alarm::ProducerWedged { seq: head.seq, why },
+                        crate::log_client::rc::PRODUCER_WEDGED,
+                    );
+                    let _ = link.ctrl.try_send(ElectCtrl::Resign);
+                    for (tx, r) in replies {
+                        let _ = tx.send(match r {
+                            Ok(_) => Reply::Failed("committed but not stored on this node".into()),
+                            Err(refusal) => refusal,
+                        });
+                    }
+                    el.push(Some(link), f);
+                    p.health.record(f, None, Some(&head), views.hold());
+                    return;
+                }
+            };
             let rec = crate::log_store::LogRecord {
                 seq: head.seq,
                 chain_hash: head.chain_hash,
@@ -1149,7 +1180,7 @@ async fn produce_tick(
                 batch: committed.batch,
                 quote_blob: blob,
                 side_blobs,
-                sig_bundle: committed.sig,
+                sig_bundle,
             };
             let out = crate::log_client::Applied {
                 share: committed.cert,
@@ -2171,6 +2202,17 @@ mod producer_loop_tests {
         /// E1: every MANIFESTS add (blob length), and the answers to give, in order (None = accept)
         e1_adds: Mutex<Vec<usize>>,
         e1_answers: Mutex<std::collections::VecDeque<Option<i64>>>,
+        /// the member signature entry commit returns (None = a well-formed one)
+        sig_entry: Option<Vec<u8>>,
+    }
+
+    /// `[pk33 | u8 len | DER]`, as the enclave's commit returns it
+    fn sig_entry() -> Vec<u8> {
+        let mut v = vec![0x02];
+        v.extend([0x11; 32]);
+        v.push(70);
+        v.extend([0x30; 70]);
+        v
     }
 
     fn e(c: i64) -> LogError {
@@ -2202,7 +2244,7 @@ mod producer_loop_tests {
             self.head.lock().unwrap().0 += 1;
             Ok(Committed {
                 batch: vec![1, 2],
-                sig: vec![7; 72],
+                sig: self.sig_entry.clone().unwrap_or_else(sig_entry),
                 cert: vec![],
                 view: [5; 32],
             })
@@ -2599,6 +2641,39 @@ mod producer_loop_tests {
         assert!(
             r.health.snapshot().halted.is_none(),
             "a stalled clock is not a halt"
+        );
+    }
+
+    /// The record carries a quorum BUNDLE (what the enclave's apply reads), spelled out byte for byte
+    /// here: version 1 and count 1 (u32 LE each), then the commit's one entry unchanged.
+    #[test]
+    fn the_record_carries_the_commit_signature_as_a_quorum_bundle() {
+        let e = sig_entry();
+        let mut want = vec![1, 0, 0, 0, 1, 0, 0, 0];
+        want.extend(&e);
+        assert_eq!(record_sig_bundle(&e).unwrap(), want);
+        assert!(
+            record_sig_bundle(&e[..40]).is_err(),
+            "a truncated entry is refused"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_commit_whose_signature_does_not_parse_is_not_stored_and_stops_the_node() {
+        let r = rig(
+            PF {
+                clock: NOW,
+                sig_entry: Some(vec![7; 72]),
+                ..Default::default()
+            },
+            true,
+            None,
+        );
+        let got = ask(&r, place()).await;
+        assert!(matches!(got, Reply::Failed(_)), "{got:?}");
+        assert_eq!(
+            r.health.snapshot().halted,
+            Some(crate::log_client::rc::PRODUCER_WEDGED)
         );
     }
 
