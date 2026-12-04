@@ -194,6 +194,19 @@ pub fn sign_unl_policy_descriptor(
     Ok((digest, sig))
 }
 
+/// Inc 11: the owner's signature over a log genesis descriptor (`log_genesis::Genesis::digest`).
+pub fn sign_log_genesis_descriptor(
+    key_pem: &str,
+    g: &crate::log_genesis::Genesis,
+    gen: &crate::mrenclave_governance::GovContext,
+    expect_gov_pub: &[u8; 32],
+) -> Result<([u8; 32], [u8; 64])> {
+    g.check_shape()?;
+    let digest = g.digest(gen);
+    let sig = sign_raw_digest_with_gov_key(key_pem, &digest, expect_gov_pub)?;
+    Ok((digest, sig))
+}
+
 /// The one place the governance key signs: derive it, REFUSE unless it is the expected baked
 /// key, then RAW ed25519 over the 32-byte digest (what `crypto_ed25519_check` verifies).
 fn sign_raw_digest_with_gov_key(

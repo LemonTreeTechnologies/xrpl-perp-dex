@@ -22,7 +22,9 @@ mod leader_gate; // O-H3 — validator leader-gate provenance decision (extracte
 mod log_client; // client for the enclave's replicated-log routes
 mod log_entry; // canonical encoding of the trading entries (PLACE/CANCEL with inline owner authority, FILL)
 mod log_follower; // applies the replicated log in seq order; persists before APPLIED; alarms and halts
+mod log_genesis; // inc 11 / 10d-1 S2: the genesis descriptor, its owner signature, and seeding one node
 mod log_node; // runs the log on a node: startup refusal, watcher, follower loop, status
+mod log_rejoin; // 10d-1 S0/S1: the start decision and the D11.3 rejoin after every start
 mod log_store; // durable per-node store of replicated-log records
 mod log_sync; // the XRPL sync gate: server_state, peers, validated-ledger age vs the measured close rate
 mod log_transport; // replicated-log fetch protocol (bounded) and log channel types
@@ -568,6 +570,67 @@ enum Command {
         expect_gov_pub: Option<String>,
     },
 
+    /// Inc 11 (owner, offline): sign the replicated log's GENESIS descriptor with the governance key.
+    /// Prints the 52-byte descriptor and the signature that every member's operator passes to
+    /// `log-genesis`. The signature binds the escrow, the enclave build (MRENCLAVE) and the roster
+    /// generation (signer-list epoch digest): it seeds nothing else.
+    SignLogGenesisDescriptor {
+        /// The governance OpenSSH private key (ed25519). A FILE, never an argv value.
+        #[arg(long)]
+        key_file: PathBuf,
+        /// The cluster escrow r-address.
+        #[arg(long)]
+        escrow: String,
+        /// The validated XRPL ledger the log's UNL section is anchored at (its freshness anchor).
+        #[arg(long)]
+        pinned_ledger_seq: u64,
+        /// The SPV quorum, num/den (at least 80%).
+        #[arg(long)]
+        quorum_num: u32,
+        #[arg(long)]
+        quorum_den: u32,
+        /// The state's price-publisher disabled mask at genesis (the enclave refuses another value).
+        #[arg(long, default_value_t = 0)]
+        publisher_mask: u64,
+        /// The state's price-publisher restrict seq at genesis (the enclave refuses another value).
+        #[arg(long, default_value_t = 0)]
+        restrict_seq: u64,
+        /// MRENCLAVE of the members' enclaves (their /version), 32-byte hex.
+        #[arg(long)]
+        governing_mrenclave: String,
+        /// Their signer-list epoch digest (/v1/admin/signerlist/epoch-digest), 32-byte hex.
+        #[arg(long)]
+        membership_epoch_digest: String,
+        /// TEST-ONLY override of the expected governance pub (hex), for a test measurement.
+        #[arg(long)]
+        expect_gov_pub: Option<String>,
+    },
+
+    /// Inc 11 (each member's operator, on their own node): seed THIS node's replicated log from the
+    /// owner-signed genesis descriptor. Refuses, with the reason, unless the enclave is not yet in log
+    /// mode, runs the MRENCLAVE and roster generation the descriptor was signed for, and has its attested
+    /// clock set. Prints the resulting chain hash and view: every member must print the same.
+    LogGenesis {
+        /// This node's enclave (loopback).
+        #[arg(long, default_value = "https://localhost:9088/v1")]
+        enclave_url: String,
+        /// The 52-byte descriptor, hex (from sign-log-genesis-descriptor).
+        #[arg(long)]
+        descriptor: String,
+        /// The governance signature(s), hex (from sign-log-genesis-descriptor).
+        #[arg(long)]
+        gov_sigs: String,
+        /// The MRENCLAVE the descriptor was signed for, 32-byte hex.
+        #[arg(long)]
+        expect_mrenclave: String,
+        /// The signer-list epoch digest the descriptor was signed for, 32-byte hex.
+        #[arg(long)]
+        expect_membership_epoch_digest: String,
+        /// TEST-ONLY override of the expected governance pub (hex), for a test measurement.
+        #[arg(long)]
+        expect_gov_pub: Option<String>,
+    },
+
     SignMrenclaveGovernDescriptor {
         /// The governance OpenSSH private key (ed25519). A FILE, never an argv value.
         #[arg(long)]
@@ -1072,6 +1135,14 @@ fn replicate_into_enclave(perp: &PerpClient, event: &p2p::StateEvent) {
 
 // ── Main ────────────────────────────────────────────────────────
 
+/// A 32-byte hex CLI argument (an optional 0x prefix).
+fn hex32_arg(name: &str, h: &str) -> Result<[u8; 32]> {
+    let b =
+        hex::decode(h.trim_start_matches("0x")).with_context(|| format!("{name} must be hex"))?;
+    b.try_into()
+        .map_err(|_| anyhow::anyhow!("{name} must be 32 bytes"))
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
@@ -1453,6 +1524,92 @@ async fn main() -> Result<()> {
             );
             println!("descriptor_digest:   {}", hex::encode(digest));
             println!("descriptor_sigs_hex: {}", hex::encode(sig));
+            return Ok(());
+        }
+        Some(Command::SignLogGenesisDescriptor {
+            key_file,
+            escrow,
+            pinned_ledger_seq,
+            quorum_num,
+            quorum_den,
+            publisher_mask,
+            restrict_seq,
+            governing_mrenclave,
+            membership_epoch_digest,
+            expect_gov_pub,
+        }) => {
+            let gen = mrenclave_governance::GovContext {
+                governing_mrenclave: hex32_arg("--governing-mrenclave", &governing_mrenclave)?,
+                membership_epoch_digest: hex32_arg(
+                    "--membership-epoch-digest",
+                    &membership_epoch_digest,
+                )?,
+            };
+            let expect_pub = match expect_gov_pub.as_ref() {
+                None => sign_descriptor::BAKED_GOV_PUB,
+                Some(h) => hex32_arg("--expect-gov-pub", h)?,
+            };
+            let g = log_genesis::Genesis {
+                escrow: xrpl_signer::decode_xrpl_address(&escrow)
+                    .context("--escrow must be a valid XRPL r-address")?,
+                pinned_ledger_seq,
+                quorum_num,
+                quorum_den,
+                publisher_mask,
+                restrict_seq,
+            };
+            let key_pem = std::fs::read_to_string(&key_file)
+                .with_context(|| format!("cannot read governance key {}", key_file.display()))?;
+            let (digest, sig) =
+                sign_descriptor::sign_log_genesis_descriptor(&key_pem, &g, &gen, &expect_pub)?;
+            println!("escrow:                  {escrow}");
+            println!("pinned ledger:           {pinned_ledger_seq}");
+            println!("spv quorum:              {quorum_num}/{quorum_den}");
+            println!("publisher mask / seq:    {publisher_mask} / {restrict_seq}");
+            println!(
+                "governing mrenclave:     {}",
+                hex::encode(gen.governing_mrenclave)
+            );
+            println!(
+                "membership epoch digest: {}",
+                hex::encode(gen.membership_epoch_digest)
+            );
+            println!("descriptor_digest:   {}", hex::encode(digest));
+            println!("descriptor_hex:      {}", hex::encode(g.wire()));
+            println!("descriptor_sigs_hex: {}", hex::encode(sig));
+            return Ok(());
+        }
+        Some(Command::LogGenesis {
+            enclave_url,
+            descriptor,
+            gov_sigs,
+            expect_mrenclave,
+            expect_membership_epoch_digest,
+            expect_gov_pub,
+        }) => {
+            let gen = mrenclave_governance::GovContext {
+                governing_mrenclave: hex32_arg("--expect-mrenclave", &expect_mrenclave)?,
+                membership_epoch_digest: hex32_arg(
+                    "--expect-membership-epoch-digest",
+                    &expect_membership_epoch_digest,
+                )?,
+            };
+            let expect_pub = match expect_gov_pub.as_ref() {
+                None => sign_descriptor::BAKED_GOV_PUB,
+                Some(h) => hex32_arg("--expect-gov-pub", h)?,
+            };
+            let desc = hex::decode(descriptor.trim_start_matches("0x"))
+                .context("--descriptor must be hex")?;
+            let sigs =
+                hex::decode(gov_sigs.trim_start_matches("0x")).context("--gov-sigs must be hex")?;
+            let client = log_client::LogClient::new(&enclave_url)?;
+            let r = log_genesis::seed(&client, &desc, &sigs, &gen, &expect_pub).await?;
+            println!("log genesis: seeded (seq 0)");
+            println!("chain_hash: {}", hex::encode(r.chain_hash));
+            println!("view:       {}", hex::encode(r.view));
+            println!(
+                "every member must print the same two lines; the running node rejoins once a quorum is seeded"
+            );
             return Ok(());
         }
         Some(Command::SignMrenclaveGovernDescriptor {
@@ -2814,6 +2971,16 @@ async fn main() -> Result<()> {
                 let (in_tx, in_rx) = tokio::sync::mpsc::channel(256);
                 let (out_tx, out_rx) = tokio::sync::mpsc::channel(256);
                 p2p_node.enable_log_transport(dir, in_tx, out_rx)?;
+                // D11.3: answer the other members' rejoin head-report requests from this enclave.
+                let (ask_tx, ask_rx) = tokio::sync::mpsc::channel(8);
+                p2p_node.enable_head_reports(ask_tx)?;
+                let reporter = log_node::EnclaveAdapter {
+                    client: log_client::LogClient::new(&cli.enclave_url)?,
+                    account_id: account_id.clone(),
+                    session_key,
+                };
+                tokio::spawn(log_node::serve_head_reports(reporter, ask_rx));
+                let peers = log_node::other_members(&members, &p2p_node.peer_id);
                 let follower = log_follower::Follower::new(
                     log_follower::FollowerCfg::default(),
                     log_node::other_members(&members, &p2p_node.peer_id),
@@ -2847,6 +3014,9 @@ async fn main() -> Result<()> {
                         health: &health,
                         me,
                         tick: Duration::from_secs(1),
+                        rejoin_enclave: &enclave,
+                        rejoin_net: &net,
+                        peers,
                     };
                     let gate = log_sync::SyncGate::new(log_sync::SyncCfg::default());
                     log_node::run_follower(follower, views, gate, in_rx, parts).await;

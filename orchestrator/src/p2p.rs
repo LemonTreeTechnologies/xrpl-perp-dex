@@ -1160,6 +1160,8 @@ const LOG_CERT_TOPIC: &str = "log-cert";
 const LOG_FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 /// Concurrent log fetch streams per connection.
 const LOG_FETCH_MAX_STREAMS: usize = 16;
+/// D11.3 head reports in flight (inbound waiting on the enclave, per direction): a rejoin needs n − 1.
+const LOG_HEAD_REPORT_MAX_STREAMS: usize = 8;
 
 /// Every topic suffix this node subscribes to. One list, so a new topic can't be added without
 /// going through the namespace (the isolation test iterates it).
@@ -1228,6 +1230,7 @@ struct PerpBehaviour {
     gossipsub: gossipsub::Behaviour,
     identify: identify::Behaviour,
     log_fetch: request_response::Behaviour<crate::log_transport::LogFetchCodec>,
+    log_head_report: request_response::Behaviour<crate::log_transport::HeadReportCodec>,
 }
 
 // ── P2P Node ────────────────────────────────────────────────────
@@ -1348,6 +1351,20 @@ pub struct P2PNode {
         request_response::OutboundRequestId,
         tokio::sync::oneshot::Sender<anyhow::Result<crate::log_transport::FetchResponse>>,
     >,
+    /// D11.3 rejoin: head-report requests this node sent, and the task that answers members' requests
+    /// by asking this node's enclave (off until [`P2PNode::enable_head_reports`]). An inbound request's
+    /// response channel waits in `head_report_pending` until that task answers through
+    /// `head_report_done`.
+    log_head_reports: HashMap<
+        request_response::OutboundRequestId,
+        tokio::sync::oneshot::Sender<anyhow::Result<crate::log_transport::HeadReportResponse>>,
+    >,
+    head_report_ask_tx: Option<mpsc::Sender<crate::log_transport::HeadReportAsk>>,
+    head_report_pending:
+        HashMap<u64, request_response::ResponseChannel<crate::log_transport::HeadReportResponse>>,
+    head_report_next: u64,
+    head_report_done_tx: mpsc::Sender<(u64, crate::log_transport::HeadReportResponse)>,
+    head_report_done_rx: Option<mpsc::Receiver<(u64, crate::log_transport::HeadReportResponse)>>,
     log_topic: gossipsub::IdentTopic,
     log_cert_topic: gossipsub::IdentTopic,
     /// This cluster's identify protocol ([`cluster_identify_protocol`]). A peer that identifies
@@ -1428,6 +1445,8 @@ impl P2PNode {
         );
         let identify_protocol_for_behaviour = identify_protocol.clone();
         let log_fetch_protocol = crate::log_transport::fetch_protocol(cluster_ns)?;
+        let head_report_protocol = crate::log_transport::head_report_protocol(cluster_ns)?;
+        let (head_report_done_tx, head_report_done_rx) = mpsc::channel(LOG_HEAD_REPORT_MAX_STREAMS);
         let swarm = SwarmBuilder::with_existing_identity(keypair)
             .with_tokio()
             .with_tcp(
@@ -1470,10 +1489,23 @@ impl P2PNode {
                         .with_max_concurrent_streams(LOG_FETCH_MAX_STREAMS),
                 );
 
+                // D11.3 head reports: one 32-byte request, one bounded answer, members only.
+                let log_head_report = request_response::Behaviour::with_codec(
+                    crate::log_transport::HeadReportCodec,
+                    [(
+                        head_report_protocol,
+                        request_response::ProtocolSupport::Full,
+                    )],
+                    request_response::Config::default()
+                        .with_request_timeout(LOG_FETCH_TIMEOUT)
+                        .with_max_concurrent_streams(LOG_HEAD_REPORT_MAX_STREAMS),
+                );
+
                 PerpBehaviour {
                     gossipsub,
                     identify,
                     log_fetch,
+                    log_head_report,
                 }
             })?
             .with_swarm_config(|c| c.with_idle_connection_timeout(Duration::from_secs(60)))
@@ -1545,6 +1577,12 @@ impl P2PNode {
             log_inbound_tx: None,
             log_outbound_rx: None,
             log_fetches: HashMap::new(),
+            log_head_reports: HashMap::new(),
+            head_report_ask_tx: None,
+            head_report_pending: HashMap::new(),
+            head_report_next: 0,
+            head_report_done_tx,
+            head_report_done_rx: Some(head_report_done_rx),
             log_topic,
             log_cert_topic,
             recent_signing_requests: HashMap::new(),
@@ -1903,6 +1941,105 @@ impl P2PNode {
         Ok(())
     }
 
+    /// D11.3 rejoin: answer member peers' head-report requests through `asks` (a task that asks this
+    /// node's enclave). Without it, requests are refused (the requester sees a failed attempt).
+    pub fn enable_head_reports(
+        &mut self,
+        asks: mpsc::Sender<crate::log_transport::HeadReportAsk>,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            self.member_peers.is_some(),
+            "head reports need --member-peers"
+        );
+        self.head_report_ask_tx = Some(asks);
+        Ok(())
+    }
+
+    fn on_head_report_event(
+        &mut self,
+        ev: request_response::Event<
+            [u8; crate::log_transport::HEAD_REPORT_CHALLENGE_LEN],
+            crate::log_transport::HeadReportResponse,
+        >,
+    ) {
+        use request_response::{Event, Message};
+        match ev {
+            Event::Message {
+                peer,
+                message:
+                    Message::Request {
+                        request, channel, ..
+                    },
+                ..
+            } => {
+                let member = self
+                    .member_peers
+                    .as_ref()
+                    .is_some_and(|m| m.contains(&peer));
+                let Some(tx) = self.head_report_ask_tx.clone().filter(|_| member) else {
+                    warn!(peer = %peer, "head report refused (not served here or not a member)");
+                    return;
+                };
+                if self.head_report_pending.len() >= LOG_HEAD_REPORT_MAX_STREAMS {
+                    warn!(peer = %peer, "head report refused (too many in flight)");
+                    return;
+                }
+                let id = self.head_report_next;
+                self.head_report_next = self.head_report_next.wrapping_add(1);
+                self.head_report_pending.insert(id, channel);
+                let (reply, rx) = tokio::sync::oneshot::channel();
+                let done = self.head_report_done_tx.clone();
+                if tx
+                    .try_send(crate::log_transport::HeadReportAsk {
+                        challenge: request,
+                        reply,
+                    })
+                    .is_err()
+                {
+                    self.head_report_pending.remove(&id);
+                    warn!(peer = %peer, "head report refused (the enclave task is busy or gone)");
+                    return;
+                }
+                tokio::spawn(async move {
+                    let r = tokio::time::timeout(LOG_FETCH_TIMEOUT, rx)
+                        .await
+                        .ok()
+                        .and_then(|r| r.ok())
+                        .flatten();
+                    let _ = done.send((id, r)).await;
+                });
+            }
+            Event::Message {
+                message:
+                    Message::Response {
+                        request_id,
+                        response,
+                    },
+                ..
+            } => {
+                if let Some(tx) = self.log_head_reports.remove(&request_id) {
+                    let _ = tx.send(Ok(response));
+                }
+            }
+            Event::OutboundFailure {
+                peer,
+                request_id,
+                error,
+                ..
+            } => {
+                if let Some(tx) = self.log_head_reports.remove(&request_id) {
+                    let _ = tx.send(Err(anyhow::anyhow!(
+                        "head report from {peer} failed: {error}"
+                    )));
+                }
+            }
+            Event::InboundFailure { peer, error, .. } => {
+                debug!(peer = %peer, "head report inbound: {error}")
+            }
+            Event::ResponseSent { .. } => {}
+        }
+    }
+
     fn log_member(&self, relay: &PeerId, author: Option<&PeerId>) -> bool {
         self.member_peers
             .as_ref()
@@ -1978,6 +2115,26 @@ impl P2PNode {
                     .log_fetch
                     .send_request(&peer, (kind, seq));
                 self.log_fetches.insert(id, reply);
+            }
+            LogOutbound::HeadReport {
+                challenge,
+                peer,
+                reply,
+            } => {
+                if !self
+                    .member_peers
+                    .as_ref()
+                    .is_some_and(|m| m.contains(&peer))
+                {
+                    let _ = reply.send(Err(anyhow::anyhow!("{peer} is not a member peer")));
+                    return;
+                }
+                let id = self
+                    .swarm
+                    .behaviour_mut()
+                    .log_head_report
+                    .send_request(&peer, challenge);
+                self.log_head_reports.insert(id, reply);
             }
         }
     }
@@ -3758,6 +3915,7 @@ impl P2PNode {
         let mut bootstrap_rx = self.bootstrap_publish_rx.take();
         let mut dkg_step_rx = self.dkg_step_publish_rx.take();
         let mut log_outbound_rx = self.log_outbound_rx.take();
+        let mut head_report_done_rx = self.head_report_done_rx.take();
 
         let orders_topic_hash = self.orders_topic.hash();
         let election_topic_hash = self.election_topic.hash();
@@ -4362,6 +4520,18 @@ impl P2PNode {
                     }
                 } => {
                     self.on_log_outbound(out);
+                }
+
+                // D11.3: this node's enclave answered a member's head-report request.
+                Some((id, report)) = async {
+                    match &mut head_report_done_rx {
+                        Some(rx) => rx.recv().await,
+                        None => std::future::pending::<Option<(u64, crate::log_transport::HeadReportResponse)>>().await,
+                    }
+                } => {
+                    if let Some(ch) = self.head_report_pending.remove(&id) {
+                        let _ = self.swarm.behaviour_mut().log_head_report.send_response(ch, report);
+                    }
                 }
 
                 // Handle swarm events
@@ -5262,6 +5432,9 @@ impl P2PNode {
                 }
                 SwarmEvent::Behaviour(PerpBehaviourEvent::LogFetch(ev)) => {
                     self.on_log_fetch_event(ev);
+                }
+                SwarmEvent::Behaviour(PerpBehaviourEvent::LogHeadReport(ev)) => {
+                    self.on_head_report_event(ev);
                 }
                 SwarmEvent::Behaviour(PerpBehaviourEvent::Identify(identify::Event::Received {
                     peer_id,
@@ -7278,6 +7451,18 @@ mod tests {
         node.set_member_peers(members);
         node.enable_log_transport(dir.to_path_buf(), in_tx, out_rx)
             .expect("log transport on");
+        // Head reports: this node's "enclave" answers with the challenge's first byte repeated, so a
+        // test can tell the answer was made over the requester's challenge.
+        let (ask_tx, mut ask_rx) = mpsc::channel::<crate::log_transport::HeadReportAsk>(8);
+        node.enable_head_reports(ask_tx).expect("head reports on");
+        tokio::spawn(async move {
+            while let Some(a) = ask_rx.recv().await {
+                let _ = a.reply.send(Some(vec![
+                    a.challenge[0];
+                    crate::log_transport::HEAD_REPORT_LEN
+                ]));
+            }
+        });
         let (election_out, election_out_rx) = mpsc::channel(64);
         node.set_election_publish_channel(election_out_rx);
         for d in dial {
@@ -7321,6 +7506,85 @@ mod tests {
             .await
             .expect("fetch answered")
             .unwrap()
+    }
+
+    async fn head_report(
+        n: &LogTestNode,
+        challenge: u8,
+        peer: PeerId,
+    ) -> anyhow::Result<crate::log_transport::HeadReportResponse> {
+        let (reply, rx) = tokio::sync::oneshot::channel();
+        n.outbound
+            .send(crate::log_transport::LogOutbound::HeadReport {
+                challenge: [challenge; 32],
+                peer,
+                reply,
+            })
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(20), rx)
+            .await
+            .expect("head report answered")
+            .unwrap()
+    }
+
+    /// D11.3 on real swarms: a member gets the peer's report over ITS challenge; a node the peer does not
+    /// list gets nothing, and a node does not ask a peer it does not list.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn head_reports_are_served_to_members_only() {
+        let (ka, kb, kc) = (
+            Keypair::generate_ed25519(),
+            Keypair::generate_ed25519(),
+            Keypair::generate_ed25519(),
+        );
+        let (ia, ib, ic) = (
+            ka.public().to_peer_id(),
+            kb.public().to_peer_id(),
+            kc.public().to_peer_id(),
+        );
+        let (da, db, dc) = (
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+        );
+        let a = spawn_log_node(&[], vec![ia, ib], ka, da.path()).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let b = spawn_log_node(&[&a.node.addr], vec![ia, ib], kb, db.path()).await;
+        let c = spawn_log_node(
+            &[&a.node.addr, &b.node.addr],
+            vec![ia, ib, ic],
+            kc,
+            dc.path(),
+        )
+        .await;
+        // B asks A until the connection is up (the first attempts may race the dial).
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        let got = loop {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "B never got A's report"
+            );
+            if let Ok(r) = head_report(&b, 0x42, ia).await {
+                break r;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        };
+        assert_eq!(
+            got,
+            Some(vec![0x42; crate::log_transport::HEAD_REPORT_LEN]),
+            "over B's own challenge"
+        );
+        assert!(
+            head_report(&c, 0x43, ia).await.is_err(),
+            "A does not answer a non-member"
+        );
+        assert!(
+            head_report(&b, 0x44, ic).await.is_err(),
+            "B does not ask a non-member"
+        );
+        a.node.task.abort();
+        b.node.task.abort();
+        c.node.task.abort();
     }
 
     fn test_record(seq: u64) -> crate::log_store::LogRecord {

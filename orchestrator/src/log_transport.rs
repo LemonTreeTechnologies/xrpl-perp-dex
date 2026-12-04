@@ -136,6 +136,136 @@ pub enum LogOutbound {
         peer: libp2p::PeerId,
         reply: oneshot::Sender<anyhow::Result<FetchResponse>>,
     },
+    /// D11.3 rejoin: ask one member peer for its enclave-signed head report over `challenge`.
+    HeadReport {
+        challenge: [u8; HEAD_REPORT_CHALLENGE_LEN],
+        peer: libp2p::PeerId,
+        reply: oneshot::Sender<anyhow::Result<HeadReportResponse>>,
+    },
+}
+
+// ── D11.3 rejoin: the head-report protocol ─────────────────────────────
+//
+// A restarted enclave is amnesic until it learns, from enclave-signed head reports of the other members,
+// the highest head they hold. The report is produced by the PEER's enclave over THIS enclave's fresh
+// challenge, so a host can neither replay an old one nor forge one (the enclave verifies the member
+// signature and the challenge). The host only carries bytes: a request is the 32-byte challenge, a
+// response is a 1-byte flag and, when present, exactly one report. Both are read bounded.
+
+/// `perp_log.h` PERP_LOG_HEAD_REPORT_LEN: seq u64 | term u64 | chain_hash 32 | roster_epoch u64 | a
+/// member signature entry padded to its maximum.
+pub const HEAD_REPORT_LEN: usize = 162;
+pub const HEAD_REPORT_CHALLENGE_LEN: usize = 32;
+
+/// A head-report answer: the peer's report, or `None` when it would not give one (not a member, its
+/// enclave refused: fenced, unsealed, off).
+pub type HeadReportResponse = Option<Vec<u8>>;
+
+/// The protocol name, per cluster.
+pub fn head_report_protocol(cluster_ns: &str) -> anyhow::Result<StreamProtocol> {
+    StreamProtocol::try_from_owned(format!("/perp-dex/{cluster_ns}/log-head-report/1"))
+        .map_err(|e| anyhow::anyhow!("log head-report protocol name: {e}"))
+}
+
+/// A member peer's request, handed to the task that asks this node's enclave.
+#[derive(Debug)]
+pub struct HeadReportAsk {
+    pub challenge: [u8; HEAD_REPORT_CHALLENGE_LEN],
+    pub reply: oneshot::Sender<HeadReportResponse>,
+}
+
+pub fn encode_head_report_response(r: Option<&[u8]>) -> anyhow::Result<Vec<u8>> {
+    match r {
+        None => Ok(vec![0]),
+        Some(b) => {
+            anyhow::ensure!(
+                b.len() == HEAD_REPORT_LEN,
+                "a head report is {HEAD_REPORT_LEN} bytes, got {}",
+                b.len()
+            );
+            let mut v = Vec::with_capacity(1 + HEAD_REPORT_LEN);
+            v.push(1);
+            v.extend_from_slice(b);
+            Ok(v)
+        }
+    }
+}
+
+/// The flag byte: 0 = no report, 1 = a report follows. Anything else is malformed.
+pub fn head_report_flag(b: u8) -> anyhow::Result<bool> {
+    match b {
+        0 => Ok(false),
+        1 => Ok(true),
+        x => anyhow::bail!("head report flag {x}"),
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct HeadReportCodec;
+
+#[async_trait::async_trait]
+impl libp2p::request_response::Codec for HeadReportCodec {
+    type Protocol = StreamProtocol;
+    type Request = [u8; HEAD_REPORT_CHALLENGE_LEN];
+    type Response = HeadReportResponse;
+
+    async fn read_request<T>(
+        &mut self,
+        _: &Self::Protocol,
+        io: &mut T,
+    ) -> io::Result<[u8; HEAD_REPORT_CHALLENGE_LEN]>
+    where
+        T: AsyncRead + Unpin + Send,
+    {
+        let mut b = [0u8; HEAD_REPORT_CHALLENGE_LEN];
+        io.read_exact(&mut b).await?;
+        Ok(b)
+    }
+
+    async fn read_response<T>(
+        &mut self,
+        _: &Self::Protocol,
+        io: &mut T,
+    ) -> io::Result<HeadReportResponse>
+    where
+        T: AsyncRead + Unpin + Send,
+    {
+        let mut f = [0u8; 1];
+        io.read_exact(&mut f).await?;
+        if !head_report_flag(f[0]).map_err(invalid)? {
+            return Ok(None);
+        }
+        let mut body = vec![0u8; HEAD_REPORT_LEN];
+        io.read_exact(&mut body).await?;
+        Ok(Some(body))
+    }
+
+    async fn write_request<T>(
+        &mut self,
+        _: &Self::Protocol,
+        io: &mut T,
+        challenge: [u8; HEAD_REPORT_CHALLENGE_LEN],
+    ) -> io::Result<()>
+    where
+        T: AsyncWrite + Unpin + Send,
+    {
+        io.write_all(&challenge).await?;
+        io.close().await
+    }
+
+    async fn write_response<T>(
+        &mut self,
+        _: &Self::Protocol,
+        io: &mut T,
+        res: HeadReportResponse,
+    ) -> io::Result<()>
+    where
+        T: AsyncWrite + Unpin + Send,
+    {
+        let bytes = encode_head_report_response(res.as_deref()).map_err(invalid)?;
+        io.write_all(&bytes).await?;
+        io.close().await
+    }
 }
 
 /// What the network hands to the log loop: a parsed log message and its signed member author.
@@ -190,6 +320,44 @@ mod tests {
             let mut r = Cursor::new(buf.into_inner());
             assert_eq!(c.read_response(&proto(), &mut r).await.unwrap(), res);
         }
+    }
+
+    #[tokio::test]
+    async fn head_reports_round_trip_and_bad_shapes_are_refused() {
+        let mut c = HeadReportCodec;
+        let p = head_report_protocol("rTest").unwrap();
+        let mut buf = Cursor::new(Vec::new());
+        c.write_request(&p, &mut buf, [7u8; 32]).await.unwrap();
+        let mut r = Cursor::new(buf.into_inner());
+        assert_eq!(c.read_request(&p, &mut r).await.unwrap(), [7u8; 32]);
+        for res in [None, Some(vec![9u8; HEAD_REPORT_LEN])] {
+            let mut buf = Cursor::new(Vec::new());
+            c.write_response(&p, &mut buf, res.clone()).await.unwrap();
+            let mut r = Cursor::new(buf.into_inner());
+            assert_eq!(c.read_response(&p, &mut r).await.unwrap(), res);
+        }
+        // a report of the wrong length is never written
+        let mut buf = Cursor::new(Vec::new());
+        assert!(c
+            .write_response(&p, &mut buf, Some(vec![9u8; HEAD_REPORT_LEN - 1]))
+            .await
+            .is_err());
+        // an unknown flag is malformed; a short body is an error, never a short report
+        let mut bad = vec![2u8];
+        bad.extend_from_slice(&[0u8; HEAD_REPORT_LEN]);
+        let mut r = Cursor::new(bad);
+        assert!(
+            c.read_response(&p, &mut r).await.is_err(),
+            "flag 2 with a full body"
+        );
+        let mut short = vec![1u8];
+        short.extend_from_slice(&[0u8; HEAD_REPORT_LEN - 1]);
+        let mut r = Cursor::new(short);
+        assert!(c.read_response(&p, &mut r).await.is_err());
+        // a short challenge is an error
+        let mut r = Cursor::new(vec![0u8; 31]);
+        assert!(c.read_request(&p, &mut r).await.is_err());
+        assert_ne!(p, proto(), "its own protocol name");
     }
 
     #[tokio::test]
