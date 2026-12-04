@@ -24,7 +24,7 @@ Other answers:
 | `400` | the body is malformed (wrong field, range or length; an unknown field; an order whose expiry has already passed). Nothing was sent to the log. |
 | `409 {"status":"refused","code":C}` | the enclave refused the entry; nothing changed. See the codes below. |
 | `503` "not the log leader" | this node is not producing batches now. Send the order to the leader. Nodes never forward orders. |
-| `503` (other) | the queue is full, or no answer arrived in time. A timed-out order **may or may not be in the log**: re-sending it with the same nonce is safe, because a nonce is placed at most once. |
+| `503` (other) | the queue is full, or no answer arrived in time. A timed-out order **may or may not be in the log**: re-sending it with the same nonce is safe, because a nonce is placed at most once: if the first one is in the log, the resend is refused with `409` code −5108. |
 
 In this mode, the other trading routes (`/v1/account/*`, `/v1/positions/*`, `/v1/markets/{m}/*`,
 `/v1/withdraw`, `/v1/deposit-binding`, `GET/DELETE /v1/orders`) answer `503`.

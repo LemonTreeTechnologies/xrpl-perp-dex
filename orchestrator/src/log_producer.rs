@@ -33,6 +33,10 @@ pub const SIDE_LONG: u8 = 1;
 pub const TIF_GTC: u8 = 1;
 
 /// Q2: at most this many queued requests per batch (the matcher's entries come on top).
+/// Adds in a row with an unknown outcome (no enclave code) one taker's matching tolerates before the
+/// batch is lost (and wedges): a re-read can explain one, it cannot explain a node that keeps failing.
+const MAX_UNKNOWN_ADDS: u32 = 3;
+
 pub const MAX_REQS_PER_BATCH: usize = 256;
 
 /// The host's copy of the enclave book, kept between re-syncs by the producer's own accepted entries.
@@ -281,7 +285,15 @@ impl<'a> Run<'a> {
     /// decides; a refusal it explains is acted on, the rest end this taker.
     async fn match_taker(&mut self, taker: u64) -> Matched {
         let mut resynced = false;
+        let mut unknown = 0u32;
         loop {
+            // an add whose outcome is unknown is re-read and retried, but not forever: a node whose
+            // book reads succeed while its adds keep failing would otherwise never end the batch
+            if unknown > MAX_UNKNOWN_ADDS {
+                return Matched::Lost(format!(
+                    "{unknown} adds in a row with an unknown outcome while matching order {taker}"
+                ));
+            }
             if self.dirty {
                 if let Err(e) = self.resync().await {
                     return Matched::Lost(format!("{e:#}"));
@@ -313,7 +325,10 @@ impl<'a> Run<'a> {
                 .add(&crate::log_entry::encode_fill(&fill), &[])
                 .await
             {
-                Ok(()) => self.mirror.fill(taker, m.order_id, size),
+                Ok(()) => {
+                    unknown = 0;
+                    self.mirror.fill(taker, m.order_id, size)
+                }
                 Err(e) => match code_of(&e) {
                     Some(ord::UNFUNDED_MAKER) => {
                         // Δ1: the first crossing maker cannot pay; the enclave re-decides the eviction
@@ -322,7 +337,10 @@ impl<'a> Run<'a> {
                             .add(&crate::log_entry::encode_evict(m.order_id), &[])
                             .await
                         {
-                            Ok(()) => self.mirror.remove(m.order_id),
+                            Ok(()) => {
+                                unknown = 0;
+                                self.mirror.remove(m.order_id)
+                            }
                             Err(e) if code_of(&e).is_some() && !resynced => {
                                 resynced = true;
                                 self.dirty = true;
@@ -334,7 +352,10 @@ impl<'a> Run<'a> {
                                 });
                                 return Matched::Done;
                             }
-                            Err(_) => self.dirty = true, // unknown outcome: re-read
+                            Err(_) => {
+                                unknown += 1; // unknown outcome: re-read
+                                self.dirty = true;
+                            }
                         }
                     }
                     Some(
@@ -354,7 +375,10 @@ impl<'a> Run<'a> {
                         self.dirty = true;
                         return Matched::Done;
                     }
-                    None => self.dirty = true, // unknown outcome: re-read and go on
+                    None => {
+                        unknown += 1; // unknown outcome: re-read and go on
+                        self.dirty = true;
+                    }
                 },
             }
         }
@@ -1181,6 +1205,64 @@ mod tests {
                 format!("FILL 2x1 {}@{}", FP, 100 * FP)
             ]
         );
+    }
+
+    /// An add that keeps failing without an enclave answer, while the book reads fine, ends the batch
+    /// (wedge) after a bounded number of tries instead of spinning.
+    #[tokio::test]
+    async fn fills_that_keep_failing_without_an_answer_wedge_instead_of_spinning() {
+        struct Flaky(Fake, Mutex<u32>);
+        #[async_trait]
+        impl ProducerEnclave for Flaky {
+            async fn book(&self) -> Result<Mirror> {
+                self.0.book().await
+            }
+            async fn begin(&self, q: &[u8], m: u32, t: u64) -> Result<(), LogError> {
+                self.0.begin(q, m, t).await
+            }
+            async fn add(&self, e: &[u8], b: &[u8]) -> Result<(), LogError> {
+                if e[0] == crate::log_entry::TYPE_FILL {
+                    *self.1.lock().unwrap() += 1;
+                    return Err(LogError::Transport("connection reset".into()));
+                }
+                self.0.add(e, b).await
+            }
+            async fn commit(&self) -> Result<Committed, LogError> {
+                self.0.commit().await
+            }
+            async fn head(&self) -> Result<Head, LogError> {
+                self.0.head().await
+            }
+            async fn position_size(&self, u: &str, p: u32) -> Result<Option<i64>> {
+                self.0.position_size(u, p).await
+            }
+            async fn attested_close_time(&self) -> Result<u64> {
+                self.0.attested_close_time().await
+            }
+            async fn fill_band_bp(&self) -> Result<i64> {
+                self.0.fill_band_bp().await
+            }
+        }
+        let f = Flaky(
+            fake(vec![resting(1, "m1", SHORT, 100 * FP, FP)]),
+            Mutex::new(0),
+        );
+        let (tx, _rx) = oneshot::channel();
+        let end = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            produce(
+                &f,
+                input(),
+                vec![Pending {
+                    req: Req::Place(place("t", 1, 100 * FP, FP, 1)),
+                    reply: tx,
+                }],
+            ),
+        )
+        .await
+        .expect("the batch must end, not spin");
+        assert!(matches!(end, BatchEnd::Wedged { .. }), "{end:?}");
+        assert_eq!(*f.1.lock().unwrap(), MAX_UNKNOWN_ADDS + 1);
     }
 
     /// A lead entry's blob goes into the record only if the enclave accepted the entry.
