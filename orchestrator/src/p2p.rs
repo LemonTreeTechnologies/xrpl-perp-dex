@@ -2077,7 +2077,12 @@ impl P2PNode {
             LogOutbound::Publish(out) => {
                 let g = out.gossip();
                 let topic = match g {
-                    crate::log_wire::LogGossip::Announce { .. } => self.log_topic.clone(),
+                    crate::log_wire::LogGossip::Announce { .. }
+                    | crate::log_wire::LogGossip::ElectVote { .. }
+                    | crate::log_wire::LogGossip::ElectReply { .. }
+                    | crate::log_wire::LogGossip::ElectBeat { .. }
+                    | crate::log_wire::LogGossip::ElectAck { .. }
+                    | crate::log_wire::LogGossip::ElectTimeoutNow { .. } => self.log_topic.clone(),
                     crate::log_wire::LogGossip::Applied { .. }
                     | crate::log_wire::LogGossip::View { .. } => self.log_cert_topic.clone(),
                 };

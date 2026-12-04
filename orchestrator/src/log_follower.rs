@@ -255,8 +255,8 @@ impl Follower {
                     self.announced.insert(a.seq, (a, m.author));
                 }
             }
-            // View reports are compared by the loop (log_view), not here.
-            Parsed::View(_) => {}
+            // View reports are compared by the loop (log_view), election messages go to the election.
+            Parsed::View(_) | Parsed::Election(_) => {}
             Parsed::Applied(s) => {
                 if !self.in_window(s.seq) {
                     return;
@@ -793,6 +793,7 @@ mod tests {
                 LogGossip::Announce { seq, .. }
                 | LogGossip::Applied { seq, .. }
                 | LogGossip::View { seq, .. } => *seq,
+                _ => return,
             };
             let on_disk = self.dir.join(format!("{seq:020}.rec")).exists();
             self.published

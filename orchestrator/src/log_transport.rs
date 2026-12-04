@@ -115,6 +115,10 @@ impl Outgoing {
     pub fn view(v: &crate::log_wire::ViewReport) -> Self {
         Self(crate::log_wire::view(v))
     }
+    /// An election message (10d-1b), numbered by its sender.
+    pub fn election(m: &crate::log_election::Msg, n: u64) -> Self {
+        Self(crate::log_wire::election(m, n))
+    }
     pub fn gossip(&self) -> &crate::log_wire::LogGossip {
         &self.0
     }

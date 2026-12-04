@@ -187,7 +187,13 @@ impl Rejoiner {
                     self.next = now + self.off_recheck;
                     Event::None
                 } else {
-                    self.next = now + self.recheck;
+                    // accepted: amnesia ends once caught up — look again soon to see it end
+                    self.next = now
+                        + if matches!(r, Round::Accepted { .. }) {
+                            self.off_recheck
+                        } else {
+                            self.recheck
+                        };
                     Event::Settled
                 }
             }
@@ -433,6 +439,11 @@ mod tests {
             r.on_round(&Round::Accepted { reports: 2 }, t0),
             Event::Settled
         );
+        assert!(
+            !r.due(t0 + Duration::from_secs(4)) && r.due(t0 + Duration::from_secs(5)),
+            "accepted: look again soon"
+        );
+        assert_eq!(r.on_round(&Round::NotAmnesic, t0), Event::Settled);
         assert!(!r.due(t0 + Duration::from_secs(59)) && r.due(t0 + Duration::from_secs(60)));
         assert_eq!(r.on_round(&Round::Halt(-158), t0), Event::Halt(-158));
         assert_eq!(r.on_round(&Round::Off, t0), Event::None);
