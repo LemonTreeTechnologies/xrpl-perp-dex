@@ -178,6 +178,40 @@ impl Enclave for EnclaveAdapter {
 }
 
 #[async_trait]
+impl crate::log_producer::ProducerEnclave for EnclaveAdapter {
+    async fn book(&self) -> Result<crate::log_producer::Mirror> {
+        let b = self.client.book_all().await?;
+        Ok(crate::log_producer::Mirror {
+            orders: b.orders,
+            last_order_id: b.last_order_id,
+        })
+    }
+    async fn begin(&self, quote_blob: &[u8], market_id: u32, term: u64) -> Result<(), LogError> {
+        self.client.begin(quote_blob, market_id, term).await
+    }
+    async fn add(&self, entry: &[u8], blob: &[u8]) -> Result<(), LogError> {
+        self.client.add(entry, blob).await
+    }
+    async fn commit(&self) -> Result<crate::log_client::Committed, LogError> {
+        self.client
+            .commit(&self.account_id, &self.session_key)
+            .await
+    }
+    async fn head(&self) -> Result<Head, LogError> {
+        self.client.head().await
+    }
+    async fn position_size(&self, user: &str, position_id: u32) -> Result<Option<i64>> {
+        Ok(self.client.position_size(user, position_id).await?)
+    }
+    async fn attested_close_time(&self) -> Result<u64> {
+        Ok(self.client.attested_clock().await?.1)
+    }
+    async fn fill_band_bp(&self) -> Result<i64> {
+        Ok(self.client.fill_band_bp().await?)
+    }
+}
+
+#[async_trait]
 impl crate::log_rejoin::RejoinEnclave for EnclaveAdapter {
     async fn rejoin_challenge(&self) -> Result<[u8; 32], LogError> {
         self.client.rejoin_challenge().await
@@ -437,6 +471,169 @@ pub struct LoopParts<'a> {
     pub peers: Vec<PeerId>,
     /// 10d-1b/c: the log loop's end of the election task (which runs on its own).
     pub election: Option<ElectionLink>,
+    /// 10d-1c: the producer (needs the election): it builds batches while this node is the leader.
+    pub producer: Option<ProducerParts<'a>>,
+}
+
+/// The quote blob a batch is begun with, and the pin it fixes.
+#[async_trait]
+pub trait QuoteSource: Send + Sync {
+    /// A blob of signed quotes published at `publish_time` (ripple-epoch seconds) and its pin (FP8): the
+    /// median the enclave derives from it (the sorted quote at index (n-1)/2).
+    async fn quote(&self, publish_time: u64) -> Result<(Vec<u8>, i64)>;
+}
+
+/// The quote source on testnet: this node's price feed, signed with every key of the
+/// `PRICE_PUBLISHER_KEYS` test file (the same mechanism-proof signer as the signed price push). Every
+/// quote carries the SAME price, so the median the enclave derives — whichever valid subset it counts —
+/// is exactly that price: that is the pin. Independent publishers replace this signer when they exist
+/// (then the pin is the median of their quotes, sorted index (n-1)/2).
+pub struct SignedTestQuotes {
+    pub keys_path: Option<String>,
+    pub http: reqwest::Client,
+    pub network_id: u32,
+    pub market_id: u32,
+    /// the last fetched price (FP8) and when; re-fetched when older than `max_age`
+    pub cache: std::sync::Mutex<Option<(i64, Instant)>>,
+    pub max_age: Duration,
+}
+
+#[async_trait]
+impl QuoteSource for SignedTestQuotes {
+    async fn quote(&self, publish_time: u64) -> Result<(Vec<u8>, i64)> {
+        let keys = self
+            .keys_path
+            .as_deref()
+            .filter(|k| !k.is_empty())
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "PRICE_PUBLISHER_KEYS is unset: no quote can be signed (no key is hardcoded)"
+                )
+            })?;
+        let cached = *self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        let price = match cached {
+            Some((p, at)) if at.elapsed() < self.max_age => p,
+            _ => {
+                let f = crate::price_feed::fetch_xrp_price(&self.http).await?;
+                let p = crate::types::FP8::from_f64(f).raw();
+                anyhow::ensure!(p > 0, "the price feed gave a non-positive price");
+                *self.cache.lock().unwrap_or_else(|e| e.into_inner()) = Some((p, Instant::now()));
+                p
+            }
+        };
+        let blob = crate::price_publisher::test_sign_local_quotes(
+            keys,
+            self.network_id,
+            self.market_id,
+            price,
+            publish_time,
+        )?;
+        Ok((blob, price))
+    }
+}
+
+/// E1's source: the published validator list's manifests (binary STObjects).
+#[async_trait]
+pub trait ManifestSource: Send + Sync {
+    async fn manifests(&self) -> Result<Vec<Vec<u8>>>;
+}
+
+/// The published validator list over HTTP (the same list the per-node UNL refresh reads).
+pub struct VlManifests {
+    pub http: reqwest::Client,
+    pub url: String,
+}
+
+#[async_trait]
+impl ManifestSource for VlManifests {
+    async fn manifests(&self) -> Result<Vec<Vec<u8>>> {
+        let vl: serde_json::Value = self.http.get(&self.url).send().await?.json().await?;
+        crate::unl_refresh::manifests_from_vl(&vl)?
+            .into_iter()
+            .map(|(_, h)| hex::decode(h).map_err(|_| anyhow::anyhow!("a manifest is not hex")))
+            .collect()
+    }
+}
+
+/// The enclave's E1 answer: it changed the set, or changed nothing (stale/unknown masters only).
+const LOG_NOOP: i64 = -72;
+
+/// What the producer needs besides the follower's parts.
+pub struct ProducerParts<'a> {
+    pub enclave: &'a dyn crate::log_producer::ProducerEnclave,
+    pub quotes: &'a dyn QuoteSource,
+    /// Requests from the API (it answers 503 itself while this node is not producing).
+    pub queue: mpsc::Receiver<crate::log_producer::Pending>,
+    pub market_id: u32,
+    /// P2: how often a non-empty queue is cut into a batch, and the empty-batch interval.
+    pub busy: Duration,
+    pub idle: Duration,
+    /// This node's wall clock, ripple-epoch seconds (S3b compares the attested clock against it).
+    pub wall_ripple_secs: fn() -> u64,
+    /// P9 E1: the validator manifests to carry into the log, and how often the list is re-read.
+    pub manifests: Option<&'a dyn ManifestSource>,
+    pub e1_refresh: Duration,
+}
+
+/// S3b: an attested close time older than this against the wall clock means the clock stalled: begin
+/// nothing (the measured honest lag is up to 17 s, 2026-11-18, so the bound sits above it).
+pub const S3B_MAX_CLOCK_AGE_SECS: u64 = 20;
+/// S3b / begin: this many failed begins in a row → resign (another member may have a working clock).
+pub const PRODUCER_STRIKES: u32 = 3;
+
+/// The producer's state across ticks.
+#[derive(Default)]
+struct ProdState {
+    backlog: std::collections::VecDeque<crate::log_producer::Pending>,
+    last_batch: Option<Instant>,
+    strikes: u32,
+    /// the fill band, read once per term
+    band: Option<(u64, i64)>,
+    /// P9 E1: the last fetched list (as its blob) and when; the blob the ENCLAVE answered for (accepted
+    /// = changed its set, or NOOP = nothing to change): it is not carried again until the list changes;
+    /// and when a refused E1 may be tried again.
+    e1_blob: Option<(Vec<u8>, Instant)>,
+    e1_settled: Option<[u8; 32]>,
+    e1_retry_at: Option<Instant>,
+}
+
+fn sha(b: &[u8]) -> [u8; 32] {
+    use sha2::Digest;
+    sha2::Sha256::digest(b).into()
+}
+
+/// P9: the E1 lead entry for this batch, if the published list is not yet settled in the enclave. Gated
+/// on the enclave's own answer per list (accepted or NOOP), never on a host idea of the set; a refused
+/// E1 is retried after `e1_refresh`, a list that cannot be read is retried then too (no spinning).
+async fn e1_lead(pp: &ProducerParts<'_>, ps: &mut ProdState) -> Option<(Vec<u8>, Vec<u8>)> {
+    let src = pp.manifests?;
+    let now = Instant::now();
+    if ps.e1_retry_at.is_some_and(|t| now < t) {
+        return None;
+    }
+    if ps
+        .e1_blob
+        .as_ref()
+        .is_none_or(|(_, at)| at.elapsed() >= pp.e1_refresh)
+    {
+        match src
+            .manifests()
+            .await
+            .and_then(|m| crate::log_entry::manifests_blob(&m))
+        {
+            Ok(b) => ps.e1_blob = Some((b, now)),
+            Err(e) => {
+                tracing::warn!("log producer E1: the published validator list is unusable ({e:#}); retry later");
+                ps.e1_retry_at = Some(now + pp.e1_refresh);
+                return None;
+            }
+        }
+    }
+    let (blob, _) = ps.e1_blob.as_ref()?;
+    if ps.e1_settled == Some(sha(blob)) {
+        return None;
+    }
+    Some((crate::log_entry::encode_manifests(blob), blob.clone()))
 }
 
 pub type ElectionSetup = (
@@ -457,11 +654,13 @@ pub enum ElectCtrl {
     /// A term seen in a peer's APPLIED header.
     ObserveTerm(u64),
     /// Δ3: the enclave refused begin with STALE_TERM, having seen this term.
-    #[allow(dead_code)] // the producer (10d-1c) sends this
     StaleTerm(u64),
     /// §3.10: hand leadership to this member.
-    #[allow(dead_code)] // the producer (10d-1c) sends this
+    #[allow(dead_code)] // an operator handover; no caller yet
     Transfer(PeerId),
+    /// Q-P5 / S3b: stop leading now (stop beating, keep the term); the node stands again only if it is
+    /// eligible again.
+    Resign,
 }
 
 /// What the election task tells the log loop: the term this node may produce in, if any.
@@ -476,7 +675,6 @@ pub struct Leadership {
 pub struct ElectionLink {
     pub inputs: tokio::sync::watch::Sender<ElectInputs>,
     pub ctrl: mpsc::Sender<ElectCtrl>,
-    #[allow(dead_code)] // the producer (10d-1c) reads this
     pub leadership: tokio::sync::watch::Receiver<Leadership>,
 }
 
@@ -578,6 +776,10 @@ pub async fn run_election(
                 (Some(ElectCtrl::ObserveTerm(t)), Some(m)) => m.observe_term(t, Instant::now()),
                 (Some(ElectCtrl::StaleTerm(t)), Some(m)) => m.on_stale_term(t, Instant::now()),
                 (Some(ElectCtrl::Transfer(to)), Some(m)) => out = m.transfer(to, Instant::now()),
+                (Some(ElectCtrl::Resign), Some(m)) => {
+                    let t = m.term();
+                    m.on_stale_term(t, Instant::now());
+                }
                 (Some(_), None) => {}
                 (None, _) => {
                     tracing::error!("log election: control channel closed; the election stops");
@@ -615,6 +817,9 @@ struct ElectState {
     head: Option<Head>,
     in_sync: bool,
     not_amnesic: bool,
+    /// S3b: this node's producer could not begin (stalled attested clock); it does not stand until a
+    /// batch can be begun again.
+    cannot_begin: bool,
 }
 
 impl ElectState {
@@ -625,6 +830,7 @@ impl ElectState {
             eligible: f.halted().is_none()
                 && self.in_sync
                 && self.not_amnesic
+                && !self.cannot_begin
                 && self.head.as_ref().is_some_and(|h| h.on && !h.fenced),
         };
         l.inputs.send_if_modified(|cur| {
@@ -659,7 +865,7 @@ pub async fn run_follower(
     mut views: ViewBook,
     mut gate: SyncGate,
     mut inbound: mpsc::Receiver<LogInbound>,
-    p: LoopParts<'_>,
+    mut p: LoopParts<'_>,
 ) {
     let mut ticker = tokio::time::interval(p.tick);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -671,12 +877,18 @@ pub async fn run_follower(
         }
     }
     let mut rejoiner = crate::log_rejoin::Rejoiner::new(Instant::now());
-    let link = p.election;
+    let link = p.election.take();
     let mut el = ElectState {
         head: None,
         in_sync: false,
         not_amnesic: false,
+        cannot_begin: false,
     };
+    let mut prod = p.producer.take();
+    let mut ps = ProdState::default();
+    let mut prod_tick =
+        tokio::time::interval(prod.as_ref().map_or(Duration::from_millis(200), |x| x.busy));
+    prod_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     if let Ok(h) = p.enclave.head().await {
         el.head = Some(h);
         el.push(link.as_ref(), &f);
@@ -738,6 +950,10 @@ pub async fn run_follower(
                     xrpl_check = Some(p.xrpl.server_info());
                 }
             }
+            _ = prod_tick.tick(), if prod.is_some() => {
+                let (Some(pp), Some(l)) = (prod.as_mut(), link.as_ref()) else { continue };
+                produce_tick(&mut f, &mut views, &mut el, l, pp, &mut ps, &p).await;
+            }
             r = async { xrpl_check.as_mut().expect("guarded").await }, if xrpl_check.is_some() => {
                 xrpl_check = None;
                 let verdict = match r {
@@ -782,6 +998,236 @@ pub async fn run_follower(
                     }
                 }
             }
+        }
+    }
+}
+
+fn answer_all(
+    backlog: &mut std::collections::VecDeque<crate::log_producer::Pending>,
+    r: crate::log_producer::Reply,
+) {
+    for p in backlog.drain(..) {
+        let _ = p.reply.send(r.clone());
+    }
+}
+
+/// One producer tick (P2/P3/P5/P7): while this node is the producing leader, cut the queue into a batch
+/// (or an empty one after `idle`), build it, store it, and only then answer the requests.
+async fn produce_tick(
+    f: &mut Follower,
+    views: &mut ViewBook,
+    el: &mut ElectState,
+    link: &ElectionLink,
+    pp: &mut ProducerParts<'_>,
+    ps: &mut ProdState,
+    p: &LoopParts<'_>,
+) {
+    use crate::log_producer::{BatchEnd, BatchIn, BeginFail, Reply};
+    while let Ok(x) = pp.queue.try_recv() {
+        ps.backlog.push_back(x);
+    }
+    let lead = link.leadership.borrow().clone();
+    if !lead.producing || f.halted().is_some() {
+        ps.band = None;
+        answer_all(&mut ps.backlog, Reply::NotLeader);
+        // a node that resigned for a stalled clock stands again once the clock moves
+        if el.cannot_begin && f.halted().is_none() {
+            if let Ok(t) = pp.enclave.attested_close_time().await {
+                if t > 0 && (pp.wall_ripple_secs)().saturating_sub(t) <= S3B_MAX_CLOCK_AGE_SECS {
+                    el.cannot_begin = false;
+                    el.push(Some(link), f);
+                }
+            }
+        }
+        return;
+    }
+    // C1: members disagree on the state with no majority: hold the next batch
+    if views.hold() {
+        return;
+    }
+    let idle_due = ps.last_batch.is_none_or(|t| t.elapsed() >= pp.idle);
+    if ps.backlog.is_empty() && !idle_due {
+        return;
+    }
+    let strike = |ps: &mut ProdState, el: &mut ElectState, f: &Follower, why: String| {
+        ps.strikes = ps.strikes.saturating_add(1);
+        tracing::warn!(
+            strikes = ps.strikes,
+            "log producer: no batch this tick ({why})"
+        );
+        if ps.strikes >= PRODUCER_STRIKES {
+            tracing::error!("log producer: {PRODUCER_STRIKES} ticks without a batch; resigning");
+            ps.strikes = 0;
+            el.cannot_begin = true;
+            el.push(Some(link), f);
+            let _ = link.ctrl.try_send(ElectCtrl::Resign);
+        }
+    };
+    // S3b: never begin on a stalled attested clock
+    let close = match pp.enclave.attested_close_time().await {
+        Ok(t) if t > 0 => t,
+        Ok(_) => return strike(ps, el, f, "no attested clock yet".into()),
+        Err(e) => return strike(ps, el, f, format!("attested clock unreadable: {e:#}")),
+    };
+    let age = (pp.wall_ripple_secs)().saturating_sub(close);
+    if age > S3B_MAX_CLOCK_AGE_SECS {
+        return strike(
+            ps,
+            el,
+            f,
+            format!("attested clock {age} s behind the wall clock"),
+        );
+    }
+    let band = match ps.band {
+        Some((t, b)) if t == lead.term => b,
+        _ => match pp.enclave.fill_band_bp().await {
+            Ok(b) => {
+                ps.band = Some((lead.term, b));
+                b
+            }
+            Err(e) => return strike(ps, el, f, format!("fill band unreadable: {e:#}")),
+        },
+    };
+    let (blob, pin) = match pp.quotes.quote(close).await {
+        Ok(q) => q,
+        Err(e) => return strike(ps, el, f, format!("no quote: {e:#}")),
+    };
+    let e1 = e1_lead(pp, ps).await;
+    let e1_hash = e1.as_ref().map(|(_, b)| sha(b));
+    let n = ps
+        .backlog
+        .len()
+        .min(crate::log_producer::MAX_REQS_PER_BATCH);
+    let reqs: Vec<_> = ps.backlog.drain(..n).collect();
+    let input = BatchIn {
+        term: lead.term,
+        market_id: pp.market_id,
+        quote_blob: &blob,
+        pin,
+        fill_band_bp: band,
+        lead: e1.into_iter().collect(),
+    };
+    match crate::log_producer::produce(pp.enclave, input, reqs).await {
+        BatchEnd::Committed {
+            committed,
+            head,
+            replies,
+            findings,
+            side_blobs,
+            lead: lead_out,
+        } => {
+            ps.strikes = 0;
+            ps.last_batch = Some(Instant::now());
+            if let (Some(h), Some(r)) = (e1_hash, lead_out.first()) {
+                match r {
+                    Ok(()) => {
+                        tracing::info!(
+                            seq = head.seq,
+                            "log producer E1: validator manifests carried into the log"
+                        );
+                        ps.e1_settled = Some(h);
+                    }
+                    Err(LOG_NOOP) => ps.e1_settled = Some(h),
+                    Err(c) => {
+                        tracing::warn!(code = c, "log producer E1: refused; retry later");
+                        ps.e1_retry_at = Some(Instant::now() + pp.e1_refresh);
+                    }
+                }
+            }
+            for x in findings {
+                let crate::log_producer::Finding::MatcherRefused { taker, code } = x;
+                f.alarm(Alarm::MatcherRefused {
+                    seq: head.seq,
+                    taker,
+                    code,
+                });
+            }
+            let rec = crate::log_store::LogRecord {
+                seq: head.seq,
+                chain_hash: head.chain_hash,
+                market_id: pp.market_id,
+                batch: committed.batch,
+                quote_blob: blob,
+                side_blobs,
+                sig_bundle: committed.sig,
+            };
+            let out = crate::log_client::Applied {
+                share: committed.cert,
+                view: Some(committed.view),
+            };
+            let step = f.finish_own(p.enclave, p.net, rec, out).await;
+            let stored = matches!(step, Step::Applied { .. });
+            if stored {
+                // this node's own view report, as after any applied seq (C1)
+                let r = ViewReport {
+                    seq: head.seq,
+                    chain_hash: head.chain_hash,
+                    digest: committed.view,
+                };
+                p.net.publish(Outgoing::view(&r)).await;
+                let ev = views.add(p.me, r, head.seq);
+                on_view_events(f, p.health, ev);
+            } else {
+                // P7: committed in the enclave but not durable here: no success reply, stop (sticky)
+                f.halt_with(
+                    Alarm::StoreFailed { seq: head.seq },
+                    crate::log_client::rc::PRODUCER_WEDGED,
+                );
+                let _ = link.ctrl.try_send(ElectCtrl::Resign);
+            }
+            // Q3: answers only now, after the store
+            for (tx, r) in replies {
+                let _ = tx.send(match r {
+                    Ok(order_id) if stored => Reply::Committed {
+                        order_id,
+                        seq: head.seq,
+                    },
+                    Ok(_) => Reply::Failed("committed but not stored on this node".into()),
+                    Err(refusal) => refusal,
+                });
+            }
+            el.head = Some(head.clone());
+            el.push(Some(link), f);
+            p.health.record(f, Some(&step), Some(&head), views.hold());
+        }
+        BatchEnd::NotBegun { why, reqs } => {
+            for r in reqs.into_iter().rev() {
+                ps.backlog.push_front(r);
+            }
+            match why {
+                BeginFail::StaleTerm => {
+                    // Δ3: the enclave saw a higher term: step down (its term, from the head)
+                    let t = pp
+                        .enclave
+                        .head()
+                        .await
+                        .map_or(lead.term, |h| h.term.max(lead.term));
+                    let _ = link.ctrl.try_send(ElectCtrl::StaleTerm(t));
+                    answer_all(&mut ps.backlog, Reply::NotLeader);
+                }
+                BeginFail::NotNow(c) => strike(ps, el, f, format!("begin refused {c}")),
+                BeginFail::Book(e) | BeginFail::Other(e) => strike(ps, el, f, e),
+            }
+        }
+        BatchEnd::Wedged { why, findings } => {
+            let seq = f.store().last_seq().unwrap_or(0);
+            for x in findings {
+                let crate::log_producer::Finding::MatcherRefused { taker, code } = x;
+                f.alarm(Alarm::MatcherRefused { seq, taker, code });
+            }
+            tracing::error!(
+                "log producer WEDGED ({why}): this node stops and resigns; an operator must restart \
+                 its enclave (the open batch is unsealed and dropped) and the node then rejoins"
+            );
+            // Q-P5 (1)(4): sticky stop, the alarm names the wedge; (2) resign independently of it
+            f.halt_with(
+                Alarm::ProducerWedged { seq, why },
+                crate::log_client::rc::PRODUCER_WEDGED,
+            );
+            let _ = link.ctrl.try_send(ElectCtrl::Resign);
+            answer_all(&mut ps.backlog, Reply::NotLeader);
+            el.push(Some(link), f);
+            p.health.record(f, None, None, views.hold());
         }
     }
 }
@@ -1246,6 +1692,7 @@ mod tests {
             rejoin_net: &*net,
             peers: other_members(&members, &me),
             election,
+            producer: None,
         };
         let run = run_follower(
             f,
@@ -1685,5 +2132,552 @@ mod tests {
     async fn a_fenced_halt_is_halted_but_not_diverged() {
         let s = run_until(rc::FENCED, Duration::from_millis(5), |s| s.halted.is_some()).await;
         assert_eq!((s.halted, s.diverged), (Some(rc::FENCED), false));
+    }
+}
+
+#[cfg(test)]
+mod producer_loop_tests {
+    //! 10d-1c: the producer inside the log loop — replies after the store (Q3), the wedge (Q-P5), stale
+    //! term (Δ3), the stalled clock (S3b), and not-the-leader (D6).
+    use super::*;
+    use crate::log_client::{rc, Committed};
+    use crate::log_follower::FollowerCfg;
+    use crate::log_producer::{Mirror, Pending, ProducerEnclave, Reply, Req};
+    use std::sync::{Arc, Mutex};
+    use tokio::sync::{oneshot, watch};
+
+    struct Synced;
+    #[async_trait]
+    impl XrplSource for Synced {
+        async fn server_info(&self) -> Result<ServerInfo> {
+            Ok(ServerInfo {
+                server_state: "full".into(),
+                peers: 10,
+                validated_seq: 100,
+                validated_age_s: 1,
+            })
+        }
+    }
+
+    const NOW: u64 = 800_000_000;
+
+    #[derive(Default)]
+    struct PF {
+        begin_rc: Option<i64>,
+        commit_rc: Option<i64>,
+        clock: u64,
+        head: Mutex<(u64, u64)>, // (seq, term)
+        began: Mutex<u32>,
+        /// E1: every MANIFESTS add (blob length), and the answers to give, in order (None = accept)
+        e1_adds: Mutex<Vec<usize>>,
+        e1_answers: Mutex<std::collections::VecDeque<Option<i64>>>,
+    }
+
+    fn e(c: i64) -> LogError {
+        LogError::Enclave(crate::log_client::LogOutcome::from_rc(c))
+    }
+
+    #[async_trait]
+    impl ProducerEnclave for PF {
+        async fn book(&self) -> Result<Mirror> {
+            Ok(Mirror::default())
+        }
+        async fn begin(&self, _: &[u8], _: u32, _: u64) -> Result<(), LogError> {
+            *self.began.lock().unwrap() += 1;
+            self.begin_rc.map_or(Ok(()), |c| Err(e(c)))
+        }
+        async fn add(&self, entry: &[u8], blob: &[u8]) -> Result<(), LogError> {
+            if entry[0] == crate::log_entry::TYPE_MANIFESTS {
+                self.e1_adds.lock().unwrap().push(blob.len());
+                if let Some(Some(c)) = self.e1_answers.lock().unwrap().pop_front() {
+                    return Err(e(c));
+                }
+            }
+            Ok(())
+        }
+        async fn commit(&self) -> Result<Committed, LogError> {
+            if let Some(c) = self.commit_rc {
+                return Err(e(c));
+            }
+            self.head.lock().unwrap().0 += 1;
+            Ok(Committed {
+                batch: vec![1, 2],
+                sig: vec![7; 72],
+                cert: vec![],
+                view: [5; 32],
+            })
+        }
+        async fn head(&self) -> Result<Head, LogError> {
+            let (seq, term) = *self.head.lock().unwrap();
+            Ok(Head {
+                seq,
+                t_batch: NOW,
+                chain_hash: [seq as u8; 32],
+                term,
+                fenced: false,
+                on: true,
+            })
+        }
+        async fn position_size(&self, _: &str, _: u32) -> Result<Option<i64>> {
+            Ok(None)
+        }
+        async fn attested_close_time(&self) -> Result<u64> {
+            Ok(self.clock)
+        }
+        async fn fill_band_bp(&self) -> Result<i64> {
+            Ok(200)
+        }
+    }
+
+    struct M;
+    #[async_trait]
+    impl ManifestSource for M {
+        async fn manifests(&self) -> Result<Vec<Vec<u8>>> {
+            Ok(vec![vec![0x24; 100], vec![0x24; 101]])
+        }
+    }
+
+    struct Q;
+    #[async_trait]
+    impl QuoteSource for Q {
+        async fn quote(&self, _: u64) -> Result<(Vec<u8>, i64)> {
+            Ok((vec![9; 40], 100_0000_0000))
+        }
+    }
+
+    /// The follower's own enclave: head at 0, never asked to apply (nothing is served).
+    struct Idle;
+    #[async_trait]
+    impl Enclave for Idle {
+        async fn head(&self) -> Result<Head, LogError> {
+            Ok(Head {
+                seq: 0,
+                t_batch: 0,
+                chain_hash: [0; 32],
+                term: 0,
+                fenced: false,
+                on: true,
+            })
+        }
+        async fn view(&self) -> Result<crate::log_client::View, LogError> {
+            Err(e(rc::NOT_YET))
+        }
+        async fn apply(&self, _: &ApplyInput<'_>) -> Result<crate::log_client::Applied, LogError> {
+            panic!("nothing is served, so nothing is applied")
+        }
+        async fn check_applied(
+            &self,
+            _: u64,
+            _: u64,
+            _: &[u8; 32],
+            _: &[u8; 32],
+            _: &[u8],
+            _: bool,
+        ) -> Result<(), LogError> {
+            Ok(())
+        }
+    }
+
+    #[derive(Default)]
+    struct Quiet(Mutex<Vec<crate::log_wire::LogGossip>>);
+    #[async_trait]
+    impl Net for Quiet {
+        async fn fetch(&self, _: FetchKind, _: u64, _: PeerId) -> anyhow::Result<Option<Vec<u8>>> {
+            Ok(None)
+        }
+        async fn publish(&self, out: Outgoing) {
+            self.0.lock().unwrap().push(out.gossip().clone());
+        }
+    }
+
+    #[derive(Default)]
+    struct NoRj;
+    #[async_trait]
+    impl crate::log_rejoin::RejoinEnclave for NoRj {
+        async fn rejoin_challenge(&self) -> Result<[u8; 32], LogError> {
+            Ok([1; 32])
+        }
+        async fn rejoin(&self, _: &[u8]) -> Result<(), LogError> {
+            Ok(()) // not amnesic: with XRPL in sync, the node is eligible
+        }
+    }
+    #[async_trait]
+    impl crate::log_rejoin::RejoinNet for Quiet {
+        async fn head_report(&self, _: PeerId, _: [u8; 32]) -> anyhow::Result<Option<Vec<u8>>> {
+            Ok(None)
+        }
+    }
+
+    fn place() -> Req {
+        Req::Place(crate::log_entry::Place {
+            order_id: 0,
+            user_id: "rU".into(),
+            side: 1,
+            kind: 1,
+            tif: 1,
+            reduce_only: 0,
+            target_position_id: 0,
+            limit: 100_0000_0000,
+            size: 1_0000_0000,
+            leverage: 5_0000_0000,
+            auth: crate::log_entry::OrderAuth {
+                pubkey: [2; 33],
+                sig: vec![0x30; 70],
+                nonce: 1,
+            },
+            expiry: NOW,
+        })
+    }
+
+    struct Rig {
+        health: Arc<LogHealth>,
+        net: Arc<Quiet>,
+        queue: mpsc::Sender<Pending>,
+        ctrl: mpsc::Receiver<ElectCtrl>,
+        inputs: watch::Receiver<ElectInputs>,
+        _lead: watch::Sender<Leadership>,
+        _in: mpsc::Sender<LogInbound>,
+        _dir: tempfile::TempDir,
+    }
+
+    /// Run the loop with a producer over `pf`, as the producing leader of term 1 (or not).
+    fn rig(pf: PF, producing: bool, store_from: Option<u64>) -> Rig {
+        rig_e1(Box::leak(Box::new(pf)), producing, store_from, None)
+    }
+
+    fn rig_e1(
+        pf: &'static PF,
+        producing: bool,
+        store_from: Option<u64>,
+        e1_refresh: Option<Duration>,
+    ) -> Rig {
+        let d = tempfile::tempdir().unwrap();
+        let mut store = crate::log_store::LogStore::open(d.path()).unwrap();
+        if let Some(n) = store_from {
+            // a store that already holds 1..=n (the producer's next seq must follow it)
+            for q in 1..=n {
+                store
+                    .put(&crate::log_store::LogRecord {
+                        seq: q,
+                        chain_hash: [q as u8; 32],
+                        market_id: 0,
+                        batch: vec![1],
+                        quote_blob: vec![9; 40],
+                        side_blobs: vec![],
+                        sig_bundle: vec![7; 72],
+                    })
+                    .unwrap();
+            }
+        }
+        let me = PeerId::random();
+        let members = vec![me, PeerId::random(), PeerId::random()];
+        let f = Follower::new(FollowerCfg::default(), other_members(&members, &me), store);
+        let health = Arc::new(LogHealth::new("follow"));
+        let net = Arc::new(Quiet::default());
+        let (in_tx, in_rx) = mpsc::channel(16);
+        let (q_tx, q_rx) = mpsc::channel(16);
+        let (it, ir) = watch::channel(ElectInputs::default());
+        let (ct, cr) = mpsc::channel(16);
+        let (lt, lr) = watch::channel(Leadership {
+            term: 1,
+            producing,
+            leader: Some(me),
+        });
+        let link = ElectionLink {
+            inputs: it,
+            ctrl: ct,
+            leadership: lr,
+        };
+        let (h2, n2) = (health.clone(), net.clone());
+        tokio::spawn(async move {
+            let x = Synced;
+            let parts = LoopParts {
+                enclave: &Idle,
+                net: &*n2,
+                xrpl: &x,
+                health: &h2,
+                me,
+                tick: Duration::from_secs(3600),
+                rejoin_enclave: &NoRj,
+                rejoin_net: &*n2,
+                peers: other_members(&members, &me),
+                election: Some(link),
+                producer: Some(ProducerParts {
+                    enclave: pf,
+                    quotes: &Q,
+                    queue: q_rx,
+                    market_id: 0,
+                    busy: Duration::from_millis(20),
+                    idle: Duration::from_secs(3600),
+                    wall_ripple_secs: || NOW,
+                    manifests: e1_refresh.map(|_| &M as &dyn ManifestSource),
+                    e1_refresh: e1_refresh.unwrap_or(Duration::from_secs(60)),
+                }),
+            };
+            run_follower(
+                f,
+                ViewBook::new(me, members.clone(), 16),
+                SyncGate::new(Default::default()),
+                in_rx,
+                parts,
+            )
+            .await;
+        });
+        Rig {
+            health,
+            net,
+            queue: q_tx,
+            ctrl: cr,
+            inputs: ir,
+            _lead: lt,
+            _in: in_tx,
+            _dir: d,
+        }
+    }
+
+    async fn ask(r: &Rig, req: Req) -> Reply {
+        let (tx, rx) = oneshot::channel();
+        r.queue.send(Pending { req, reply: tx }).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), rx)
+            .await
+            .expect("an answer")
+            .unwrap()
+    }
+
+    async fn next_ctrl(r: &mut Rig) -> ElectCtrl {
+        tokio::time::timeout(Duration::from_secs(5), r.ctrl.recv())
+            .await
+            .expect("a control message")
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn the_reply_comes_only_after_the_record_is_stored_and_announced() {
+        let r = rig(
+            PF {
+                clock: NOW,
+                ..Default::default()
+            },
+            true,
+            None,
+        );
+        let got = ask(&r, place()).await;
+        assert_eq!(
+            got,
+            Reply::Committed {
+                order_id: 1,
+                seq: 1
+            }
+        );
+        // the announcement is made only from what the store returned (durable), and it was already
+        // published when the reply arrived
+        let ann = r
+            .net
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|g| matches!(g, crate::log_wire::LogGossip::Announce { seq: 1, .. }));
+        assert!(
+            ann,
+            "the reply came before the record was stored and announced"
+        );
+        assert!(r.health.snapshot().halted.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_record_that_cannot_be_stored_gets_no_success_reply_and_stops_the_node() {
+        // the store holds 1..=3 but the enclave commits seq 5: the store refuses the gap
+        let pf = PF {
+            clock: NOW,
+            head: Mutex::new((4, 1)),
+            ..Default::default()
+        };
+        let mut r = rig(pf, true, Some(3));
+        assert!(matches!(ask(&r, place()).await, Reply::Failed(_)));
+        assert_eq!(next_ctrl(&mut r).await, ElectCtrl::Resign);
+        assert_eq!(r.health.snapshot().halted, Some(rc::PRODUCER_WEDGED));
+    }
+
+    #[tokio::test]
+    async fn a_wedged_batch_halts_the_node_resigns_and_names_the_wedge() {
+        let pf = PF {
+            clock: NOW,
+            commit_rc: Some(crate::log_producer::ord::WITHHELD),
+            ..Default::default()
+        };
+        let mut r = rig(pf, true, None);
+        assert!(matches!(ask(&r, place()).await, Reply::Failed(_)));
+        assert_eq!(next_ctrl(&mut r).await, ElectCtrl::Resign);
+        let s = r.health.snapshot();
+        assert_eq!(s.halted, Some(rc::PRODUCER_WEDGED), "sticky stop");
+        assert!(
+            s.recent_alarms.iter().any(|a| a.contains("ProducerWedged")),
+            "{:?}",
+            s.recent_alarms
+        );
+        // the node no longer stands, and later requests are answered not-the-leader
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!r.inputs.borrow().eligible);
+        assert_eq!(ask(&r, place()).await, Reply::NotLeader);
+    }
+
+    #[tokio::test]
+    async fn a_stale_term_steps_down_and_answers_not_the_leader() {
+        let pf = PF {
+            clock: NOW,
+            begin_rc: Some(rc::STALE_TERM),
+            head: Mutex::new((0, 7)),
+            ..Default::default()
+        };
+        let mut r = rig(pf, true, None);
+        assert_eq!(ask(&r, place()).await, Reply::NotLeader);
+        assert_eq!(next_ctrl(&mut r).await, ElectCtrl::StaleTerm(7));
+        assert!(
+            r.health.snapshot().halted.is_none(),
+            "a stale term is not a fault"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_healthy_node_is_eligible_in_this_rig() {
+        // the control for the S3b test below: the same node with a live clock does stand
+        let r = rig(
+            PF {
+                clock: NOW,
+                ..Default::default()
+            },
+            false,
+            None,
+        );
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !r.inputs.borrow().eligible {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "never eligible: {:?}",
+                *r.inputs.borrow()
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stalled_attested_clock_begins_nothing_and_resigns_after_three_ticks() {
+        let pf = PF {
+            clock: NOW - S3B_MAX_CLOCK_AGE_SECS - 1,
+            ..Default::default()
+        };
+        // not producing until the node is eligible (no race with the strikes), then made the leader
+        let mut r = rig(pf, false, None);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !r.inputs.borrow().eligible {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the rig node never became eligible"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        r._lead.send_replace(Leadership {
+            term: 1,
+            producing: true,
+            leader: None,
+        });
+        let (tx, _rx) = oneshot::channel();
+        r.queue
+            .send(Pending {
+                req: place(),
+                reply: tx,
+            })
+            .await
+            .unwrap();
+        assert_eq!(next_ctrl(&mut r).await, ElectCtrl::Resign);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            !r.inputs.borrow().eligible,
+            "it does not stand while it cannot begin"
+        );
+        assert!(
+            r.health.snapshot().halted.is_none(),
+            "a stalled clock is not a halt"
+        );
+    }
+
+    fn leak(pf: PF) -> &'static PF {
+        Box::leak(Box::new(pf))
+    }
+
+    #[tokio::test]
+    async fn e1_is_carried_until_the_enclave_accepts_it_then_not_again() {
+        let pf = leak(PF {
+            clock: NOW,
+            ..Default::default()
+        });
+        let r = rig_e1(pf, true, None, Some(Duration::from_secs(3600)));
+        for _ in 0..3 {
+            assert!(matches!(ask(&r, place()).await, Reply::Committed { .. }));
+        }
+        // the blob is [u16 len | manifest] x 2 = 2 + 100 + 2 + 101
+        assert_eq!(
+            *pf.e1_adds.lock().unwrap(),
+            vec![205],
+            "once, in the first batch"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_e1_the_enclave_finds_nothing_to_change_in_is_settled_too() {
+        let pf = leak(PF {
+            clock: NOW,
+            ..Default::default()
+        });
+        pf.e1_answers.lock().unwrap().push_back(Some(LOG_NOOP));
+        let r = rig_e1(pf, true, None, Some(Duration::from_secs(3600)));
+        for _ in 0..3 {
+            assert!(matches!(ask(&r, place()).await, Reply::Committed { .. }));
+        }
+        assert_eq!(
+            pf.e1_adds.lock().unwrap().len(),
+            1,
+            "NOOP settles it: no perpetual E1"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refused_e1_is_tried_again_later_not_every_batch() {
+        let pf = leak(PF {
+            clock: NOW,
+            ..Default::default()
+        });
+        pf.e1_answers.lock().unwrap().push_back(Some(-70));
+        let r = rig_e1(pf, true, None, Some(Duration::from_millis(300)));
+        for _ in 0..3 {
+            assert!(matches!(ask(&r, place()).await, Reply::Committed { .. }));
+        }
+        assert_eq!(
+            pf.e1_adds.lock().unwrap().len(),
+            1,
+            "not again before the retry time"
+        );
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        assert!(matches!(ask(&r, place()).await, Reply::Committed { .. }));
+        assert_eq!(
+            pf.e1_adds.lock().unwrap().len(),
+            2,
+            "tried again after it, and accepted"
+        );
+        for _ in 0..2 {
+            assert!(matches!(ask(&r, place()).await, Reply::Committed { .. }));
+        }
+        assert_eq!(pf.e1_adds.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_node_that_is_not_producing_begins_nothing_and_answers_not_the_leader() {
+        let pf = PF {
+            clock: NOW,
+            ..Default::default()
+        };
+        let r = rig(pf, false, None);
+        assert_eq!(ask(&r, place()).await, Reply::NotLeader);
     }
 }

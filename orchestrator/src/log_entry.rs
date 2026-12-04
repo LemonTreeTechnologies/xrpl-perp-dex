@@ -21,11 +21,16 @@ pub const PLACE_LEN: usize = 76 + AUTH_LEN + 8;
 pub const CANCEL_LEN: usize = 44 + AUTH_LEN;
 pub const FILL_LEN: usize = 32;
 pub const EVICT_LEN: usize = 8;
+/// E1: the entry names its side blob by SHA-256.
+pub const MANIFESTS_LEN: usize = 32;
+/// E1: at most this many manifests per blob (`XRPL_ANCHORED_MASTER_COUNT`).
+pub const MAX_MANIFESTS: usize = 6;
 
 pub const TYPE_PLACE: u8 = 1;
 pub const TYPE_CANCEL: u8 = 2;
 pub const TYPE_FILL: u8 = 3;
 pub const TYPE_EVICT: u8 = 11;
+pub const TYPE_MANIFESTS: u8 = 4;
 
 /// The owner's authority over one order, as the client produced it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -145,6 +150,47 @@ pub fn encode_fill(f: &Fill) -> Vec<u8> {
 
 /// #239: the leader removes the taker's first crossing maker when it cannot pay (-147). No signature:
 /// the leader holds no user's key, and the enclave itself decides whether the eviction is required.
+/// E1's side blob: `[u16 BE len | manifest]{1..MAX_MANIFESTS}`, nothing after.
+pub fn manifests_blob(manifests: &[Vec<u8>]) -> Result<Vec<u8>> {
+    ensure!(
+        (1..=MAX_MANIFESTS).contains(&manifests.len()),
+        "E1 carries 1..={MAX_MANIFESTS} manifests, not {}",
+        manifests.len()
+    );
+    let mut v = Vec::new();
+    for m in manifests {
+        let n = u16::try_from(m.len()).ok().filter(|n| *n > 0);
+        let Some(n) = n else {
+            anyhow::bail!("a manifest is empty or longer than 65535 bytes");
+        };
+        v.extend_from_slice(&n.to_be_bytes());
+        v.extend_from_slice(m);
+    }
+    Ok(v)
+}
+
+/// E1: the MANIFESTS entry for `blob` (it names the blob by its SHA-256).
+pub fn encode_manifests(blob: &[u8]) -> Vec<u8> {
+    use sha2::Digest;
+    let mut v = header(TYPE_MANIFESTS, MANIFESTS_LEN);
+    v.extend_from_slice(&sha2::Sha256::digest(blob));
+    v
+}
+
+/// A record's side blobs: `[u32 BE len | bytes]*`, no empty blob (`perp_log_split_blobs`).
+pub fn frame_side_blobs(blobs: &[Vec<u8>]) -> Result<Vec<u8>> {
+    let mut v = Vec::new();
+    for b in blobs {
+        let n = u32::try_from(b.len()).ok().filter(|n| *n > 0);
+        let Some(n) = n else {
+            anyhow::bail!("a side blob is empty or too long");
+        };
+        v.extend_from_slice(&n.to_be_bytes());
+        v.extend_from_slice(b);
+    }
+    Ok(v)
+}
+
 pub fn encode_evict(order_id: u64) -> Vec<u8> {
     let mut v = header(TYPE_EVICT, EVICT_LEN);
     v.extend_from_slice(&order_id.to_be_bytes());

@@ -54,6 +54,10 @@ pub mod rc {
     pub const GENESIS_DIALS: i64 = -165;
     /// The ecall did not run (enclave not initialised, SGX status, malformed account on the host side).
     pub const NOT_RUN: i64 = -1000;
+    /// HOST code, never an enclave's: 10d-1c Q-P5, this node's producer left a batch open in its
+    /// enclave that cannot be committed (or a commit's outcome is unknown). Sticky until an operator
+    /// restarts the enclave (which drops the unsealed batch; the node rejoins).
+    pub const PRODUCER_WEDGED: i64 = -1001;
 }
 
 /// What a log call came back with, classified for the caller's loop.
@@ -271,6 +275,31 @@ fn hexv(v: &Value, key: &str) -> Result<Vec<u8>> {
     hex::decode(s).with_context(|| format!("{key} is not hex"))
 }
 
+/// The enclave's FP8 decimal (`formatFP8`: optional '-', digits, '.', exactly 8 digits) as raw FP8,
+/// checked: an overflow is an error, never a wrapped value.
+pub fn parse_fp8_strict(s: &str) -> Result<i64> {
+    let (neg, body) = match s.strip_prefix('-') {
+        Some(b) => (true, b),
+        None => (false, s),
+    };
+    let (w, f) = body.split_once('.').context("FP8 needs a '.'")?;
+    anyhow::ensure!(
+        !w.is_empty() && w.bytes().all(|b| b.is_ascii_digit()),
+        "FP8 whole part is not digits"
+    );
+    anyhow::ensure!(
+        f.len() == 8 && f.bytes().all(|b| b.is_ascii_digit()),
+        "FP8 needs exactly 8 fraction digits"
+    );
+    let whole: i64 = w.parse().context("FP8 whole part out of range")?;
+    let frac: i64 = f.parse().context("FP8 fraction")?;
+    let v = whole
+        .checked_mul(100_000_000)
+        .and_then(|x| x.checked_add(frac))
+        .context("FP8 out of range")?;
+    Ok(if neg { -v } else { v })
+}
+
 fn u64f(v: &Value, key: &str) -> Result<u64> {
     v.get(key)
         .and_then(Value::as_u64)
@@ -385,6 +414,74 @@ impl LogClient {
                 chain_hash: hex32(v, "chain_hash")?,
                 digest: hex32(v, "digest")?,
             })
+        })
+    }
+
+    /// The whole book, page by page, with the last order id (10d-1c: the producer's mirror).
+    pub async fn book_all(&self) -> Result<BookPage, LogError> {
+        let mut all = Vec::new();
+        loop {
+            let off = u32::try_from(all.len()).map_err(|_| LogError::Http {
+                status: 200,
+                body: "book larger than u32".into(),
+            })?;
+            let page = self.book(off, 256).await?;
+            let got = page.orders.len();
+            all.extend(page.orders);
+            if got == 0 || all.len() >= page.total as usize {
+                return Ok(BookPage {
+                    orders: all,
+                    total: page.total,
+                    last_order_id: page.last_order_id,
+                });
+            }
+        }
+    }
+
+    /// The enclave's fill band in basis points (`/perp/price/status` `fill_band_bp`).
+    pub async fn fill_band_bp(&self) -> Result<i64, LogError> {
+        let v = self.get("/perp/price/status").await?;
+        Self::shape(v, |v| {
+            v.get("fill_band_bp")
+                .and_then(Value::as_i64)
+                .filter(|b| *b >= 0)
+                .context("missing fill_band_bp")
+        })
+    }
+
+    /// The size (FP8) of `user`'s open position `position_id`, or `None` when it has no such open
+    /// position (`/perp/balance`).
+    pub async fn position_size(
+        &self,
+        user: &str,
+        position_id: u32,
+    ) -> Result<Option<i64>, LogError> {
+        if user.is_empty()
+            || !user
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        {
+            return Err(LogError::Http {
+                status: 400,
+                body: "user id is not a plain account id".into(),
+            });
+        }
+        let v = self.get(&format!("/perp/balance?user_id={user}")).await?;
+        Self::shape(v, |v| {
+            let ps = v
+                .pointer("/data/positions")
+                .and_then(Value::as_array)
+                .context("missing data.positions")?;
+            for p in ps {
+                if p.get("position_id").and_then(Value::as_u64) == Some(u64::from(position_id)) {
+                    let sz = p
+                        .get("size")
+                        .and_then(Value::as_str)
+                        .context("missing size")?;
+                    return parse_fp8_strict(sz).map(Some);
+                }
+            }
+            Ok(None)
         })
     }
 

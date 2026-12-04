@@ -26,8 +26,6 @@ pub mod ord {
     pub const WITHHELD: i64 = -144;
     pub const SELF_TRADE: i64 = -146;
     pub const UNFUNDED_MAKER: i64 = -147;
-    /// -92: no attested clock yet, so no batch time.
-    pub const NO_CLOCK: i64 = -92;
 }
 
 /// `SIDE_LONG` (PerpState.h) and `ORDER_TIF_GTC` (perp_orders.h).
@@ -136,6 +134,10 @@ pub trait ProducerEnclave: Send + Sync {
     async fn head(&self) -> Result<Head, LogError>;
     /// The size (FP8) of `user`'s open position `position_id`, if it is open: the reduce_only bound.
     async fn position_size(&self, user: &str, position_id: u32) -> Result<Option<i64>>;
+    /// S3b: the enclave's attested close time (ripple-epoch seconds; 0 = none): the next t_batch.
+    async fn attested_close_time(&self) -> Result<u64>;
+    /// The enclave's fill band in basis points (`FILL_BAND_BP`, read, never a host copy).
+    async fn fill_band_bp(&self) -> Result<i64>;
 }
 
 /// One client request waiting for a batch.
@@ -155,6 +157,8 @@ pub enum Reply {
     Refused(i64),
     /// No answer can be given (the batch was not committed, or this node stopped producing).
     Failed(String),
+    /// D6: this node is not the producing leader (now): ask the leader. Never forwarded.
+    NotLeader,
 }
 
 #[derive(Debug)]
@@ -178,10 +182,14 @@ pub enum Finding {
 #[derive(Debug)]
 pub enum BatchEnd {
     Committed {
-        committed: Committed,
+        committed: Box<Committed>,
         head: Head,
         replies: Vec<Deferred>,
         findings: Vec<Finding>,
+        /// the record's side blobs: those of the lead entries the enclave ACCEPTED, framed
+        side_blobs: Vec<u8>,
+        /// per lead entry: Ok, or the enclave's refusal code
+        lead: Vec<std::result::Result<(), i64>>,
     },
     /// No batch was opened; the requests are handed back for the next try.
     NotBegun { why: BeginFail, reqs: Vec<Pending> },
@@ -406,13 +414,35 @@ pub async fn produce(
         }
     };
 
+    let mut lead_out = Vec::with_capacity(input.lead.len());
+    let mut lead_blobs: Vec<Vec<u8>> = Vec::new();
     for (entry, blob) in &input.lead {
-        if let Err(e) = enc.add(entry, blob).await {
-            tracing::warn!(
-                "log producer: a lead entry was refused ({e}); the batch goes on without it"
-            );
+        match enc.add(entry, blob).await {
+            Ok(()) => {
+                if !blob.is_empty() {
+                    lead_blobs.push(blob.clone());
+                }
+                lead_out.push(Ok(()));
+            }
+            Err(e) => match code_of(&e) {
+                // refused: not in the batch, so its blob is not in the record either
+                Some(c) => lead_out.push(Err(c)),
+                // unknown: it may be in the batch, and then its blob must be in the record
+                None => {
+                    return wedge(
+                        format!("a lead entry's outcome is unknown ({e})"),
+                        run,
+                        replies,
+                        reqs,
+                    )
+                }
+            },
         }
     }
+    let side_blobs = match crate::log_entry::frame_side_blobs(&lead_blobs) {
+        Ok(b) => b,
+        Err(e) => return wedge(format!("side blobs: {e:#}"), run, replies, reqs),
+    };
 
     let mut it = reqs.into_iter();
     while let Some(p) = it.next() {
@@ -535,10 +565,12 @@ pub async fn produce(
                     }
                 };
                 return BatchEnd::Committed {
-                    committed,
+                    committed: Box::new(committed),
                     head,
                     replies,
                     findings: run.findings,
+                    side_blobs,
+                    lead: lead_out,
                 };
             }
             Err(e) => match code_of(&e) {
@@ -624,6 +656,7 @@ mod tests {
         id_taken: Option<u64>,
         seq: u64,
         accepted: Vec<String>,
+        clock: u64,
     }
 
     struct Fake(Mutex<St>);
@@ -859,6 +892,12 @@ mod tests {
                 fenced: false,
                 on: true,
             })
+        }
+        async fn attested_close_time(&self) -> Result<u64> {
+            Ok(self.0.lock().unwrap().clock)
+        }
+        async fn fill_band_bp(&self) -> Result<i64> {
+            Ok(BAND_BP)
         }
         async fn position_size(&self, user: &str, pid: u32) -> Result<Option<i64>> {
             Ok(self
@@ -1142,6 +1181,64 @@ mod tests {
                 format!("FILL 2x1 {}@{}", FP, 100 * FP)
             ]
         );
+    }
+
+    /// A lead entry's blob goes into the record only if the enclave accepted the entry.
+    #[tokio::test]
+    async fn only_accepted_lead_entries_put_their_blob_in_the_record() {
+        struct Lead(Fake, Option<i64>);
+        #[async_trait]
+        impl ProducerEnclave for Lead {
+            async fn book(&self) -> Result<Mirror> {
+                self.0.book().await
+            }
+            async fn begin(&self, q: &[u8], m: u32, t: u64) -> Result<(), LogError> {
+                self.0.begin(q, m, t).await
+            }
+            async fn add(&self, e: &[u8], b: &[u8]) -> Result<(), LogError> {
+                if e[0] == crate::log_entry::TYPE_MANIFESTS {
+                    return self.1.map_or(Ok(()), |c| Err(err(c)));
+                }
+                self.0.add(e, b).await
+            }
+            async fn commit(&self) -> Result<Committed, LogError> {
+                self.0.commit().await
+            }
+            async fn head(&self) -> Result<Head, LogError> {
+                self.0.head().await
+            }
+            async fn position_size(&self, u: &str, p: u32) -> Result<Option<i64>> {
+                self.0.position_size(u, p).await
+            }
+            async fn attested_close_time(&self) -> Result<u64> {
+                self.0.attested_close_time().await
+            }
+            async fn fill_band_bp(&self) -> Result<i64> {
+                self.0.fill_band_bp().await
+            }
+        }
+        let blob = crate::log_entry::manifests_blob(&[vec![7; 10]]).unwrap();
+        for (answer, want_blobs, want_lead) in [
+            (
+                None,
+                crate::log_entry::frame_side_blobs(&[blob.clone()]).unwrap(),
+                Ok(()),
+            ),
+            (Some(-72), vec![], Err(-72)),
+        ] {
+            let f = Lead(fake(vec![]), answer);
+            let mut inp = input();
+            inp.lead = vec![(crate::log_entry::encode_manifests(&blob), blob.clone())];
+            match produce(&f, inp, vec![]).await {
+                BatchEnd::Committed {
+                    side_blobs, lead, ..
+                } => {
+                    assert_eq!(side_blobs, want_blobs);
+                    assert_eq!(lead, vec![want_lead]);
+                }
+                other => panic!("{other:?}"),
+            }
+        }
     }
 
     #[tokio::test]
