@@ -130,6 +130,9 @@ pub struct FollowerCfg {
     pub window: u64,
     /// Distinct APPLIED shares that make a certificate (the sealed quorum; 2 of 3).
     pub quorum_shares: usize,
+    /// 10d-1d F4: a stored batch still without a certificate after this long is asked for one from the
+    /// peers. A share the transport dropped then delays "final"; it never loses it.
+    pub cert_sweep: Duration,
 }
 
 impl Default for FollowerCfg {
@@ -139,6 +142,7 @@ impl Default for FollowerCfg {
             stale_alarm_after: Duration::from_secs(60),
             window: 256,
             quorum_shares: 2,
+            cert_sweep: Duration::from_secs(5),
         }
     }
 }
@@ -152,6 +156,10 @@ pub struct Follower {
     /// Quorum certificates verified in the enclave for seqs this node has not stored yet.
     pending_certs: BTreeMap<u64, Cert>,
     stale_since: Option<(u64, Instant)>,
+    /// 10d-1d F1: every stored seq up to here has a certificate (cached; it only moves forward).
+    final_seq: Option<u64>,
+    /// 10d-1d F4: the lowest stored seq without a certificate, and since when it has been that.
+    cert_gap: Option<(u64, Instant)>,
     raised: HashSet<Alarm>,
     alarms: Vec<Alarm>,
     halted: Option<i64>,
@@ -169,6 +177,8 @@ impl Follower {
             announced: BTreeMap::new(),
             pending_certs: BTreeMap::new(),
             stale_since: None,
+            final_seq: None,
+            cert_gap: None,
             raised: HashSet::new(),
             alarms: Vec::new(),
             halted: None,
@@ -184,6 +194,101 @@ impl Follower {
     fn in_window(&self, seq: u64) -> bool {
         let a = self.anchor();
         seq > a.saturating_sub(self.cfg.window) && seq <= a.saturating_add(self.cfg.window)
+    }
+
+    /// 10d-1d F1: the highest seq S such that this node stores a certificate for EVERY stored seq up to
+    /// S — the batches that are final here. None while the first stored batch has none.
+    pub fn final_seq(&mut self) -> Option<u64> {
+        let (Some(first), Some(last)) = (self.store.first_seq(), self.store.last_seq()) else {
+            return None;
+        };
+        let mut n = self
+            .final_seq
+            .map_or(first, |f| f.saturating_add(1))
+            .max(first);
+        while n <= last && matches!(self.store.get_cert(n), Ok(Some(_))) {
+            self.final_seq = Some(n);
+            match n.checked_add(1) {
+                Some(x) => n = x,
+                None => break,
+            }
+        }
+        self.final_seq
+    }
+
+    /// Whether this node stores a certificate for `seq`.
+    pub fn has_cert(&self, seq: u64) -> bool {
+        matches!(self.store.get_cert(seq), Ok(Some(_)))
+    }
+
+    /// 10d-1d F4: fill certificate gaps from the peers. The lowest stored seq without a certificate is
+    /// left alone for `cert_sweep` (its shares are normally on their way). After that, this node asks the
+    /// peers for the certificate of that seq and the ones after it, at most `MAX_CERT_SWEEP` per call, and
+    /// keeps each one the enclave verifies at quorum. It stops at the first seq no peer can certify, and
+    /// that seq waits another `cert_sweep`. Returns how many certificates it stored.
+    pub async fn sweep_certs(
+        &mut self,
+        enclave: &dyn Enclave,
+        net: &dyn Net,
+        now: Instant,
+    ) -> usize {
+        const MAX_CERT_SWEEP: usize = 16;
+        let Some(last) = self.store.last_seq() else {
+            return 0;
+        };
+        let Some(first) = self.store.first_seq() else {
+            return 0;
+        };
+        let gap = self.final_seq().map_or(first, |f| f.saturating_add(1));
+        if gap > last {
+            self.cert_gap = None;
+            return 0;
+        }
+        match self.cert_gap {
+            Some((s, since)) if s == gap => {
+                if now.saturating_duration_since(since) < self.cfg.cert_sweep {
+                    return 0;
+                }
+            }
+            _ => {
+                self.cert_gap = Some((gap, now));
+                return 0;
+            }
+        }
+        let mut stored = 0;
+        let mut n = gap;
+        while n <= last && stored < MAX_CERT_SWEEP {
+            if !self.has_cert(n) {
+                let Ok(Some(rec)) = self.store.get(n) else {
+                    break;
+                };
+                let Some(term) = crate::log_store::batch_term(&rec.batch) else {
+                    break;
+                };
+                let Some(cert) = self.find_cert(enclave, net, n, term, &rec.chain_hash).await
+                else {
+                    break;
+                };
+                match self.store.put_cert(n, &cert) {
+                    Ok(_) => stored += 1,
+                    Err(e) => {
+                        tracing::error!(seq = n, "storing a fetched certificate: {e:#}");
+                        break;
+                    }
+                }
+            }
+            match n.checked_add(1) {
+                Some(x) => n = x,
+                None => break,
+            }
+        }
+        let after = self.final_seq().map_or(first, |f| f.saturating_add(1));
+        // the seq that could not be certified waits a full period again; a filled gap starts afresh
+        self.cert_gap = (after <= last).then_some((after, now));
+        if stored > 0 {
+            tracing::info!(stored, final_seq = ?self.final_seq, "log: certificates fetched from peers");
+        }
+        stored
     }
 
     /// Raise an alarm from outside the follower (the view compare); deduplicated like the others.
@@ -1070,6 +1175,148 @@ mod tests {
         assert_eq!(s.f.take_alarms(), vec![Alarm::Stale { seq: 1, secs: 30 }]);
         // Transient: the node keeps following (and so keeps serving reads), however long it waits.
         assert_eq!(s.f.halted(), None);
+    }
+
+    /// A store holding records 1..=n, with a certificate on the seqs in `certified`.
+    fn store_setup(n: u64, certified: &[u64]) -> Setup {
+        let d = tempfile::tempdir().unwrap();
+        let mut st = LogStore::open(d.path()).unwrap();
+        for q in 1..=n {
+            st.put(&rec(q)).unwrap();
+        }
+        for &q in certified {
+            st.put_cert(
+                q,
+                &Cert {
+                    view: VIEW,
+                    bundle: vec![0xc0, q as u8],
+                },
+            )
+            .unwrap();
+        }
+        let peers = vec![PeerId::random(), PeerId::random()];
+        let f = Follower::new(FollowerCfg::default(), peers.clone(), st);
+        Setup { _d: d, f, peers }
+    }
+
+    /// The certificate file a peer serves for `seq`.
+    fn peer_cert_file(seq: u64, bundle: &[u8]) -> Vec<u8> {
+        let d = tempfile::tempdir().unwrap();
+        let mut st = LogStore::open(d.path()).unwrap();
+        for q in 1..=seq {
+            st.put(&rec(q)).unwrap();
+        }
+        st.put_cert(
+            seq,
+            &Cert {
+                view: VIEW,
+                bundle: bundle.to_vec(),
+            },
+        )
+        .unwrap();
+        std::fs::read(d.path().join(format!("{seq:020}.cert"))).unwrap()
+    }
+
+    #[test]
+    fn final_seq_is_the_contiguous_certified_prefix() {
+        assert_eq!(store_setup(0, &[]).f.final_seq(), None, "nothing stored");
+        assert_eq!(store_setup(3, &[]).f.final_seq(), None, "nothing certified");
+        assert_eq!(
+            store_setup(3, &[2, 3]).f.final_seq(),
+            None,
+            "the first stored batch is not certified"
+        );
+        assert_eq!(
+            store_setup(3, &[1, 3]).f.final_seq(),
+            Some(1),
+            "a gap at 2 stops it at 1, though 3 is certified"
+        );
+        assert_eq!(store_setup(3, &[1, 2, 3]).f.final_seq(), Some(3));
+    }
+
+    #[tokio::test]
+    async fn a_certificate_gap_is_filled_from_a_peer_after_the_sweep_period_and_never_before() {
+        // the case the 10d-1c SIM run left on its restarted node: batches applied while catching up, their
+        // shares long gone, so no certificate ever formed for them here
+        let mut s = store_setup(4, &[1, 4]);
+        let (a, b) = (s.peers[0], s.peers[1]);
+        let net = FakeNet::new(dir(&s))
+            .serve(FetchKind::Cert, 2, a, peer_cert_file(2, &[0xd2]))
+            .serve(FetchKind::Cert, 3, b, peer_cert_file(3, &[0xd3]))
+            .serve(FetchKind::Cert, 3, a, peer_cert_file(3, &[0xbb]));
+        let e = FakeEnclave::ok();
+        e.good.lock().unwrap().insert(vec![0xd2]);
+        e.good.lock().unwrap().insert(vec![0xd3]);
+        let t0 = Instant::now();
+        assert_eq!(s.f.final_seq(), Some(1));
+        assert_eq!(
+            s.f.sweep_certs(&e, &net, t0).await,
+            0,
+            "the gap is only noted"
+        );
+        assert_eq!(
+            s.f.sweep_certs(&e, &net, t0 + Duration::from_millis(4999))
+                .await,
+            0,
+            "the shares may still be on their way: no fetch before the period"
+        );
+        assert!(
+            net.fetches.lock().unwrap().is_empty(),
+            "nothing asked of the peers yet"
+        );
+        assert_eq!(
+            s.f.sweep_certs(&e, &net, t0 + Duration::from_secs(5)).await,
+            2
+        );
+        assert_eq!(s.f.final_seq(), Some(4), "1..=4 are final now");
+        assert_eq!(
+            s.f.store().get_cert(3).unwrap().unwrap().bundle,
+            vec![0xd3],
+            "only the one the enclave verified"
+        );
+        assert_eq!(
+            s.f.sweep_certs(&e, &net, t0 + Duration::from_secs(60))
+                .await,
+            0,
+            "no gap, no fetch"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_seq_no_peer_can_certify_stops_the_sweep_and_waits_a_full_period_again() {
+        let mut s = store_setup(3, &[1]);
+        let a = s.peers[0];
+        // 3's certificate is out there, 2's is not: the sweep must not skip 2 (final is contiguous)
+        let net = FakeNet::new(dir(&s)).serve(FetchKind::Cert, 3, a, peer_cert_file(3, &[0xd3]));
+        let e = FakeEnclave::ok();
+        e.good.lock().unwrap().insert(vec![0xd3]);
+        let t0 = Instant::now();
+        s.f.sweep_certs(&e, &net, t0).await;
+        assert_eq!(
+            s.f.sweep_certs(&e, &net, t0 + Duration::from_secs(5)).await,
+            0
+        );
+        assert_eq!(s.f.final_seq(), Some(1));
+        assert!(
+            s.f.store().get_cert(3).unwrap().is_none(),
+            "nothing past the seq that failed"
+        );
+        let asked = net.fetches.lock().unwrap().len();
+        assert_eq!(
+            s.f.sweep_certs(&e, &net, t0 + Duration::from_secs(9)).await,
+            0
+        );
+        assert_eq!(
+            net.fetches.lock().unwrap().len(),
+            asked,
+            "a failed seq waits a full period"
+        );
+        s.f.sweep_certs(&e, &net, t0 + Duration::from_secs(10))
+            .await;
+        assert!(
+            net.fetches.lock().unwrap().len() > asked,
+            "then it is asked again"
+        );
     }
 
     #[tokio::test]

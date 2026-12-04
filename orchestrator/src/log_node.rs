@@ -319,6 +319,11 @@ pub struct LogStatus {
     pub on: bool,
     pub enclave_seq: u64,
     pub stored_seq: Option<u64>,
+    /// 10d-1d F1: every stored batch up to here has a 2-of-3 certificate on this node: it is final.
+    /// Batches above it are stored, not final.
+    pub final_seq: Option<u64>,
+    /// 10d-1d O-a: the producer holds its next batch until this stored batch is certified.
+    pub producer_waits_cert: Option<u64>,
     /// This node stopped following (code of the refusal).
     pub halted: Option<i64>,
     /// This node's replicated state differs from the log it was given: its reads are not the cluster's.
@@ -418,6 +423,7 @@ impl LogHealth {
                 s.enclave_seq = h.seq;
             }
             s.stored_seq = f.store().last_seq();
+            s.final_seq = f.final_seq();
             s.halted = f.halted();
             s.diverged = matches!(f.halted(), Some(c) if c == crate::log_client::rc::DIVERGED);
             if let Some(step) = step {
@@ -955,6 +961,10 @@ pub async fn run_follower(
                     }
                     p.health.record(&mut f, None, None, views.hold());
                 }
+                // F4: certificates the transport dropped are fetched from the peers
+                if f.halted().is_none() && f.sweep_certs(p.enclave, p.net, Instant::now()).await > 0 {
+                    p.health.record(&mut f, None, None, views.hold());
+                }
                 if xrpl_check.is_none() {
                     xrpl_check = Some(p.xrpl.server_info());
                 }
@@ -1038,6 +1048,7 @@ async fn produce_tick(
     let lead = link.leadership.borrow().clone();
     if !lead.producing || f.halted().is_some() {
         ps.band = None;
+        p.health.update(|s| s.producer_waits_cert = None);
         answer_all(&mut ps.backlog, Reply::NotLeader);
         // a node that resigned for a stalled clock stands again once the clock moves
         if el.cannot_begin && f.halted().is_none() {
@@ -1052,6 +1063,13 @@ async fn produce_tick(
     }
     // C1: members disagree on the state with no majority: hold the next batch
     if views.hold() {
+        return;
+    }
+    // O-a: no batch S+1 before batch S is certified by 2 of 3 members. A leader cut off from the others
+    // then strands at most its last batch (the orphan); it never builds a chain nobody else holds.
+    let waits = f.store().last_seq().filter(|&s| !f.has_cert(s));
+    p.health.update(|s| s.producer_waits_cert = waits);
+    if waits.is_some() {
         return;
     }
     let idle_due = ps.last_batch.is_none_or(|t| t.elapsed() >= pp.idle);
@@ -2380,6 +2398,7 @@ mod producer_loop_tests {
         _lead: watch::Sender<Leadership>,
         _in: mpsc::Sender<LogInbound>,
         _dir: tempfile::TempDir,
+        peers: Vec<PeerId>,
     }
 
     /// Run the loop with a producer over `pf`, as the producing leader of term 1 (or not).
@@ -2392,6 +2411,76 @@ mod producer_loop_tests {
         producing: bool,
         store_from: Option<u64>,
         e1_refresh: Option<Duration>,
+    ) -> Rig {
+        rig_opts(pf, producing, store_from, e1_refresh, true)
+    }
+
+    /// The two other members' APPLIED shares for every batch this node stores, as a healthy cluster
+    /// sends them (O-a: the producer's next batch waits for the certificate they make).
+    fn certifier(
+        health: Arc<LogHealth>,
+        inbound: mpsc::Sender<LogInbound>,
+        dir: std::path::PathBuf,
+        peers: Vec<PeerId>,
+    ) {
+        tokio::spawn(async move {
+            let mut sent = 0u64;
+            loop {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                let Some(top) = health.snapshot().stored_seq else {
+                    continue;
+                };
+                while sent < top {
+                    if !send_shares(&inbound, &dir, &peers, sent + 1).await {
+                        break;
+                    }
+                    sent += 1;
+                }
+            }
+        });
+    }
+
+    /// The other members' APPLIED shares for the stored batch `seq`. False if it is not stored (yet).
+    async fn send_shares(
+        inbound: &mpsc::Sender<LogInbound>,
+        dir: &std::path::Path,
+        peers: &[PeerId],
+        seq: u64,
+    ) -> bool {
+        let Ok(bytes) = std::fs::read(dir.join(format!("{seq:020}.rec"))) else {
+            return false;
+        };
+        let Ok(rec) = crate::log_store::decode_record(&bytes) else {
+            return false;
+        };
+        for (i, author) in peers.iter().enumerate() {
+            let mut pubkey = [0x02u8; 33];
+            pubkey[1] = 0xa0 + i as u8;
+            let share = crate::log_wire::Share {
+                seq,
+                term: crate::log_store::batch_term(&rec.batch).unwrap_or(1),
+                chain_hash: rec.chain_hash,
+                view: [5; 32],
+                pubkey,
+                der: vec![0x30; 70],
+            };
+            let m = LogInbound {
+                author: *author,
+                msg: crate::log_wire::Parsed::Applied(share),
+            };
+            if inbound.send(m).await.is_err() {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn rig_opts(
+        pf: &'static PF,
+        producing: bool,
+        store_from: Option<u64>,
+        e1_refresh: Option<Duration>,
+        peers_certify: bool,
     ) -> Rig {
         let d = tempfile::tempdir().unwrap();
         let mut store = crate::log_store::LogStore::open(d.path()).unwrap();
@@ -2409,6 +2498,13 @@ mod producer_loop_tests {
                         sig_bundle: vec![7; 72],
                     })
                     .unwrap();
+                if peers_certify {
+                    let c = crate::log_store::Cert {
+                        view: [5; 32],
+                        bundle: vec![1],
+                    };
+                    store.put_cert(q, &c).unwrap();
+                }
             }
         }
         let me = PeerId::random();
@@ -2430,6 +2526,15 @@ mod producer_loop_tests {
             ctrl: ct,
             leadership: lr,
         };
+        let others = other_members(&members, &me);
+        if peers_certify {
+            certifier(
+                health.clone(),
+                in_tx.clone(),
+                d.path().to_path_buf(),
+                others.clone(),
+            );
+        }
         let (h2, n2) = (health.clone(), net.clone());
         tokio::spawn(async move {
             let x = Synced;
@@ -2474,7 +2579,67 @@ mod producer_loop_tests {
             _lead: lt,
             _in: in_tx,
             _dir: d,
+            peers: others,
         }
+    }
+
+    #[tokio::test]
+    async fn the_next_batch_waits_for_the_last_ones_certificate_then_goes() {
+        // O-a: the other members' APPLIED shares do not arrive (cut off, or dropped)
+        let r = rig_opts(
+            leak(PF {
+                clock: NOW,
+                ..Default::default()
+            }),
+            true,
+            None,
+            None,
+            false,
+        );
+        assert_eq!(
+            ask(&r, place()).await,
+            Reply::Committed {
+                order_id: 1,
+                seq: 1
+            },
+            "the first batch has none to wait for"
+        );
+        let (tx, mut rx) = oneshot::channel();
+        r.queue
+            .send(Pending {
+                req: place(),
+                reply: tx,
+            })
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert!(
+            rx.try_recv().is_err(),
+            "no second batch while batch 1 has no certificate"
+        );
+        let st = r.health.snapshot();
+        assert_eq!(
+            st.producer_waits_cert,
+            Some(1),
+            "the status says what the producer waits for"
+        );
+        assert_eq!(st.stored_seq, Some(1), "batch 2 was not built");
+        assert_eq!(st.final_seq, None);
+        // the shares arrive: batch 1 is certified, so batch 2 goes
+        assert!(send_shares(&r._in, r._dir.path(), &r.peers, 1).await);
+        let got = tokio::time::timeout(Duration::from_secs(5), rx)
+            .await
+            .expect("an answer")
+            .unwrap();
+        assert!(matches!(got, Reply::Committed { seq: 2, .. }), "{got:?}");
+        tokio::time::sleep(Duration::from_millis(200)).await; // the status is refreshed on the next tick
+        let st = r.health.snapshot();
+        assert_eq!(st.final_seq, Some(1), "1 is final, 2 is stored");
+        assert_eq!(
+            st.producer_waits_cert,
+            Some(2),
+            "and the producer now waits for 2"
+        );
     }
 
     async fn ask(r: &Rig, req: Req) -> Reply {
