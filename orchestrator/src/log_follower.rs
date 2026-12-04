@@ -98,6 +98,13 @@ pub enum Alarm {
     /// D11.3 rejoin: `rounds` consecutive rounds without a quorum of reports (this node stays amnesic:
     /// it applies, but it cannot lead, sign or certify).
     RejoinStuck { rounds: u32 },
+    /// 10d-1c Q-P5: this node's producer left a batch OPEN in its enclave that cannot be committed (or a
+    /// commit's outcome is unknown). The node stopped and resigned; an operator must RESTART THE ENCLAVE
+    /// (the unsealed batch is dropped, nothing was signed or published) and the node rejoins.
+    ProducerWedged { seq: u64, why: String },
+    /// 10d-1c P4.3: the enclave refused this node's matcher proposal for `taker` twice, after a book
+    /// re-read: a host matcher bug (the enclave refused it, so nothing wrong was applied).
+    MatcherRefused { seq: u64, taker: u64, code: i64 },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -240,7 +247,9 @@ impl Follower {
             | Alarm::StoreBehind { seq, .. }
             | Alarm::ViewPeerOdd { seq, .. }
             | Alarm::ViewSplit { seq }
-            | Alarm::ViewEquivocation { seq, .. } => *seq > floor,
+            | Alarm::ViewEquivocation { seq, .. }
+            | Alarm::MatcherRefused { seq, .. } => *seq > floor,
+            Alarm::ProducerWedged { .. } => true,
             Alarm::ViewMinority { .. } => true,
             Alarm::Halted { .. } => true,
             Alarm::Fenced | Alarm::RejoinFork | Alarm::RejoinStuck { .. } => true,
@@ -381,6 +390,19 @@ impl Follower {
             }
         }
         false
+    }
+
+    /// 10d-1c: the leader's OWN committed batch, handled exactly as an applied one: stored first (no
+    /// announcement or share before it is durable), then announced, then this node's APPLIED share
+    /// published and collected. `Step::Applied` only when it was stored.
+    pub async fn finish_own(
+        &mut self,
+        enclave: &dyn Enclave,
+        net: &dyn Net,
+        rec: LogRecord,
+        out: Applied,
+    ) -> Step {
+        self.finish_applied(enclave, net, rec, out).await
     }
 
     async fn finish_applied(

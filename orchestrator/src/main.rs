@@ -19,12 +19,14 @@ mod election;
 mod enclave_ready;
 mod http_helpers;
 mod leader_gate; // O-H3 — validator leader-gate provenance decision (extracted + unit-tested)
+mod log_api; // 10d-1c: the order API in log mode (owner-signed orders to the producer; legacy unreachable)
 mod log_client; // client for the enclave's replicated-log routes
 mod log_election; // 10d-1b: Raft-style host terms for the log leader (liveness only; the enclave fences by term)
 mod log_entry; // canonical encoding of the trading entries (PLACE/CANCEL with inline owner authority, FILL)
 mod log_follower; // applies the replicated log in seq order; persists before APPLIED; alarms and halts
 mod log_genesis; // inc 11 / 10d-1 S2: the genesis descriptor, its owner signature, and seeding one node
 mod log_node; // runs the log on a node: startup refusal, watcher, follower loop, status
+mod log_producer; // 10d-1c: the leader's batch producer (host matcher; the enclave re-derives it)
 mod log_rejoin; // 10d-1 S0/S1: the start decision and the D11.3 rejoin after every start
 mod log_store; // durable per-node store of replicated-log records
 mod log_sync; // the XRPL sync gate: server_state, peers, validated-ledger age vs the measured close rate
@@ -2050,6 +2052,7 @@ async fn main() -> Result<()> {
     let peer_count = Arc::new(std::sync::atomic::AtomicU32::new(0));
 
     let log_health = Arc::new(log_node::LogHealth::new("starting"));
+    let log_api_cell: log_api::LogApiCell = Arc::new(std::sync::OnceLock::new());
     let maintenance_mode = Arc::new(std::sync::atomic::AtomicBool::new(matches!(
         std::env::var("PERP_MAINTENANCE").ok().as_deref(),
         Some("1") | Some("true") | Some("yes")
@@ -2105,6 +2108,7 @@ async fn main() -> Result<()> {
         reserves_figures: Some(reserves_figures_cache.clone()),
         maintenance_mode: maintenance_mode.clone(),
         log_health: log_health.clone(),
+        log_api: log_api_cell.clone(),
     });
 
     // Start API server
@@ -2993,6 +2997,20 @@ async fn main() -> Result<()> {
                 p2p_node.enable_election(el_tx)?;
                 p2p_node.report_drops_to(log_health.clone());
                 let (election_link, election_task) = log_node::election_pair(election_setup, el_rx);
+                // 10d-1c: the producer's queue; the API takes owner-signed orders into it while this
+                // node is the producing leader (503 otherwise)
+                let (prod_tx, prod_rx) = tokio::sync::mpsc::channel(1024);
+                if log_api_cell
+                    .set(log_api::LogApi {
+                        queue: prod_tx,
+                        leadership: election_link.leadership.clone(),
+                        wall_ripple_secs,
+                        reply_timeout: Duration::from_secs(15),
+                    })
+                    .is_err()
+                {
+                    anyhow::bail!("the log API was already set up");
+                }
                 tokio::spawn(log_node::run_election(
                     election_task,
                     std::sync::Arc::new(log_node::NetAdapter {
@@ -3027,6 +3045,25 @@ async fn main() -> Result<()> {
                         .context("building the XRPL client")?,
                     url: cli.xrpl_url.clone(),
                 };
+                let quotes = log_node::SignedTestQuotes {
+                    keys_path: std::env::var("PRICE_PUBLISHER_KEYS").ok(),
+                    http: reqwest::Client::builder()
+                        .timeout(Duration::from_secs(5))
+                        .build()
+                        .context("building the price client")?,
+                    network_id: NETWORK_ID_TESTNET,
+                    market_id: SIGNED_PRICE_MARKET_ID,
+                    cache: std::sync::Mutex::new(None),
+                    max_age: Duration::from_secs(2),
+                };
+                let manifests = log_node::VlManifests {
+                    http: reqwest::Client::builder()
+                        .timeout(Duration::from_secs(10))
+                        .build()
+                        .context("building the validator-list client")?,
+                    url: std::env::var("XRPL_VL_URL")
+                        .unwrap_or_else(|_| "https://vl.altnet.rippletest.net".to_string()),
+                };
                 tokio::spawn(async move {
                     let enclave = log_node::EnclaveAdapter {
                         client: log_client,
@@ -3048,6 +3085,17 @@ async fn main() -> Result<()> {
                         rejoin_net: &net,
                         peers,
                         election: Some(election_link),
+                        producer: Some(log_node::ProducerParts {
+                            enclave: &enclave,
+                            quotes: &quotes,
+                            queue: prod_rx,
+                            market_id: SIGNED_PRICE_MARKET_ID,
+                            busy: Duration::from_millis(200),
+                            idle: Duration::from_secs(10),
+                            wall_ripple_secs,
+                            manifests: Some(&manifests),
+                            e1_refresh: Duration::from_secs(60),
+                        }),
                     };
                     let gate = log_sync::SyncGate::new(log_sync::SyncCfg::default());
                     log_node::run_follower(follower, views, gate, in_rx, parts).await;
@@ -4095,6 +4143,16 @@ const SIGNED_PRICE_MARKET_ID: u32 = 0;
 /// in `PRICE_PUBLISHER_KEYS`. In production each quote comes from an INDEPENDENT
 /// publisher service; one node signing all N is a 1-of-1 costume that proves the
 /// enclave's verify+median+threshold mechanism, not publisher independence.
+/// This node's wall clock in ripple-epoch seconds (0 if the clock is before 2000: the callers then see
+/// every attested time as fresh-or-future and every order as live, never a wrapped value).
+fn wall_ripple_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+        .saturating_sub(price_publisher::RIPPLE_EPOCH_OFFSET_SECS)
+}
+
 async fn push_signed_median_quote(perp: &PerpClient, price: f64) {
     // No key file configured => do nothing (a key is NEVER hardcoded). A node that
     // should drive the signed feed sets PRICE_PUBLISHER_KEYS to its test-key JSON.

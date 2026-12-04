@@ -131,6 +131,9 @@ pub struct AppState {
     pub maintenance_mode: Arc<AtomicBool>,
     /// The replicated log on this node: mode, position, halt/divergence, recent alarms.
     pub log_health: Arc<crate::log_node::LogHealth>,
+    /// 10d-1c: set once the log runs on this node; then the order routes take owner-signed orders to
+    /// the producer and the legacy trading routes are unreachable (crate::log_api).
+    pub log_api: crate::log_api::LogApiCell,
     /// The enclave-backed subsystems this node is configured to run, and whether each is running.
     pub subsystems: Arc<crate::subsystems::Subsystems>,
 }
@@ -447,6 +450,11 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/v1/status", get(detailed_status))
         .route("/v1/system/status", get(system_status))
         .layer(axum::middleware::from_fn(auth::auth_middleware))
+        // OUTSIDE auth: in log mode an order's authority is its owner's signature (the enclave checks it)
+        .layer(axum::middleware::from_fn_with_state(
+            state.log_api.clone(),
+            crate::log_api::log_mode_gate,
+        ))
         .route("/ws", get(ws::ws_handler))
         .layer(cors)
         .with_state(state)
