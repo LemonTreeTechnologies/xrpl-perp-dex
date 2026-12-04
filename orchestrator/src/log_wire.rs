@@ -50,6 +50,37 @@ pub enum LogGossip {
         chain_hash: String,
         digest: String,
     },
+    /// 10d-1b election (log_election::Msg). `n` is a per-sender counter: gossipsub drops a message
+    /// identical to one it has seen, and a repeated vote or beat must still go out.
+    ElectVote {
+        term: u64,
+        prevote: bool,
+        transfer: bool,
+        head_term: u64,
+        head_seq: u64,
+        n: u64,
+    },
+    ElectReply {
+        term: u64,
+        prevote: bool,
+        granted: bool,
+        to: String,
+        n: u64,
+    },
+    ElectBeat {
+        term: u64,
+        n: u64,
+    },
+    ElectAck {
+        term: u64,
+        to: String,
+        n: u64,
+    },
+    ElectTimeoutNow {
+        term: u64,
+        to: String,
+        n: u64,
+    },
 }
 
 fn hex32(s: &str, what: &str) -> Result<[u8; 32]> {
@@ -91,6 +122,7 @@ pub enum Parsed {
     Announce(Announce),
     Applied(Share),
     View(ViewReport),
+    Election(crate::log_election::Msg),
 }
 
 /// Parse one gossip message strictly (size first, unknown fields refused, every field checked).
@@ -146,6 +178,93 @@ pub fn parse_gossip(data: &[u8]) -> Result<Parsed> {
             chain_hash: hex32(&chain_hash, "chain_hash")?,
             digest: hex32(&digest, "digest")?,
         })),
+        LogGossip::ElectVote {
+            term,
+            prevote,
+            transfer,
+            head_term,
+            head_seq,
+            n: _,
+        } => Ok(Parsed::Election(crate::log_election::Msg::Vote {
+            term,
+            prevote,
+            transfer,
+            head: (head_term, head_seq),
+        })),
+        LogGossip::ElectReply {
+            term,
+            prevote,
+            granted,
+            to,
+            n: _,
+        } => Ok(Parsed::Election(crate::log_election::Msg::Reply {
+            term,
+            prevote,
+            granted,
+            to: peer(&to)?,
+        })),
+        LogGossip::ElectBeat { term, n: _ } => {
+            Ok(Parsed::Election(crate::log_election::Msg::Beat { term }))
+        }
+        LogGossip::ElectAck { term, to, n: _ } => {
+            Ok(Parsed::Election(crate::log_election::Msg::Ack {
+                term,
+                to: peer(&to)?,
+            }))
+        }
+        LogGossip::ElectTimeoutNow { term, to, n: _ } => {
+            Ok(Parsed::Election(crate::log_election::Msg::TimeoutNow {
+                term,
+                to: peer(&to)?,
+            }))
+        }
+    }
+}
+
+fn peer(s: &str) -> Result<libp2p::PeerId> {
+    s.parse().context("not a peer id")
+}
+
+/// An election message, numbered `n` by its sender.
+pub fn election(m: &crate::log_election::Msg, n: u64) -> LogGossip {
+    use crate::log_election::Msg;
+    match m {
+        Msg::Vote {
+            term,
+            prevote,
+            transfer,
+            head,
+        } => LogGossip::ElectVote {
+            term: *term,
+            prevote: *prevote,
+            transfer: *transfer,
+            head_term: head.0,
+            head_seq: head.1,
+            n,
+        },
+        Msg::Reply {
+            term,
+            prevote,
+            granted,
+            to,
+        } => LogGossip::ElectReply {
+            term: *term,
+            prevote: *prevote,
+            granted: *granted,
+            to: to.to_string(),
+            n,
+        },
+        Msg::Beat { term } => LogGossip::ElectBeat { term: *term, n },
+        Msg::Ack { term, to } => LogGossip::ElectAck {
+            term: *term,
+            to: to.to_string(),
+            n,
+        },
+        Msg::TimeoutNow { term, to } => LogGossip::ElectTimeoutNow {
+            term: *term,
+            to: to.to_string(),
+            n,
+        },
     }
 }
 
@@ -477,6 +596,53 @@ impl CertCollector {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn election_messages_round_trip_strictly() {
+        use crate::log_election::Msg;
+        let to = libp2p::PeerId::random();
+        for m in [
+            Msg::Vote {
+                term: 4,
+                prevote: true,
+                transfer: false,
+                head: (3, 77),
+            },
+            Msg::Vote {
+                term: 5,
+                prevote: false,
+                transfer: true,
+                head: (0, 0),
+            },
+            Msg::Reply {
+                term: 4,
+                prevote: true,
+                granted: true,
+                to,
+            },
+            Msg::Beat { term: 9 },
+            Msg::Ack { term: 9, to },
+            Msg::TimeoutNow { term: 9, to },
+        ] {
+            let b = serde_json::to_vec(&election(&m, 7)).unwrap();
+            assert!(b.len() < MAX_GOSSIP_LEN);
+            match parse_gossip(&b).unwrap() {
+                Parsed::Election(x) => assert_eq!(x, m),
+                other => panic!("{other:?}"),
+            }
+        }
+        // the counter makes a repeated message distinct on the wire (gossipsub drops duplicates)
+        let a = serde_json::to_vec(&election(&Msg::Beat { term: 1 }, 1)).unwrap();
+        let b = serde_json::to_vec(&election(&Msg::Beat { term: 1 }, 2)).unwrap();
+        assert_ne!(a, b);
+        for bad in [
+            r#"{"type":"elect_ack","term":1,"to":"nope","n":1}"#,
+            r#"{"type":"elect_beat","term":1,"n":1,"leader":"x"}"#,
+            r#"{"type":"elect_beat","term":1}"#,
+        ] {
+            assert!(parse_gossip(bad.as_bytes()).is_err(), "{bad}");
+        }
+    }
+
     use super::*;
     use crate::log_store::encode_record;
 

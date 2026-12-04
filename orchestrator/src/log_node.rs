@@ -296,6 +296,8 @@ pub struct LogStatus {
     pub view_agreed_seq: Option<u64>,
     /// This node's XRPL sync gate.
     pub sync: SyncStatus,
+    /// 10d-1b: the log leader election (absent before genesis or without it).
+    pub election: Option<crate::log_election::Status>,
     pub alarms_total: u64,
     pub recent_alarms: Vec<String>,
 }
@@ -402,6 +404,65 @@ pub struct LoopParts<'a> {
     pub rejoin_enclave: &'a dyn crate::log_rejoin::RejoinEnclave,
     pub rejoin_net: &'a dyn crate::log_rejoin::RejoinNet,
     pub peers: Vec<PeerId>,
+    /// 10d-1b: the election's configuration and term store; it starts once the enclave is in log mode.
+    pub election: Option<ElectionSetup>,
+}
+
+pub type ElectionSetup = (
+    crate::log_election::ElectionCfg,
+    Box<dyn crate::log_election::TermStore>,
+);
+
+/// The election as the loop runs it: the machine (once in log mode), what it needs to know about this
+/// node, and its outgoing message counter.
+struct ElectionRun {
+    pending: Option<ElectionSetup>,
+    e: Option<crate::log_election::Election>,
+    head: Option<Head>,
+    in_sync: bool,
+    not_amnesic: bool,
+    n: u64,
+}
+
+impl ElectionRun {
+    fn eligible(&self, f: &Follower) -> bool {
+        f.halted().is_none()
+            && self.in_sync
+            && self.not_amnesic
+            && self.head.as_ref().is_some_and(|h| h.on && !h.fenced)
+    }
+
+    fn pos(&self) -> crate::log_election::HeadPos {
+        self.head.as_ref().map_or((0, 0), |h| (h.term, h.seq))
+    }
+
+    /// A fresh head: start the machine on the first in-log-mode head, and step down on a higher term.
+    fn on_head(&mut self, h: &Head, health: &LogHealth) {
+        self.head = Some(h.clone());
+        let now = Instant::now();
+        if self.e.is_none() && h.on {
+            if let Some((cfg, store)) = self.pending.take() {
+                match crate::log_election::Election::new(cfg, store, h.term, now) {
+                    Ok(e) => self.e = Some(e),
+                    Err(e) => tracing::error!(
+                        "log election: cannot start ({e:#}); this node will not lead"
+                    ),
+                }
+            }
+        }
+        if let Some(e) = self.e.as_mut() {
+            e.observe_term(h.term, now);
+            let st = e.status();
+            health.update(|s| s.election = Some(st));
+        }
+    }
+
+    async fn send(&mut self, net: &dyn Net, out: Vec<crate::log_election::Msg>) {
+        for m in out {
+            self.n = self.n.wrapping_add(1);
+            net.publish(Outgoing::election(&m, self.n)).await;
+        }
+    }
 }
 
 /// Act on the view compare's findings: a minority of one halts this node; the rest are alarms.
@@ -437,9 +498,47 @@ pub async fn run_follower(
         }
     }
     let mut rejoiner = crate::log_rejoin::Rejoiner::new(Instant::now());
+    let mut el = ElectionRun {
+        pending: p.election,
+        e: None,
+        head: None,
+        in_sync: false,
+        not_amnesic: false,
+        n: 0,
+    };
+    if let Ok(h) = p.enclave.head().await {
+        el.on_head(&h, p.health);
+    }
+    // The XRPL sync check runs IN FLIGHT beside the loop, never inside an arm: a slow XRPL node must not
+    // delay the election arm (a leader's beats) by its timeout.
+    let mut xrpl_check: Option<
+        std::pin::Pin<Box<dyn std::future::Future<Output = Result<ServerInfo>> + Send + '_>>,
+    > = None;
+    let mut elect_tick = tokio::time::interval(Duration::from_millis(200));
+    elect_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tokio::select! {
+            _ = elect_tick.tick() => {
+                let ok = el.eligible(&f);
+                let pos = el.pos();
+                if let Some(e) = el.e.as_mut() {
+                    let out = e.tick(Instant::now(), pos, ok);
+                    let st = e.status();
+                    p.health.update(|s| s.election = Some(st));
+                    el.send(p.net, out).await;
+                }
+            }
             m = inbound.recv() => match m {
+                Some(LogInbound { author, msg: Parsed::Election(m) }) => {
+                    let ok = el.eligible(&f);
+                    let pos = el.pos();
+                    if let Some(e) = el.e.as_mut() {
+                        let out = e.on_msg(author, m, pos, ok, Instant::now());
+                        let st = e.status();
+                        p.health.update(|s| s.election = Some(st));
+                        el.send(p.net, out).await;
+                    }
+                }
                 Some(LogInbound { author, msg: Parsed::View(r) }) => {
                     let anchor = f.store().last_seq().unwrap_or(0);
                     let ev = views.add(author, r, anchor);
@@ -447,6 +546,10 @@ pub async fn run_follower(
                     p.health.record(&mut f, None, None, views.hold());
                 }
                 Some(m) => {
+                    // a peer's APPLIED header carries its term: a higher one steps this node down
+                    if let (Parsed::Applied(s), Some(e)) = (&m.msg, el.e.as_mut()) {
+                        e.observe_term(s.term, Instant::now());
+                    }
                     f.on_inbound(p.enclave, m).await;
                     p.health.record(&mut f, None, None, views.hold());
                 }
@@ -460,6 +563,7 @@ pub async fn run_follower(
                 // amnesic again). Independent of XRPL sync; never while halted.
                 if f.halted().is_none() && rejoiner.due(Instant::now()) {
                     let r = crate::log_rejoin::round(p.rejoin_enclave, p.rejoin_net, &p.peers).await;
+                    el.not_amnesic = r == crate::log_rejoin::Round::NotAmnesic;
                     match rejoiner.on_round(&r, Instant::now()) {
                         crate::log_rejoin::Event::Halt(c) if c == crate::log_client::rc::REJOIN_FORK => {
                             f.halt_with(Alarm::RejoinFork, c)
@@ -475,7 +579,13 @@ pub async fn run_follower(
                     }
                     p.health.record(&mut f, None, None, views.hold());
                 }
-                let verdict = match p.xrpl.server_info().await {
+                if xrpl_check.is_none() {
+                    xrpl_check = Some(p.xrpl.server_info());
+                }
+            }
+            r = async { xrpl_check.as_mut().expect("guarded").await }, if xrpl_check.is_some() => {
+                xrpl_check = None;
+                let verdict = match r {
                     Ok(si) => {
                         let v = gate.evaluate(&si, Instant::now());
                         let st = gate.status(&si, &v);
@@ -488,6 +598,7 @@ pub async fn run_follower(
                         v
                     }
                 };
+                el.in_sync = verdict == SyncVerdict::InSync;
                 if verdict != SyncVerdict::InSync {
                     let w = Step::Wait("this node's XRPL node is not in sync");
                     p.health.record(&mut f, Some(&w), None, views.hold());
@@ -506,6 +617,9 @@ pub async fn run_follower(
                         }
                     }
                     let head = p.enclave.head().await.ok();
+                    if let Some(h) = &head {
+                        el.on_head(h, p.health);
+                    }
                     p.health.record(&mut f, Some(&step), head.as_ref(), views.hold());
                     if !matches!(step, Step::Applied { .. }) || f.halted().is_some() {
                         break;
@@ -847,6 +961,8 @@ mod tests {
     #[derive(Default)]
     struct NoRejoin {
         fork: bool,
+        /// always short of reports: the enclave stays amnesic
+        short: bool,
         probes: Mutex<u32>,
     }
 
@@ -861,6 +977,10 @@ mod tests {
                 Err(LogError::Enclave(crate::log_client::LogOutcome::from_rc(
                     rc::REJOIN_FORK,
                 )))
+            } else if self.short {
+                Err(LogError::Enclave(crate::log_client::LogOutcome::from_rc(
+                    rc::REJOIN_SHORT,
+                )))
             } else {
                 Ok(())
             }
@@ -874,11 +994,19 @@ mod tests {
         }
     }
 
-    struct FixedXrpl(ServerInfo);
+    /// The local XRPL node: a fixed answer, after `delay` (a slow node).
+    struct FixedXrpl(ServerInfo, Duration);
+
+    impl From<ServerInfo> for FixedXrpl {
+        fn from(s: ServerInfo) -> Self {
+            Self(s, Duration::ZERO)
+        }
+    }
 
     #[async_trait]
     impl XrplSource for FixedXrpl {
         async fn server_info(&self) -> Result<ServerInfo> {
+            tokio::time::sleep(self.1).await;
             Ok(self.0.clone())
         }
     }
@@ -903,14 +1031,23 @@ mod tests {
         me: PeerId,
         members: Vec<PeerId>,
     ) -> (LogStatus, Vec<crate::log_wire::LogGossip>) {
-        run_stages_with(false, code, tick, xrpl, stages, me, members).await
+        run_stages_with(Rj::Ok, None, code, tick, xrpl, stages, me, members).await
     }
 
+    #[derive(Clone, Copy, PartialEq)]
+    enum Rj {
+        Ok,
+        Fork,
+        Short,
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn run_stages_with(
-        rejoin_fork: bool,
+        rejoin: Rj,
+        election: Option<ElectionSetup>,
         code: i64,
         tick: Duration,
-        xrpl: ServerInfo,
+        xrpl: impl Into<FixedXrpl>,
         stages: Vec<(Vec<LogInbound>, Until)>,
         me: PeerId,
         members: Vec<PeerId>,
@@ -929,9 +1066,10 @@ mod tests {
             seq: Mutex::new(0),
         };
         let net = Serves::default();
-        let x = FixedXrpl(xrpl);
+        let x: FixedXrpl = xrpl.into();
         let rj = NoRejoin {
-            fork: rejoin_fork,
+            fork: rejoin == Rj::Fork,
+            short: rejoin == Rj::Short,
             ..Default::default()
         };
         let parts = LoopParts {
@@ -944,6 +1082,7 @@ mod tests {
             rejoin_enclave: &rj,
             rejoin_net: &net,
             peers: other_members(&members, &me),
+            election,
         };
         let run = run_follower(
             f,
@@ -1015,7 +1154,8 @@ mod tests {
     async fn s1_a_rejoin_fork_proof_halts_before_anything_is_applied() {
         let me = PeerId::random();
         let (s, published) = run_stages_with(
-            true,
+            Rj::Fork,
+            None,
             0,
             Duration::from_secs(3600),
             synced(),
@@ -1032,6 +1172,192 @@ mod tests {
         );
         assert_eq!(s.stored_seq, None, "nothing applied after the fork proof");
         assert!(published.is_empty());
+    }
+
+    /// 10d-1b in the loop: once in log mode, in XRPL sync and not amnesic, an unanswered node stands for
+    /// election (a pre-vote over its enclave head) and shows it; it never becomes leader alone.
+    #[tokio::test]
+    async fn the_loop_runs_the_election_once_eligible() {
+        let me = PeerId::random();
+        let members = vec![me, PeerId::random(), PeerId::random()];
+        let d = tempfile::tempdir().unwrap();
+        let mut cfg = crate::log_election::ElectionCfg::new(me, members.clone(), 0);
+        cfg.timeout = Duration::from_millis(300);
+        cfg.jitter = Duration::ZERO;
+        let setup: ElectionSetup = (
+            cfg,
+            Box::new(crate::log_election::FileTermStore::new(
+                d.path().join("t.term"),
+            )),
+        );
+        let (s, published) = run_stages_with(
+            Rj::Ok,
+            Some(setup),
+            0,
+            Duration::from_millis(50),
+            synced(),
+            vec![(
+                vec![],
+                Box::new(|s: &LogStatus| {
+                    s.election
+                        .as_ref()
+                        .is_some_and(|e| e.role == crate::log_election::Role::PreCandidate)
+                }),
+            )],
+            me,
+            members,
+        )
+        .await;
+        let e = s.election.unwrap();
+        assert_eq!((e.term, e.leader), (0, None), "a pre-vote raises no term");
+        assert!(published.iter().any(|g| matches!(
+            g,
+            crate::log_wire::LogGossip::ElectVote {
+                prevote: true,
+                term: 1,
+                ..
+            }
+        )));
+    }
+
+    /// A halted node (fork proof) and an amnesic one (rejoin short of reports) never stand either; the
+    /// same wait with a healthy node stands (the_loop_runs_the_election_once_eligible).
+    #[tokio::test]
+    async fn halted_or_amnesic_nodes_never_stand_for_election() {
+        // (rejoin, apply code): a fork proof; a rejoin short of reports; a halt from the APPLY path
+        // (DIVERGED) while the rejoin itself is fine — so the halt alone must keep it from standing
+        for (mode, code) in [(Rj::Fork, 0), (Rj::Short, 0), (Rj::Ok, rc::DIVERGED)] {
+            let me = PeerId::random();
+            let members = vec![me, PeerId::random(), PeerId::random()];
+            let d = tempfile::tempdir().unwrap();
+            let mut cfg = crate::log_election::ElectionCfg::new(me, members.clone(), 0);
+            cfg.timeout = Duration::from_millis(100);
+            cfg.jitter = Duration::ZERO;
+            let setup: ElectionSetup = (
+                cfg,
+                Box::new(crate::log_election::FileTermStore::new(
+                    d.path().join("t.term"),
+                )),
+            );
+            let t0 = Instant::now();
+            let (s, published) = run_stages_with(
+                mode,
+                Some(setup),
+                code,
+                Duration::from_millis(50),
+                synced(),
+                vec![(
+                    vec![],
+                    Box::new(move |s: &LogStatus| {
+                        t0.elapsed() > Duration::from_millis(700)
+                            && s.election.is_some()
+                            && (code == 0 || s.halted.is_some())
+                    }),
+                )],
+                me,
+                members,
+            )
+            .await;
+            assert_eq!(
+                s.election.unwrap().role,
+                crate::log_election::Role::Follower,
+                "{}",
+                match (mode, code) {
+                    (Rj::Fork, _) => "fork",
+                    (Rj::Short, _) => "amnesic",
+                    _ => "halted by apply",
+                }
+            );
+            assert!(!published
+                .iter()
+                .any(|g| matches!(g, crate::log_wire::LogGossip::ElectVote { .. })));
+        }
+    }
+
+    /// A slow XRPL node does not slow the election: the sync check runs beside the loop, so the election
+    /// keeps its own cadence (here: re-standing every 300 ms) while each check takes 1.5 s.
+    #[tokio::test]
+    async fn a_slow_xrpl_node_does_not_block_the_election() {
+        let me = PeerId::random();
+        let members = vec![me, PeerId::random(), PeerId::random()];
+        let d = tempfile::tempdir().unwrap();
+        let mut cfg = crate::log_election::ElectionCfg::new(me, members.clone(), 0);
+        cfg.timeout = Duration::from_millis(300);
+        cfg.jitter = Duration::ZERO;
+        let setup: ElectionSetup = (
+            cfg,
+            Box::new(crate::log_election::FileTermStore::new(
+                d.path().join("t.term"),
+            )),
+        );
+        let t0 = Instant::now();
+        let (_, published) = run_stages_with(
+            Rj::Ok,
+            Some(setup),
+            0,
+            Duration::from_millis(50),
+            FixedXrpl(synced(), Duration::from_millis(1500)),
+            vec![(
+                vec![],
+                Box::new(move |_: &LogStatus| t0.elapsed() > Duration::from_millis(4000)),
+            )],
+            me,
+            members,
+        )
+        .await;
+        let votes = published
+            .iter()
+            .filter(|g| matches!(g, crate::log_wire::LogGossip::ElectVote { .. }))
+            .count();
+        // in sync from ~1.5 s, then a pre-vote every ~300 ms: about 8 by 4 s; a loop blocked by each
+        // 1.5 s check would manage at most one per check (2)
+        assert!(
+            votes >= 5,
+            "{votes} pre-votes: the election waited on the XRPL check"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_out_of_sync_node_never_stands_for_election() {
+        let me = PeerId::random();
+        let members = vec![me, PeerId::random(), PeerId::random()];
+        let d = tempfile::tempdir().unwrap();
+        let mut cfg = crate::log_election::ElectionCfg::new(me, members.clone(), 0);
+        cfg.timeout = Duration::from_millis(100);
+        cfg.jitter = Duration::ZERO;
+        let setup: ElectionSetup = (
+            cfg,
+            Box::new(crate::log_election::FileTermStore::new(
+                d.path().join("t.term"),
+            )),
+        );
+        let mut lagging = synced();
+        lagging.server_state = "connected".into();
+        let t0 = Instant::now();
+        let (s, published) = run_stages_with(
+            Rj::Ok,
+            Some(setup),
+            0,
+            Duration::from_millis(50),
+            lagging,
+            vec![(
+                vec![],
+                // well past several election timeouts
+                Box::new(move |s: &LogStatus| {
+                    t0.elapsed() > Duration::from_millis(700) && s.election.is_some()
+                }),
+            )],
+            me,
+            members,
+        )
+        .await;
+        assert_eq!(
+            s.election.unwrap().role,
+            crate::log_election::Role::Follower
+        );
+        assert!(!published
+            .iter()
+            .any(|g| matches!(g, crate::log_wire::LogGossip::ElectVote { .. })));
     }
 
     #[tokio::test]

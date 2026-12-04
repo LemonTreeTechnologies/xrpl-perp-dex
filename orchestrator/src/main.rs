@@ -20,6 +20,7 @@ mod enclave_ready;
 mod http_helpers;
 mod leader_gate; // O-H3 — validator leader-gate provenance decision (extracted + unit-tested)
 mod log_client; // client for the enclave's replicated-log routes
+mod log_election; // 10d-1b: Raft-style host terms for the log leader (liveness only; the enclave fences by term)
 mod log_entry; // canonical encoding of the trading entries (PLACE/CANCEL with inline owner authority, FILL)
 mod log_follower; // applies the replicated log in seq order; persists before APPLIED; alarms and halts
 mod log_genesis; // inc 11 / 10d-1 S2: the genesis descriptor, its owner signature, and seeding one node
@@ -2968,6 +2969,22 @@ async fn main() -> Result<()> {
                     p2p_node.peer_id
                 );
                 let store = log_store::LogStore::open(&dir).context("opening the log store")?;
+                // 10d-1b: the election's durable (term, voted_for) lives NEXT TO the store directory
+                // (the store refuses unknown files): <log-store-dir>.term
+                let term_path = {
+                    let mut t = dir.components().as_path().to_path_buf().into_os_string();
+                    t.push(".term");
+                    std::path::PathBuf::from(t)
+                };
+                let election_setup: log_node::ElectionSetup = (
+                    log_election::ElectionCfg::new(
+                        p2p_node.peer_id,
+                        members.clone(),
+                        u32::from(cli.priority),
+                    ),
+                    Box::new(log_election::FileTermStore::new(term_path.clone())),
+                );
+                info!(term_file = %term_path.display(), "replicated log: election term store");
                 let (in_tx, in_rx) = tokio::sync::mpsc::channel(256);
                 let (out_tx, out_rx) = tokio::sync::mpsc::channel(256);
                 p2p_node.enable_log_transport(dir, in_tx, out_rx)?;
@@ -3017,6 +3034,7 @@ async fn main() -> Result<()> {
                         rejoin_enclave: &enclave,
                         rejoin_net: &net,
                         peers,
+                        election: Some(election_setup),
                     };
                     let gate = log_sync::SyncGate::new(log_sync::SyncCfg::default());
                     log_node::run_follower(follower, views, gate, in_rx, parts).await;
