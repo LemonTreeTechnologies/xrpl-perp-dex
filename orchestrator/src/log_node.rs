@@ -404,8 +404,8 @@ pub struct LoopParts<'a> {
     pub rejoin_enclave: &'a dyn crate::log_rejoin::RejoinEnclave,
     pub rejoin_net: &'a dyn crate::log_rejoin::RejoinNet,
     pub peers: Vec<PeerId>,
-    /// 10d-1b: the election's configuration and term store; it starts once the enclave is in log mode.
-    pub election: Option<ElectionSetup>,
+    /// 10d-1b/c: the log loop's end of the election task (which runs on its own).
+    pub election: Option<ElectionLink>,
 }
 
 pub type ElectionSetup = (
@@ -413,55 +413,197 @@ pub type ElectionSetup = (
     Box<dyn crate::log_election::TermStore>,
 );
 
-/// The election as the loop runs it: the machine (once in log mode), what it needs to know about this
-/// node, and its outgoing message counter.
-struct ElectionRun {
-    pending: Option<ElectionSetup>,
-    e: Option<crate::log_election::Election>,
-    head: Option<Head>,
-    in_sync: bool,
-    not_amnesic: bool,
-    n: u64,
+/// What the log loop tells the election task: this node's enclave head and whether it may stand.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ElectInputs {
+    pub head: Option<Head>,
+    pub eligible: bool,
 }
 
-impl ElectionRun {
-    fn eligible(&self, f: &Follower) -> bool {
-        f.halted().is_none()
-            && self.in_sync
-            && self.not_amnesic
-            && self.head.as_ref().is_some_and(|h| h.on && !h.fenced)
-    }
+/// What the log loop asks of the election task.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ElectCtrl {
+    /// A term seen in a peer's APPLIED header.
+    ObserveTerm(u64),
+    /// Δ3: the enclave refused begin with STALE_TERM, having seen this term.
+    #[allow(dead_code)] // the producer (10d-1c) sends this
+    StaleTerm(u64),
+    /// §3.10: hand leadership to this member.
+    #[allow(dead_code)] // the producer (10d-1c) sends this
+    Transfer(PeerId),
+}
 
-    fn pos(&self) -> crate::log_election::HeadPos {
-        self.head.as_ref().map_or((0, 0), |h| (h.term, h.seq))
-    }
+/// What the election task tells the log loop: the term this node may produce in, if any.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Leadership {
+    pub term: u64,
+    pub producing: bool,
+    pub leader: Option<PeerId>,
+}
 
-    /// A fresh head: start the machine on the first in-log-mode head, and step down on a higher term.
-    fn on_head(&mut self, h: &Head, health: &LogHealth) {
-        self.head = Some(h.clone());
-        let now = Instant::now();
-        if self.e.is_none() && h.on {
-            if let Some((cfg, store)) = self.pending.take() {
-                match crate::log_election::Election::new(cfg, store, h.term, now) {
-                    Ok(e) => self.e = Some(e),
-                    Err(e) => tracing::error!(
-                        "log election: cannot start ({e:#}); this node will not lead"
-                    ),
+/// The log loop's end of the election task.
+pub struct ElectionLink {
+    pub inputs: tokio::sync::watch::Sender<ElectInputs>,
+    pub ctrl: mpsc::Sender<ElectCtrl>,
+    #[allow(dead_code)] // the producer (10d-1c) reads this
+    pub leadership: tokio::sync::watch::Receiver<Leadership>,
+}
+
+/// The election task's end.
+pub struct ElectionTask {
+    pub setup: ElectionSetup,
+    pub inputs: tokio::sync::watch::Receiver<ElectInputs>,
+    /// Election messages straight from the transport (never through the log loop).
+    pub inbound: mpsc::Receiver<(PeerId, crate::log_election::Msg)>,
+    pub ctrl: mpsc::Receiver<ElectCtrl>,
+    pub leadership: tokio::sync::watch::Sender<Leadership>,
+}
+
+/// Wire an election task to the log loop. `inbound` is the transport's election channel.
+pub fn election_pair(
+    setup: ElectionSetup,
+    inbound: mpsc::Receiver<(PeerId, crate::log_election::Msg)>,
+) -> (ElectionLink, ElectionTask) {
+    let (it, ir) = tokio::sync::watch::channel(ElectInputs::default());
+    let (ct, cr) = mpsc::channel(64);
+    let (lt, lr) = tokio::sync::watch::channel(Leadership::default());
+    (
+        ElectionLink {
+            inputs: it,
+            ctrl: ct,
+            leadership: lr,
+        },
+        ElectionTask {
+            setup,
+            inputs: ir,
+            inbound,
+            ctrl: cr,
+            leadership: lt,
+        },
+    )
+}
+
+/// 10d-1b/c: the leader election, in a task of its own so that nothing the log loop does (a catch-up, a
+/// rejoin round, the producer's begin/add/commit or a mirror re-sync) can delay a beat, a vote or an ack.
+/// Its inputs come from a watch (the latest head and eligibility, never a queue to drain) and its
+/// messages straight from the transport. It starts the machine on the first in-log-mode head.
+pub async fn run_election(
+    t: ElectionTask,
+    net: std::sync::Arc<dyn Net>,
+    health: std::sync::Arc<LogHealth>,
+) {
+    let ElectionTask {
+        setup,
+        inputs,
+        mut inbound,
+        mut ctrl,
+        leadership,
+    } = t;
+    let mut pending = Some(setup);
+    let mut e: Option<crate::log_election::Election> = None;
+    let mut n: u64 = 0;
+    let mut tick = tokio::time::interval(Duration::from_millis(200));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        let mut out = Vec::new();
+        tokio::select! {
+            _ = tick.tick() => {
+                let inp = inputs.borrow().clone();
+                if let Some(h) = inp.head.as_ref().filter(|h| h.on) {
+                    if e.is_none() {
+                        if let Some((cfg, store)) = pending.take() {
+                            match crate::log_election::Election::new(cfg, store, h.term, Instant::now()) {
+                                Ok(m) => e = Some(m),
+                                Err(err) => tracing::error!(
+                                    "log election: cannot start ({err:#}); this node will not lead"
+                                ),
+                            }
+                        }
+                    }
+                }
+                if let Some(m) = e.as_mut() {
+                    let now = Instant::now();
+                    let pos = inp.head.as_ref().map_or((0, 0), |h| (h.term, h.seq));
+                    if let Some(h) = &inp.head {
+                        m.observe_term(h.term, now);
+                    }
+                    out = m.tick(now, pos, inp.eligible);
                 }
             }
+            r = inbound.recv() => match r {
+                Some((from, msg)) => {
+                    if let Some(m) = e.as_mut() {
+                        let inp = inputs.borrow().clone();
+                        let pos = inp.head.as_ref().map_or((0, 0), |h| (h.term, h.seq));
+                        out = m.on_msg(from, msg, pos, inp.eligible, Instant::now());
+                    }
+                }
+                None => {
+                    tracing::error!("log election: inbound channel closed; the election stops");
+                    return;
+                }
+            },
+            c = ctrl.recv() => match (c, e.as_mut()) {
+                (Some(ElectCtrl::ObserveTerm(t)), Some(m)) => m.observe_term(t, Instant::now()),
+                (Some(ElectCtrl::StaleTerm(t)), Some(m)) => m.on_stale_term(t, Instant::now()),
+                (Some(ElectCtrl::Transfer(to)), Some(m)) => out = m.transfer(to, Instant::now()),
+                (Some(_), None) => {}
+                (None, _) => {
+                    tracing::error!("log election: control channel closed; the election stops");
+                    return;
+                }
+            },
         }
-        if let Some(e) = self.e.as_mut() {
-            e.observe_term(h.term, now);
-            let st = e.status();
+        for msg in out {
+            n = n.wrapping_add(1);
+            net.publish(Outgoing::election(&msg, n)).await;
+        }
+        if let Some(m) = e.as_ref() {
+            let now = Instant::now();
+            let l = Leadership {
+                term: m.term(),
+                producing: m.producing(now),
+                leader: m.leader(),
+            };
+            leadership.send_if_modified(|cur| {
+                if *cur == l {
+                    false
+                } else {
+                    *cur = l;
+                    true
+                }
+            });
+            let st = m.status();
             health.update(|s| s.election = Some(st));
         }
     }
+}
 
-    async fn send(&mut self, net: &dyn Net, out: Vec<crate::log_election::Msg>) {
-        for m in out {
-            self.n = self.n.wrapping_add(1);
-            net.publish(Outgoing::election(&m, self.n)).await;
-        }
+/// The log loop's view of this node for the election.
+struct ElectState {
+    head: Option<Head>,
+    in_sync: bool,
+    not_amnesic: bool,
+}
+
+impl ElectState {
+    fn push(&self, link: Option<&ElectionLink>, f: &Follower) {
+        let Some(l) = link else { return };
+        let v = ElectInputs {
+            head: self.head.clone(),
+            eligible: f.halted().is_none()
+                && self.in_sync
+                && self.not_amnesic
+                && self.head.as_ref().is_some_and(|h| h.on && !h.fenced),
+        };
+        l.inputs.send_if_modified(|cur| {
+            if *cur == v {
+                false
+            } else {
+                *cur = v;
+                true
+            }
+        });
     }
 }
 
@@ -498,47 +640,29 @@ pub async fn run_follower(
         }
     }
     let mut rejoiner = crate::log_rejoin::Rejoiner::new(Instant::now());
-    let mut el = ElectionRun {
-        pending: p.election,
-        e: None,
+    let link = p.election;
+    let mut el = ElectState {
         head: None,
         in_sync: false,
         not_amnesic: false,
-        n: 0,
     };
     if let Ok(h) = p.enclave.head().await {
-        el.on_head(&h, p.health);
+        el.head = Some(h);
+        el.push(link.as_ref(), &f);
     }
     // The XRPL sync check runs IN FLIGHT beside the loop, never inside an arm: a slow XRPL node must not
-    // delay the election arm (a leader's beats) by its timeout.
+    // stall the loop by its timeout.
     let mut xrpl_check: Option<
         std::pin::Pin<Box<dyn std::future::Future<Output = Result<ServerInfo>> + Send + '_>>,
     > = None;
-    let mut elect_tick = tokio::time::interval(Duration::from_millis(200));
-    elect_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
+        // the election task sees halts, sync and amnesia as they change
+        el.push(link.as_ref(), &f);
         tokio::select! {
-            _ = elect_tick.tick() => {
-                let ok = el.eligible(&f);
-                let pos = el.pos();
-                if let Some(e) = el.e.as_mut() {
-                    let out = e.tick(Instant::now(), pos, ok);
-                    let st = e.status();
-                    p.health.update(|s| s.election = Some(st));
-                    el.send(p.net, out).await;
-                }
-            }
             m = inbound.recv() => match m {
-                Some(LogInbound { author, msg: Parsed::Election(m) }) => {
-                    let ok = el.eligible(&f);
-                    let pos = el.pos();
-                    if let Some(e) = el.e.as_mut() {
-                        let out = e.on_msg(author, m, pos, ok, Instant::now());
-                        let st = e.status();
-                        p.health.update(|s| s.election = Some(st));
-                        el.send(p.net, out).await;
-                    }
-                }
+                // the transport routes election messages to the election task; one arriving here
+                // (no election task) is dropped
+                Some(LogInbound { msg: Parsed::Election(_), .. }) => {}
                 Some(LogInbound { author, msg: Parsed::View(r) }) => {
                     let anchor = f.store().last_seq().unwrap_or(0);
                     let ev = views.add(author, r, anchor);
@@ -547,8 +671,8 @@ pub async fn run_follower(
                 }
                 Some(m) => {
                     // a peer's APPLIED header carries its term: a higher one steps this node down
-                    if let (Parsed::Applied(s), Some(e)) = (&m.msg, el.e.as_mut()) {
-                        e.observe_term(s.term, Instant::now());
+                    if let (Parsed::Applied(s), Some(l)) = (&m.msg, link.as_ref()) {
+                        let _ = l.ctrl.try_send(ElectCtrl::ObserveTerm(s.term));
                     }
                     f.on_inbound(p.enclave, m).await;
                     p.health.record(&mut f, None, None, views.hold());
@@ -618,7 +742,8 @@ pub async fn run_follower(
                     }
                     let head = p.enclave.head().await.ok();
                     if let Some(h) = &head {
-                        el.on_head(h, p.health);
+                        el.head = Some(h.clone());
+                        el.push(link.as_ref(), &f);
                     }
                     p.health.record(&mut f, Some(&step), head.as_ref(), views.hold());
                     if !matches!(step, Step::Applied { .. }) || f.halted().is_some() {
@@ -1059,14 +1184,21 @@ mod tests {
             others,
             LogStore::open(d.path()).unwrap(),
         );
-        let health = LogHealth::new("follow");
+        let health = std::sync::Arc::new(LogHealth::new("follow"));
         let (tx, rx) = mpsc::channel(16);
         let e = OneApply {
             code,
             seq: Mutex::new(0),
         };
-        let net = Serves::default();
+        let net = std::sync::Arc::new(Serves::default());
         let x: FixedXrpl = xrpl.into();
+        // the election task, as main wires it (its inbound sender kept alive for the test's length)
+        let (_el_tx, el_rx) = mpsc::channel(16);
+        let election = election.map(|setup| {
+            let (link, task) = election_pair(setup, el_rx);
+            tokio::spawn(run_election(task, net.clone(), health.clone()));
+            link
+        });
         let rj = NoRejoin {
             fork: rejoin == Rj::Fork,
             short: rejoin == Rj::Short,
@@ -1074,13 +1206,13 @@ mod tests {
         };
         let parts = LoopParts {
             enclave: &e,
-            net: &net,
+            net: &*net,
             xrpl: &x,
             health: &health,
             me,
             tick,
             rejoin_enclave: &rj,
-            rejoin_net: &net,
+            rejoin_net: &*net,
             peers: other_members(&members, &me),
             election,
         };

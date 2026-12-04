@@ -1346,6 +1346,8 @@ pub struct P2PNode {
     /// in flight.
     log_store_dir: Option<std::path::PathBuf>,
     log_inbound_tx: Option<mpsc::Sender<crate::log_transport::LogInbound>>,
+    /// 10d-1c: election messages go straight to the election task, never through the log loop.
+    log_election_tx: Option<mpsc::Sender<(PeerId, crate::log_election::Msg)>>,
     log_outbound_rx: Option<mpsc::Receiver<crate::log_transport::LogOutbound>>,
     log_fetches: HashMap<
         request_response::OutboundRequestId,
@@ -1575,6 +1577,7 @@ impl P2PNode {
             member_peers: None,
             log_store_dir: None,
             log_inbound_tx: None,
+            log_election_tx: None,
             log_outbound_rx: None,
             log_fetches: HashMap::new(),
             log_head_reports: HashMap::new(),
@@ -1941,6 +1944,20 @@ impl P2PNode {
         Ok(())
     }
 
+    /// 10d-1c: hand election messages to the election task directly (members only, like every log
+    /// message). Without it they go to the log loop, which drops them.
+    pub fn enable_election(
+        &mut self,
+        tx: mpsc::Sender<(PeerId, crate::log_election::Msg)>,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            self.log_inbound_tx.is_some(),
+            "the election needs the log transport"
+        );
+        self.log_election_tx = Some(tx);
+        Ok(())
+    }
+
     /// D11.3 rejoin: answer member peers' head-report requests through `asks` (a task that asks this
     /// node's enclave). Without it, requests are refused (the requester sees a failed attempt).
     pub fn enable_head_reports(
@@ -2058,13 +2075,18 @@ impl P2PNode {
         }
         let Some(author) = message.source else { return };
         match crate::log_wire::parse_gossip(&message.data) {
+            // never `.await` a consumer here: a busy log loop must not stall this swarm, which also
+            // carries the leader's beats. A full queue drops the message; the follower fetches what it
+            // misses by seq, and the election tolerates loss.
+            Ok(crate::log_wire::Parsed::Election(m)) if self.log_election_tx.is_some() => {
+                let etx = self.log_election_tx.as_ref().expect("checked");
+                if let Err(e) = etx.try_send((author, m)) {
+                    warn!("election queue: dropping a message ({e})");
+                }
+            }
             Ok(msg) => {
-                if tx
-                    .send(crate::log_transport::LogInbound { author, msg })
-                    .await
-                    .is_err()
-                {
-                    warn!("log loop is gone; dropping log message");
+                if let Err(e) = tx.try_send(crate::log_transport::LogInbound { author, msg }) {
+                    warn!("log queue: dropping a log message ({e})");
                 }
             }
             Err(e) => warn!(author = %author, "invalid log message: {:#}", e),
@@ -7429,6 +7451,8 @@ mod tests {
         node: TestNode,
         inbound: mpsc::Receiver<crate::log_transport::LogInbound>,
         outbound: mpsc::Sender<crate::log_transport::LogOutbound>,
+        /// 10d-1c: election messages, routed past the log loop
+        elect: mpsc::Receiver<(PeerId, crate::log_election::Msg)>,
     }
 
     async fn spawn_log_node(
@@ -7456,6 +7480,8 @@ mod tests {
         node.set_member_peers(members);
         node.enable_log_transport(dir.to_path_buf(), in_tx, out_rx)
             .expect("log transport on");
+        let (el_tx, elect) = mpsc::channel(64);
+        node.enable_election(el_tx).expect("election on");
         // Head reports: this node's "enclave" answers with the challenge's first byte repeated, so a
         // test can tell the answer was made over the requester's challenge.
         let (ask_tx, mut ask_rx) = mpsc::channel::<crate::log_transport::HeadReportAsk>(8);
@@ -7489,7 +7515,86 @@ mod tests {
             },
             inbound,
             outbound,
+            elect,
         }
+    }
+
+    /// 10d-1c beat independence: a log loop that stopped draining its queue (a long re-sync, a slow
+    /// apply) must not delay election messages. B's log queue is never read; A floods it with
+    /// announcements far past its capacity, then sends beats, which B's election channel must receive.
+    /// If the transport awaited the log queue, B's swarm would stall at the 65th message and no beat
+    /// would arrive.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stalled_log_loop_does_not_delay_election_messages() {
+        let (ka, kb) = (Keypair::generate_ed25519(), Keypair::generate_ed25519());
+        let (ia, ib) = (ka.public().to_peer_id(), kb.public().to_peer_id());
+        let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let a = spawn_log_node(&[], vec![ia, ib], ka, da.path()).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let mut b = spawn_log_node(&[&a.node.addr], vec![ia, ib], kb, db.path()).await;
+        // mesh formation: A beats until B's election channel hears one (the log queue is untouched)
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        let mut n = 0u64;
+        loop {
+            assert!(tokio::time::Instant::now() < deadline, "mesh never formed");
+            n += 1;
+            let beat = crate::log_election::Msg::Beat { term: 1 };
+            a.outbound
+                .send(crate::log_transport::LogOutbound::Publish(
+                    crate::log_transport::Outgoing::election(&beat, n),
+                ))
+                .await
+                .unwrap();
+            if let Ok(Some(_)) =
+                tokio::time::timeout(Duration::from_millis(300), b.elect.recv()).await
+            {
+                break;
+            }
+        }
+        while b.elect.try_recv().is_ok() {}
+        // flood B's log queue (capacity 64) well past full; nobody reads it
+        for k in 0..300u64 {
+            let g = crate::log_wire::announce_for(10 + k, &[6; 32], b"x").unwrap();
+            a.outbound
+                .send(crate::log_transport::LogOutbound::Publish(
+                    crate::log_transport::Outgoing::unchecked(g),
+                ))
+                .await
+                .unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let mut got = None;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while got.is_none() && tokio::time::Instant::now() < deadline {
+            n += 1;
+            let beat = crate::log_election::Msg::Beat { term: 7 };
+            a.outbound
+                .send(crate::log_transport::LogOutbound::Publish(
+                    crate::log_transport::Outgoing::election(&beat, n),
+                ))
+                .await
+                .unwrap();
+            if let Ok(Some((from, m))) =
+                tokio::time::timeout(Duration::from_millis(300), b.elect.recv()).await
+            {
+                if m == (crate::log_election::Msg::Beat { term: 7 }) {
+                    got = Some(from);
+                }
+            }
+        }
+        assert_eq!(
+            got,
+            Some(ia),
+            "a beat after the flood never reached the election"
+        );
+        // control: the log queue did fill (the flood reached B), so the beat really went past it
+        let mut queued = 0;
+        while b.inbound.try_recv().is_ok() {
+            queued += 1;
+        }
+        assert_eq!(queued, 64, "the flood must have filled B's log queue");
+        a.node.task.abort();
+        b.node.task.abort();
     }
 
     async fn fetch(
