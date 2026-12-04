@@ -2991,6 +2991,7 @@ async fn main() -> Result<()> {
                 // 10d-1c: the election runs in its own task, fed straight by the transport
                 let (el_tx, el_rx) = tokio::sync::mpsc::channel(256);
                 p2p_node.enable_election(el_tx)?;
+                p2p_node.report_drops_to(log_health.clone());
                 let (election_link, election_task) = log_node::election_pair(election_setup, el_rx);
                 tokio::spawn(log_node::run_election(
                     election_task,

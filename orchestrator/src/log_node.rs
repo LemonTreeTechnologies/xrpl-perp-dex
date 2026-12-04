@@ -298,8 +298,25 @@ pub struct LogStatus {
     pub sync: SyncStatus,
     /// 10d-1b: the log leader election (absent before genesis or without it).
     pub election: Option<crate::log_election::Status>,
+    /// 10d-1c: messages the transport dropped because a consumer's queue was full (it never waits on
+    /// one). A count that keeps rising means that consumer is persistently too slow.
+    pub queue_drops: QueueDrops,
     pub alarms_total: u64,
     pub recent_alarms: Vec<String>,
+}
+
+/// Per-queue drop counts (see [`LogStatus::queue_drops`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct QueueDrops {
+    pub log: u64,
+    pub election: u64,
+}
+
+/// Which consumer's queue a dropped message was meant for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DropQueue {
+    Log,
+    Election,
 }
 
 impl LogStatus {
@@ -338,6 +355,20 @@ impl LogHealth {
 
     pub fn set_mode(&self, mode: &'static str) {
         self.update(|s| s.mode = mode);
+    }
+
+    /// Count one message the transport dropped for a full queue; the new total for that queue.
+    pub fn count_drop(&self, q: DropQueue) -> u64 {
+        let mut n = 0;
+        self.update(|s| {
+            let c = match q {
+                DropQueue::Log => &mut s.queue_drops.log,
+                DropQueue::Election => &mut s.queue_drops.election,
+            };
+            *c = c.saturating_add(1);
+            n = *c;
+        });
+        n
     }
 
     pub(crate) fn update(&self, f: impl FnOnce(&mut LogStatus)) {

@@ -1348,6 +1348,8 @@ pub struct P2PNode {
     log_inbound_tx: Option<mpsc::Sender<crate::log_transport::LogInbound>>,
     /// 10d-1c: election messages go straight to the election task, never through the log loop.
     log_election_tx: Option<mpsc::Sender<(PeerId, crate::log_election::Msg)>>,
+    /// Where dropped log/election messages are counted (the node's log status).
+    log_health: Option<Arc<crate::log_node::LogHealth>>,
     log_outbound_rx: Option<mpsc::Receiver<crate::log_transport::LogOutbound>>,
     log_fetches: HashMap<
         request_response::OutboundRequestId,
@@ -1578,6 +1580,7 @@ impl P2PNode {
             log_store_dir: None,
             log_inbound_tx: None,
             log_election_tx: None,
+            log_health: None,
             log_outbound_rx: None,
             log_fetches: HashMap::new(),
             log_head_reports: HashMap::new(),
@@ -1958,6 +1961,15 @@ impl P2PNode {
         Ok(())
     }
 
+    /// Count the log and election messages dropped for a full queue in this status.
+    pub fn report_drops_to(&mut self, health: Arc<crate::log_node::LogHealth>) {
+        self.log_health = Some(health);
+    }
+
+    fn count_drop(&self, q: crate::log_node::DropQueue) -> u64 {
+        self.log_health.as_ref().map_or(0, |h| h.count_drop(q))
+    }
+
     /// D11.3 rejoin: answer member peers' head-report requests through `asks` (a task that asks this
     /// node's enclave). Without it, requests are refused (the requester sees a failed attempt).
     pub fn enable_head_reports(
@@ -2081,12 +2093,17 @@ impl P2PNode {
             Ok(crate::log_wire::Parsed::Election(m)) if self.log_election_tx.is_some() => {
                 let etx = self.log_election_tx.as_ref().expect("checked");
                 if let Err(e) = etx.try_send((author, m)) {
-                    warn!("election queue: dropping a message ({e})");
+                    let n = self.count_drop(crate::log_node::DropQueue::Election);
+                    warn!(
+                        dropped_total = n,
+                        "election queue: dropping a message ({e})"
+                    );
                 }
             }
             Ok(msg) => {
                 if let Err(e) = tx.try_send(crate::log_transport::LogInbound { author, msg }) {
-                    warn!("log queue: dropping a log message ({e})");
+                    let n = self.count_drop(crate::log_node::DropQueue::Log);
+                    warn!(dropped_total = n, "log queue: dropping a log message ({e})");
                 }
             }
             Err(e) => warn!(author = %author, "invalid log message: {:#}", e),
@@ -7453,6 +7470,7 @@ mod tests {
         outbound: mpsc::Sender<crate::log_transport::LogOutbound>,
         /// 10d-1c: election messages, routed past the log loop
         elect: mpsc::Receiver<(PeerId, crate::log_election::Msg)>,
+        health: Arc<crate::log_node::LogHealth>,
     }
 
     async fn spawn_log_node(
@@ -7482,6 +7500,8 @@ mod tests {
             .expect("log transport on");
         let (el_tx, elect) = mpsc::channel(64);
         node.enable_election(el_tx).expect("election on");
+        let health = Arc::new(crate::log_node::LogHealth::new("follow"));
+        node.report_drops_to(health.clone());
         // Head reports: this node's "enclave" answers with the challenge's first byte repeated, so a
         // test can tell the answer was made over the requester's challenge.
         let (ask_tx, mut ask_rx) = mpsc::channel::<crate::log_transport::HeadReportAsk>(8);
@@ -7516,6 +7536,7 @@ mod tests {
             inbound,
             outbound,
             elect,
+            health,
         }
     }
 
@@ -7593,6 +7614,10 @@ mod tests {
             queued += 1;
         }
         assert_eq!(queued, 64, "the flood must have filled B's log queue");
+        // the drops are counted in B's status, per queue (the election queue was drained: no drop)
+        let d = b.health.snapshot().queue_drops;
+        assert!(d.log > 0, "dropped log messages must be counted: {d:?}");
+        assert_eq!(d.election, 0, "{d:?}");
         a.node.task.abort();
         b.node.task.abort();
     }
