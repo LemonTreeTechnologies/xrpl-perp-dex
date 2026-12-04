@@ -2988,6 +2988,19 @@ async fn main() -> Result<()> {
                 let (in_tx, in_rx) = tokio::sync::mpsc::channel(256);
                 let (out_tx, out_rx) = tokio::sync::mpsc::channel(256);
                 p2p_node.enable_log_transport(dir, in_tx, out_rx)?;
+                // 10d-1c: the election runs in its own task, fed straight by the transport
+                let (el_tx, el_rx) = tokio::sync::mpsc::channel(256);
+                p2p_node.enable_election(el_tx)?;
+                p2p_node.report_drops_to(log_health.clone());
+                let (election_link, election_task) = log_node::election_pair(election_setup, el_rx);
+                tokio::spawn(log_node::run_election(
+                    election_task,
+                    std::sync::Arc::new(log_node::NetAdapter {
+                        tx: out_tx.clone(),
+                        fetch_timeout: Duration::from_secs(15),
+                    }),
+                    log_health.clone(),
+                ));
                 // D11.3: answer the other members' rejoin head-report requests from this enclave.
                 let (ask_tx, ask_rx) = tokio::sync::mpsc::channel(8);
                 p2p_node.enable_head_reports(ask_tx)?;
@@ -3034,7 +3047,7 @@ async fn main() -> Result<()> {
                         rejoin_enclave: &enclave,
                         rejoin_net: &net,
                         peers,
-                        election: Some(election_setup),
+                        election: Some(election_link),
                     };
                     let gate = log_sync::SyncGate::new(log_sync::SyncCfg::default());
                     log_node::run_follower(follower, views, gate, in_rx, parts).await;
