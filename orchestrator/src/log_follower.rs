@@ -91,6 +91,13 @@ pub enum Alarm {
     ViewSplit { seq: u64 },
     /// C1: `peer` reported two different views for `seq`.
     ViewEquivocation { seq: u64, peer: PeerId },
+    /// S0: the enclave reports fenced; this node takes no part (repair is an operator action).
+    Fenced,
+    /// D11.3 rejoin: the members' reports prove a fork (the enclave fenced itself).
+    RejoinFork,
+    /// D11.3 rejoin: `rounds` consecutive rounds without a quorum of reports (this node stays amnesic:
+    /// it applies, but it cannot lead, sign or certify).
+    RejoinStuck { rounds: u32 },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -184,6 +191,14 @@ impl Follower {
         self.halt(seq, crate::log_client::rc::DIVERGED);
     }
 
+    /// S0 / D11.3: stop this node's participation for a reason found outside the follower (fenced at
+    /// start, a rejoin fork proof). Sticky, like an enclave DIVERGED.
+    pub fn halt_with(&mut self, a: Alarm, code: i64) {
+        self.raise(a);
+        let seq = self.anchor();
+        self.halt(seq, code);
+    }
+
     fn raise(&mut self, a: Alarm) {
         if self.raised.insert(a.clone()) {
             tracing::error!(alarm = ?a, "replicated log alarm");
@@ -228,6 +243,7 @@ impl Follower {
             | Alarm::ViewEquivocation { seq, .. } => *seq > floor,
             Alarm::ViewMinority { .. } => true,
             Alarm::Halted { .. } => true,
+            Alarm::Fenced | Alarm::RejoinFork | Alarm::RejoinStuck { .. } => true,
         });
     }
 

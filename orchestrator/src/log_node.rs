@@ -177,6 +177,40 @@ impl Enclave for EnclaveAdapter {
     }
 }
 
+#[async_trait]
+impl crate::log_rejoin::RejoinEnclave for EnclaveAdapter {
+    async fn rejoin_challenge(&self) -> Result<[u8; 32], LogError> {
+        self.client.rejoin_challenge().await
+    }
+    async fn rejoin(&self, reports: &[u8]) -> Result<(), LogError> {
+        self.client
+            .rejoin(reports, &self.account_id, &self.session_key)
+            .await
+    }
+}
+
+/// D11.3: answer member peers' head-report requests with this node's enclave-signed report over THEIR
+/// challenge. A refusal (fenced, unsealed, off, amnesic peers asking) is answered with "no report".
+pub async fn serve_head_reports(
+    enclave: EnclaveAdapter,
+    mut asks: mpsc::Receiver<crate::log_transport::HeadReportAsk>,
+) {
+    while let Some(a) = asks.recv().await {
+        let r = match enclave
+            .client
+            .head_report(&a.challenge, &enclave.account_id, &enclave.session_key)
+            .await
+        {
+            Ok(r) => Some(r),
+            Err(e) => {
+                tracing::warn!("head report refused by this node's enclave: {e}");
+                None
+            }
+        };
+        let _ = a.reply.send(r);
+    }
+}
+
 /// The network, as the follower sees it: the p2p node's log channel.
 pub struct NetAdapter {
     pub tx: mpsc::Sender<LogOutbound>,
@@ -210,6 +244,30 @@ impl Net for NetAdapter {
     async fn publish(&self, out: Outgoing) {
         if self.tx.send(LogOutbound::Publish(out)).await.is_err() {
             tracing::warn!("p2p log channel closed; publish dropped");
+        }
+    }
+}
+
+#[async_trait]
+impl crate::log_rejoin::RejoinNet for NetAdapter {
+    async fn head_report(
+        &self,
+        peer: PeerId,
+        challenge: [u8; 32],
+    ) -> anyhow::Result<Option<Vec<u8>>> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(LogOutbound::HeadReport {
+                challenge,
+                peer,
+                reply,
+            })
+            .await
+            .map_err(|_| anyhow::anyhow!("p2p log channel closed"))?;
+        match tokio::time::timeout(self.fetch_timeout, rx).await {
+            Ok(Ok(r)) => r,
+            Ok(Err(_)) => bail!("head report dropped"),
+            Err(_) => bail!("head report timed out"),
         }
     }
 }
@@ -339,6 +397,11 @@ pub struct LoopParts<'a> {
     /// This node's peer id (its own view reports are filed under it).
     pub me: PeerId,
     pub tick: Duration,
+    /// S1: the rejoin after every start (the same enclave and network, seen through their rejoin
+    /// calls) and the members asked for head reports (every member but this node).
+    pub rejoin_enclave: &'a dyn crate::log_rejoin::RejoinEnclave,
+    pub rejoin_net: &'a dyn crate::log_rejoin::RejoinNet,
+    pub peers: Vec<PeerId>,
 }
 
 /// Act on the view compare's findings: a minority of one halts this node; the rest are alarms.
@@ -366,6 +429,14 @@ pub async fn run_follower(
 ) {
     let mut ticker = tokio::time::interval(p.tick);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // S0: a node whose enclave is fenced at start takes no part; repair is an operator action.
+    if let Ok(h) = p.enclave.head().await {
+        if crate::log_rejoin::start_decision(&h) == crate::log_rejoin::Start::Fenced {
+            f.halt_with(Alarm::Fenced, crate::log_client::rc::FENCED);
+            p.health.record(&mut f, None, Some(&h), views.hold());
+        }
+    }
+    let mut rejoiner = crate::log_rejoin::Rejoiner::new(Instant::now());
     loop {
         tokio::select! {
             m = inbound.recv() => match m {
@@ -385,6 +456,25 @@ pub async fn run_follower(
                 }
             },
             _ = ticker.tick() => {
+                // S1: rejoin after every start (and re-probe: an enclave restarted under this host is
+                // amnesic again). Independent of XRPL sync; never while halted.
+                if f.halted().is_none() && rejoiner.due(Instant::now()) {
+                    let r = crate::log_rejoin::round(p.rejoin_enclave, p.rejoin_net, &p.peers).await;
+                    match rejoiner.on_round(&r, Instant::now()) {
+                        crate::log_rejoin::Event::Halt(c) if c == crate::log_client::rc::REJOIN_FORK => {
+                            f.halt_with(Alarm::RejoinFork, c)
+                        }
+                        crate::log_rejoin::Event::Halt(c) => f.halt_with(Alarm::Fenced, c),
+                        crate::log_rejoin::Event::Stuck { rounds } => f.alarm(Alarm::RejoinStuck { rounds }),
+                        crate::log_rejoin::Event::Settled => {
+                            if let crate::log_rejoin::Round::Accepted { reports } = r {
+                                tracing::info!(reports, "log rejoin accepted; this node leaves amnesia once caught up");
+                            }
+                        }
+                        crate::log_rejoin::Event::None => {}
+                    }
+                    p.health.record(&mut f, None, None, views.hold());
+                }
                 let verdict = match p.xrpl.server_info().await {
                     Ok(si) => {
                         let v = gate.evaluate(&si, Instant::now());
@@ -753,6 +843,37 @@ mod tests {
         }
     }
 
+    /// A rejoin double: not amnesic (the probe answers OK), unless `fork`.
+    #[derive(Default)]
+    struct NoRejoin {
+        fork: bool,
+        probes: Mutex<u32>,
+    }
+
+    #[async_trait]
+    impl crate::log_rejoin::RejoinEnclave for NoRejoin {
+        async fn rejoin_challenge(&self) -> Result<[u8; 32], LogError> {
+            Ok([1; 32])
+        }
+        async fn rejoin(&self, _: &[u8]) -> Result<(), LogError> {
+            *self.probes.lock().unwrap() += 1;
+            if self.fork {
+                Err(LogError::Enclave(crate::log_client::LogOutcome::from_rc(
+                    rc::REJOIN_FORK,
+                )))
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    #[async_trait]
+    impl crate::log_rejoin::RejoinNet for Serves {
+        async fn head_report(&self, _: PeerId, _: [u8; 32]) -> anyhow::Result<Option<Vec<u8>>> {
+            Ok(None)
+        }
+    }
+
     struct FixedXrpl(ServerInfo);
 
     #[async_trait]
@@ -782,6 +903,18 @@ mod tests {
         me: PeerId,
         members: Vec<PeerId>,
     ) -> (LogStatus, Vec<crate::log_wire::LogGossip>) {
+        run_stages_with(false, code, tick, xrpl, stages, me, members).await
+    }
+
+    async fn run_stages_with(
+        rejoin_fork: bool,
+        code: i64,
+        tick: Duration,
+        xrpl: ServerInfo,
+        stages: Vec<(Vec<LogInbound>, Until)>,
+        me: PeerId,
+        members: Vec<PeerId>,
+    ) -> (LogStatus, Vec<crate::log_wire::LogGossip>) {
         let d = tempfile::tempdir().unwrap();
         let others = other_members(&members, &me);
         let f = Follower::new(
@@ -797,6 +930,10 @@ mod tests {
         };
         let net = Serves::default();
         let x = FixedXrpl(xrpl);
+        let rj = NoRejoin {
+            fork: rejoin_fork,
+            ..Default::default()
+        };
         let parts = LoopParts {
             enclave: &e,
             net: &net,
@@ -804,6 +941,9 @@ mod tests {
             health: &health,
             me,
             tick,
+            rejoin_enclave: &rj,
+            rejoin_net: &net,
+            peers: other_members(&members, &me),
         };
         let run = run_follower(
             f,
@@ -869,6 +1009,29 @@ mod tests {
         // One tick (the first fires at once; the next is an hour away): catching up must not wait for ticks.
         let s = run_until(0, Duration::from_secs(3600), |s| s.stored_seq == Some(3)).await;
         assert_eq!((s.enclave_seq, s.halted, s.diverged), (3, None, false));
+    }
+
+    #[tokio::test]
+    async fn s1_a_rejoin_fork_proof_halts_before_anything_is_applied() {
+        let me = PeerId::random();
+        let (s, published) = run_stages_with(
+            true,
+            0,
+            Duration::from_secs(3600),
+            synced(),
+            vec![(vec![], Box::new(|s: &LogStatus| s.halted.is_some()))],
+            me,
+            vec![me, PeerId::random(), PeerId::random()],
+        )
+        .await;
+        assert_eq!(s.halted, Some(rc::REJOIN_FORK));
+        assert!(
+            s.recent_alarms.iter().any(|a| a == "RejoinFork"),
+            "{:?}",
+            s.recent_alarms
+        );
+        assert_eq!(s.stored_seq, None, "nothing applied after the fork proof");
+        assert!(published.is_empty());
     }
 
     #[tokio::test]

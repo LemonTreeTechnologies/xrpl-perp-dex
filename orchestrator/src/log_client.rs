@@ -33,6 +33,25 @@ pub mod rc {
     pub const ERR_FENCED: i64 = -128;
     /// No log before genesis: the log's trust section is not seeded yet.
     pub const OFF: i64 = -134;
+    /// Log mode is one-way: genesis on an enclave already in log mode.
+    pub const LOG_MODE: i64 = -125;
+    /// D11.3: fewer than q distinct authenticated head reports from OTHER members.
+    pub const REJOIN_SHORT: i64 = -157;
+    /// D11.3: two reports at the same seq and term with different chain hashes, or this node holds
+    /// another batch at the target (it fences).
+    pub const REJOIN_FORK: i64 = -158;
+    /// D11.3: this enclave restarted and has not rejoined (it may not lead, sign or certify).
+    pub const AMNESIC: i64 = -159;
+    /// D11.3: this node's head is ahead of its sealed state.
+    pub const UNSEALED: i64 = -160;
+    /// Inc 11 genesis: quorum above num/den or below the 80% floor.
+    pub const GENESIS_QUORUM: i64 = -162;
+    /// Inc 11 genesis: the governance key did not sign this exact descriptor.
+    pub const GENESIS_GOV: i64 = -163;
+    /// Inc 11 genesis: a malformed descriptor or signature list.
+    pub const GENESIS_BAD: i64 = -164;
+    /// Inc 11 genesis: the state's price-publisher dials differ from the descriptor's.
+    pub const GENESIS_DIALS: i64 = -165;
     /// The ecall did not run (enclave not initialised, SGX status, malformed account on the host side).
     pub const NOT_RUN: i64 = -1000;
 }
@@ -65,7 +84,7 @@ impl LogOutcome {
             rc::GAP | rc::NOT_YET | rc::STALE | rc::BAD_BLOB | rc::BAD_SIG => {
                 LogOutcome::Transient(code)
             }
-            rc::DIVERGED | rc::FENCED | rc::PROLOGUE_FAILED | rc::ERR_FENCED => {
+            rc::DIVERGED | rc::FENCED | rc::PROLOGUE_FAILED | rc::ERR_FENCED | rc::REJOIN_FORK => {
                 LogOutcome::Halted(code)
             }
             rc::OFF => LogOutcome::Off,
@@ -449,6 +468,97 @@ impl LogClient {
         })
     }
 
+    /// D11.3: a fresh in-enclave challenge for this node's rejoin (one use).
+    pub async fn rejoin_challenge(&self) -> Result<[u8; 32], LogError> {
+        let v = self.post("/perp/log/rejoin_challenge", json!({})).await?;
+        Self::shape(v, |v| hex32(v, "challenge"))
+    }
+
+    /// D11.3: this node's enclave-signed head report over a PEER's challenge (a member signature).
+    pub async fn head_report(
+        &self,
+        challenge: &[u8; 32],
+        account_id: &str,
+        session_key: &[u8; 32],
+    ) -> Result<Vec<u8>, LogError> {
+        let v = self
+            .post(
+                "/perp/log/head_report",
+                json!({"challenge": hex::encode(challenge), "account_id": account_id, "session_key": hex::encode(session_key)}),
+            )
+            .await?;
+        Self::shape(v, |v| {
+            let r = hexv(v, "report")?;
+            anyhow::ensure!(
+                r.len() == crate::log_transport::HEAD_REPORT_LEN,
+                "head report of {} bytes",
+                r.len()
+            );
+            Ok(r)
+        })
+    }
+
+    /// D11.3: hand the enclave the members' reports over its last challenge (concatenated). `Ok` also
+    /// when the enclave is not amnesic (nothing to do); with no reports, that makes it a cheap probe.
+    pub async fn rejoin(
+        &self,
+        reports: &[u8],
+        account_id: &str,
+        session_key: &[u8; 32],
+    ) -> Result<(), LogError> {
+        self.post(
+            "/perp/log/rejoin",
+            json!({"reports": hex::encode(reports), "account_id": account_id, "session_key": hex::encode(session_key)}),
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Inc 11: seed the log (one-way) from the owner-signed 52-byte genesis descriptor.
+    pub async fn genesis_seed(&self, descriptor: &[u8], gov_sigs: &[u8]) -> Result<(), LogError> {
+        self.post(
+            "/perp/log/genesis_seed",
+            json!({"descriptor": hex::encode(descriptor), "gov_sigs": hex::encode(gov_sigs)}),
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// The sealed signer list's epoch digest, or `None` before the list is bootstrapped.
+    pub async fn membership_epoch_digest(&self) -> Result<Option<[u8; 32]>, LogError> {
+        let v = self.get("/admin/signerlist/epoch-digest").await?;
+        Self::shape(v, |v| {
+            anyhow::ensure!(
+                v.get("status").and_then(Value::as_str) == Some("ok"),
+                "epoch digest status"
+            );
+            if v.get("bootstrapped").and_then(Value::as_bool) != Some(true) {
+                return Ok(None);
+            }
+            Ok(Some(hex32(v, "epoch_digest")?))
+        })
+    }
+
+    /// This enclave's MRENCLAVE (`/version`, served at the root, not under `/v1`).
+    pub async fn mrenclave(&self) -> Result<[u8; 32], LogError> {
+        let root = self.base_url.strip_suffix("/v1").unwrap_or(&self.base_url);
+        let v = self
+            .send(self.client.get(format!("{root}/version")))
+            .await?;
+        Self::shape(v, |v| hex32(v, "mrenclave"))
+    }
+
+    /// The attested clock: (ledger seq, close time in seconds since the Ripple epoch); (0, 0) when unset.
+    pub async fn attested_clock(&self) -> Result<(u64, u64), LogError> {
+        let v = self.get("/perp/attested-clock/status").await?;
+        Self::shape(v, |v| {
+            Ok((
+                u64f(v, "attested_ledger_seq")?,
+                u64f(v, "attested_close_time_ripple_epoch")?,
+            ))
+        })
+    }
+
     /// Apply one batch: this node's APPLIED share (empty when the apply signs none) and its view.
     pub async fn apply(
         &self,
@@ -502,7 +612,7 @@ mod tests {
         for c in [-60, -61, -67, -68, -70] {
             assert_eq!(LogOutcome::from_rc(c), LogOutcome::Transient(c), "code {c}");
         }
-        for c in [-62, -69, -71, -128] {
+        for c in [-62, -69, -71, -128, -158] {
             assert_eq!(LogOutcome::from_rc(c), LogOutcome::Halted(c), "code {c}");
         }
         assert_eq!(LogOutcome::from_rc(-134), LogOutcome::Off);
@@ -628,6 +738,93 @@ mod tests {
             let c = LogClient::new(&serve(body(v.clone())).await).unwrap();
             assert!(c.probe().await.is_err(), "{v} read as a mode");
         }
+    }
+
+    #[tokio::test]
+    async fn rejoin_and_genesis_routes_carry_the_wire_contract() {
+        let app = Router::new()
+            .route(
+                "/v1/perp/log/rejoin_challenge",
+                post(|| async { Json(json!({"status":"success","challenge":"07".repeat(32)})) }),
+            )
+            .route(
+                "/v1/perp/log/head_report",
+                post(|Json(b): Json<Value>| async move {
+                    assert_eq!(b["challenge"], "07".repeat(32));
+                    assert_eq!(b["account_id"], "rMe");
+                    assert_eq!(b["session_key"], "11".repeat(32));
+                    let n = if b["challenge"] == "07".repeat(32) { 162 } else { 0 };
+                    Json(json!({"status":"success","report":"ab".repeat(n)}))
+                }),
+            )
+            .route(
+                "/v1/perp/log/rejoin",
+                post(|Json(b): Json<Value>| async move {
+                    assert_eq!(b["account_id"], "rMe");
+                    if b["reports"] == "" {
+                        (StatusCode::OK, Json(json!({"status":"success"})))
+                    } else {
+                        (StatusCode::CONFLICT, Json(json!({"status":"error","ret":-158})))
+                    }
+                }),
+            )
+            .route(
+                "/v1/perp/log/genesis_seed",
+                post(|Json(b): Json<Value>| async move {
+                    assert_eq!(b["descriptor"], "aa".repeat(52));
+                    assert_eq!(b["gov_sigs"], "bb".repeat(64));
+                    (StatusCode::CONFLICT, Json(json!({"status":"error","ret":-163})))
+                }),
+            )
+            .route(
+                "/v1/admin/signerlist/epoch-digest",
+                get(|| async { Json(json!({"status":"ok","bootstrapped":true,"epoch":2,"epoch_digest":"cd".repeat(32)})) }),
+            )
+            .route(
+                "/v1/perp/attested-clock/status",
+                get(|| async { Json(json!({"status":"ok","attested_ledger_seq":196500,"attested_close_time_ripple_epoch":800,"has_attested_time":true})) }),
+            )
+            .route(
+                "/version",
+                get(|| async { Json(json!({"mrenclave":"ef".repeat(32)})) }),
+            );
+        let c = LogClient::new(&serve(app).await).unwrap();
+        let ch = c.rejoin_challenge().await.unwrap();
+        assert_eq!(ch, [7; 32]);
+        assert_eq!(
+            c.head_report(&ch, "rMe", &[0x11; 32]).await.unwrap(),
+            vec![0xab; 162]
+        );
+        c.rejoin(&[], "rMe", &[0x11; 32]).await.unwrap();
+        assert!(matches!(
+            c.rejoin(&[1], "rMe", &[0x11; 32]).await,
+            Err(LogError::Enclave(LogOutcome::Halted(rc::REJOIN_FORK)))
+        ));
+        assert!(matches!(
+            c.genesis_seed(&[0xaa; 52], &[0xbb; 64]).await,
+            Err(LogError::Enclave(LogOutcome::Refused(rc::GENESIS_GOV)))
+        ));
+        assert_eq!(c.membership_epoch_digest().await.unwrap(), Some([0xcd; 32]));
+        assert_eq!(c.attested_clock().await.unwrap(), (196500, 800));
+        assert_eq!(
+            c.mrenclave().await.unwrap(),
+            [0xef; 32],
+            "/version at the root, not under /v1"
+        );
+
+        // the soft "not bootstrapped" state, and a report of the wrong length is refused
+        let app = Router::new()
+            .route(
+                "/v1/admin/signerlist/epoch-digest",
+                get(|| async { Json(json!({"status":"ok","bootstrapped":false})) }),
+            )
+            .route(
+                "/v1/perp/log/head_report",
+                post(|| async { Json(json!({"status":"success","report":"ab".repeat(161)})) }),
+            );
+        let c = LogClient::new(&serve(app).await).unwrap();
+        assert_eq!(c.membership_epoch_digest().await.unwrap(), None);
+        assert!(c.head_report(&[0; 32], "rMe", &[0x11; 32]).await.is_err());
     }
 
     #[tokio::test]
