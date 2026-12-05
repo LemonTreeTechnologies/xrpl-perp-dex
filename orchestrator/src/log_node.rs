@@ -324,6 +324,11 @@ pub struct LogStatus {
     pub final_seq: Option<u64>,
     /// 10d-1d O-a: the producer holds its next batch until this stored batch is certified.
     pub producer_waits_cert: Option<u64>,
+    /// 10d-1d O-b: this node's batch at this seq was replaced by the cluster's certified one (it is not
+    /// in the cluster's history); the node is halted.
+    pub orphaned_seq: Option<u64>,
+    /// The term of the orphaned batch.
+    pub orphaned_term: Option<u64>,
     /// This node stopped following (code of the refusal).
     pub halted: Option<i64>,
     /// This node's replicated state differs from the log it was given: its reads are not the cluster's.
@@ -424,6 +429,8 @@ impl LogHealth {
             }
             s.stored_seq = f.store().last_seq();
             s.final_seq = f.final_seq();
+            s.orphaned_seq = f.orphaned().map(|(q, _)| q);
+            s.orphaned_term = f.orphaned().map(|(_, t)| t);
             s.halted = f.halted();
             s.diverged = matches!(f.halted(), Some(c) if c == crate::log_client::rc::DIVERGED);
             if let Some(step) = step {

@@ -95,6 +95,10 @@ pub enum Alarm {
     Fenced,
     /// D11.3 rejoin: the members' reports prove a fork (the enclave fenced itself).
     RejoinFork,
+    /// 10d-1d O-b: this node's stored batch `seq` (its term `term`) never got a certificate, and the
+    /// cluster certified a different batch at `seq`. The batch is orphaned: its orders are not in the
+    /// cluster's history, and this node halts (it is recovered by operator action).
+    Orphaned { seq: u64, term: u64 },
     /// D11.3 rejoin: `rounds` consecutive rounds without a quorum of reports (this node stays amnesic:
     /// it applies, but it cannot lead, sign or certify).
     RejoinStuck { rounds: u32 },
@@ -160,6 +164,8 @@ pub struct Follower {
     final_seq: Option<u64>,
     /// 10d-1d F4: the lowest stored seq without a certificate, and since when it has been that.
     cert_gap: Option<(u64, Instant)>,
+    /// 10d-1d O-b: this node's own batch that the cluster replaced (seq, term). Sticky.
+    orphaned: Option<(u64, u64)>,
     raised: HashSet<Alarm>,
     alarms: Vec<Alarm>,
     halted: Option<i64>,
@@ -179,6 +185,7 @@ impl Follower {
             stale_since: None,
             final_seq: None,
             cert_gap: None,
+            orphaned: None,
             raised: HashSet::new(),
             alarms: Vec::new(),
             halted: None,
@@ -327,6 +334,71 @@ impl Follower {
         self.halted
     }
 
+    /// 10d-1d O-b: the seq and term of this node's batch the cluster replaced, once detected.
+    pub fn orphaned(&self) -> Option<(u64, u64)> {
+        self.orphaned
+    }
+
+    /// 10d-1d O-b, called when the enclave refused `next` as DIVERGED: is this node's last stored batch
+    /// (`next` - 1) an orphan? Only if it has no certificate here AND a peer serves a different batch at
+    /// that seq whose certificate the enclave verifies at quorum: two members applied the cluster's batch,
+    /// so this node's never will be. A peer's record alone proves nothing (anyone can serve bytes); the
+    /// certificate is the proof.
+    async fn detect_orphan(&mut self, enclave: &dyn Enclave, net: &dyn Net, next: u64) {
+        let Some(seq) = next.checked_sub(1) else {
+            return;
+        };
+        if seq == 0 || self.store.last_seq() != Some(seq) || self.has_cert(seq) {
+            return;
+        }
+        let Ok(Some(own)) = self.store.get(seq) else {
+            return;
+        };
+        let Some(own_term) = crate::log_store::batch_term(&own.batch) else {
+            return;
+        };
+        let mut plan = FetchPlan::new(None, &self.members, self.cfg.max_fetch_attempts);
+        while let Some(p) = plan.next_peer() {
+            let Ok(Some(body)) = net.fetch(FetchKind::Record, seq, p).await else {
+                continue;
+            };
+            let Ok(theirs) = decode_record(&body) else {
+                continue;
+            };
+            if theirs.seq != seq || theirs.chain_hash == own.chain_hash {
+                continue;
+            }
+            let Some(term) = crate::log_store::batch_term(&theirs.batch) else {
+                continue;
+            };
+            let Ok(Some(file)) = net.fetch(FetchKind::Cert, seq, p).await else {
+                continue;
+            };
+            let Ok(cert) = decode_cert(&file, seq) else {
+                continue;
+            };
+            if enclave
+                .check_applied(
+                    seq,
+                    term,
+                    &theirs.chain_hash,
+                    &cert.view,
+                    &cert.bundle,
+                    true,
+                )
+                .await
+                .is_ok()
+            {
+                self.orphaned = Some((seq, own_term));
+                self.raise(Alarm::Orphaned {
+                    seq,
+                    term: own_term,
+                });
+                return;
+            }
+        }
+    }
+
     pub fn store(&self) -> &LogStore {
         &self.store
     }
@@ -358,6 +430,7 @@ impl Follower {
             Alarm::ViewMinority { .. } => true,
             Alarm::Halted { .. } => true,
             Alarm::Fenced | Alarm::RejoinFork | Alarm::RejoinStuck { .. } => true,
+            Alarm::Orphaned { .. } => true,
         });
     }
 
@@ -665,7 +738,12 @@ impl Follower {
                         return Step::Wait("stale: no quorum certificate yet");
                     }
                     LogOutcome::Transient(_) => return Step::Wait("transient"),
-                    LogOutcome::Halted(c) => return self.halt(n, c),
+                    LogOutcome::Halted(c) => {
+                        if c == crate::log_client::rc::DIVERGED {
+                            self.detect_orphan(enclave, net, n).await;
+                        }
+                        return self.halt(n, c);
+                    }
                     LogOutcome::Off => return Step::Off,
                     LogOutcome::NotRun => return Step::Wait("enclave unavailable"),
                     LogOutcome::Refused(c) => {
@@ -1766,5 +1844,91 @@ mod tests {
                 stored: Some(1)
             }]
         );
+    }
+
+    /// 10d-1d O-b: a node that stored batch 3 (uncertified) while the cluster certified a different
+    /// batch 3 and built 4 on it. The enclave refuses 4 (DIVERGED: it chains on the other 3).
+    fn orphan_case(
+        own_certified: bool,
+        cluster_differs: bool,
+        cluster_cert_verifies: bool,
+    ) -> (Setup, FakeEnclave, FakeNet) {
+        let s = store_setup(3, if own_certified { &[1, 2, 3] } else { &[1, 2] });
+        let a = s.peers[0];
+        let mut theirs = rec(3);
+        if cluster_differs {
+            theirs.chain_hash = [0x33; 32];
+            theirs.batch[100..108].copy_from_slice(&(TERM + 1).to_be_bytes());
+        }
+        let bundle = vec![0xc1, 3];
+        let net = FakeNet::new(dir(&s))
+            .serve(FetchKind::Record, 3, a, encode_record(&theirs).unwrap())
+            .serve(FetchKind::Cert, 3, a, peer_cert_file(3, &bundle))
+            .serve(FetchKind::Record, 4, a, file(4));
+        let e = FakeEnclave::new(Box::new(|_, _| Err(rc::DIVERGED)));
+        {
+            let mut h = e.head.lock().unwrap();
+            h.seq = 3;
+            h.chain_hash = [3; 32];
+        }
+        if cluster_cert_verifies {
+            e.good.lock().unwrap().insert(bundle);
+        }
+        (s, e, net)
+    }
+
+    #[tokio::test]
+    async fn an_uncertified_batch_the_cluster_replaced_is_reported_orphaned() {
+        let (mut s, e, net) = orphan_case(false, true, true);
+        assert_eq!(
+            s.f.step(&e, &net, Instant::now()).await,
+            Step::Halted(rc::DIVERGED)
+        );
+        assert_eq!(s.f.orphaned(), Some((3, TERM)), "own seq and own term");
+        let alarms = s.f.take_alarms();
+        assert!(
+            alarms.contains(&Alarm::Orphaned { seq: 3, term: TERM }),
+            "{alarms:?}"
+        );
+        assert!(alarms.contains(&Alarm::Halted {
+            seq: 4,
+            code: rc::DIVERGED
+        }));
+        // the cluster's certificate was checked under ITS batch's term and chain hash
+        assert_eq!(e.terms.lock().unwrap().last().copied(), Some(TERM + 1));
+    }
+
+    #[tokio::test]
+    async fn no_orphan_without_a_cluster_certificate_or_a_different_batch_or_when_own_is_certified()
+    {
+        for (own_cert, differs, verifies, why) in [
+            (
+                false,
+                true,
+                false,
+                "a different batch no quorum certified proves nothing",
+            ),
+            (
+                false,
+                false,
+                true,
+                "the cluster holds this node's own batch",
+            ),
+            (true, true, true, "a certified batch cannot be orphaned"),
+        ] {
+            let (mut s, e, net) = orphan_case(own_cert, differs, verifies);
+            assert_eq!(
+                s.f.step(&e, &net, Instant::now()).await,
+                Step::Halted(rc::DIVERGED),
+                "{why}"
+            );
+            assert_eq!(s.f.orphaned(), None, "{why}");
+            assert!(
+                !s.f.take_alarms()
+                    .iter()
+                    .any(|a| matches!(a, Alarm::Orphaned { .. })),
+                "{why}"
+            );
+        }
     }
 }
