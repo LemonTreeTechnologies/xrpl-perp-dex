@@ -348,6 +348,12 @@ async fn system_status(State(state): State<Arc<AppState>>) -> impl IntoResponse 
             AnchorGap::DueSoon(g) => ("due", g),
             AnchorGap::Expired(g) => ("expired", g),
         };
+        // the network itself was reset under the anchor: no re-pin fixes it (new genesis)
+        let st = if state.attested_clock.chain_reset.load(Ordering::Relaxed) {
+            "chain_reset"
+        } else {
+            st
+        };
         serde_json::json!({"pinned_ledger_seq": pinned, "gap_ledgers": gap, "state": st,
                            "window_ledgers": UNL_PIN_WINDOW_LEDGERS})
     };

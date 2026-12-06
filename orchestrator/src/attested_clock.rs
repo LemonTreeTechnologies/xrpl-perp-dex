@@ -134,7 +134,58 @@ pub struct ClockHealth {
     pub driver_enabled: std::sync::atomic::AtomicBool,
     /// The UNL freshness anchor this enclave holds, last read back (0 = not read yet).
     pub unl_pinned_ledger_seq: AtomicU64,
+    /// The XRPL network was reset under this node: the live validated ledger is BELOW the anchor
+    /// AND the anchor ledger does not exist on the live chain. Every SPV proof refuses until a new
+    /// genesis; no re-pin can fix it (the enclave refuses an anchor regress).
+    pub chain_reset: std::sync::atomic::AtomicBool,
 }
+
+/// Is the live chain's validated ledger below the enclave's anchor? Alone this is only a suspicion
+/// (a lagging or misconfigured endpoint looks the same); [`ledger_lookup_says_absent`] confirms it.
+pub fn below_anchor(live_validated: u64, pinned: u64) -> bool {
+    pinned != 0 && live_validated != 0 && live_validated < pinned
+}
+
+/// One endpoint's answer to `ledger {ledger_index: pinned}`: `Some(true)` = that ledger does not
+/// exist there (`lgrNotFound`), `Some(false)` = it exists, `None` = no usable answer.
+pub fn ledger_lookup_says_absent(j: &serde_json::Value) -> Option<bool> {
+    let r = &j["result"];
+    if r["error"].as_str() == Some("lgrNotFound") {
+        return Some(true);
+    }
+    if r["ledger"].is_object() || r["ledger_hash"].is_string() {
+        return Some(false);
+    }
+    None
+}
+
+/// Ask every endpoint whether the anchor ledger exists. Absent only if at least one endpoint answered
+/// and EVERY answer is `lgrNotFound`; one endpoint that has it is enough to say "no reset".
+async fn anchor_ledger_absent(
+    http: &reqwest::Client,
+    urls: &[String],
+    pinned: u64,
+) -> Option<bool> {
+    let body = serde_json::json!({"method": "ledger", "params": [{"ledger_index": pinned}]});
+    let mut absent = None;
+    for url in urls {
+        let Ok(r) = http.post(url).json(&body).send().await else {
+            continue;
+        };
+        let Ok(j) = r.json::<serde_json::Value>().await else {
+            continue;
+        };
+        match ledger_lookup_says_absent(&j) {
+            Some(false) => return Some(false),
+            Some(true) => absent = Some(true),
+            None => {}
+        }
+    }
+    absent
+}
+
+/// Check for a reset every this many ticks while the live ledger sits below the anchor.
+const RESET_CHECK_EVERY_TICKS: u64 = 30;
 
 /// Mirror of the enclave's `SEALED_PINNED_UNL_MAX_PIN_WINDOW`: an SPV proof more than this many
 /// ledgers above the anchor is refused (-81).
@@ -521,6 +572,60 @@ async fn advance_once(
     Ok((index, rc, detail))
 }
 
+/// Below the anchor? Then (throttled) ask whether the anchor ledger exists on the live chain at all.
+async fn check_chain_reset(
+    http: &reqwest::Client,
+    cfg: &ClockDriverConfig,
+    perp: &crate::perp_client::PerpClient,
+    health: &ClockHealth,
+    live: u64,
+    tick: u64,
+) {
+    let mut pinned = health.unl_pinned_ledger_seq.load(Ordering::Relaxed);
+    if pinned == 0 || (below_anchor(live, pinned) && tick % RESET_CHECK_EVERY_TICKS == 1) {
+        // refresh the anchor before judging: a re-pin since the last read must not look like a reset
+        let root = crate::unl_policy::enclave_root_from_v1(perp.base_url());
+        if let Ok(rec) = crate::unl_policy::read_record(&root).await {
+            pinned = rec.pinned_ledger_seq;
+            health
+                .unl_pinned_ledger_seq
+                .store(pinned, Ordering::Relaxed);
+        }
+    }
+    if !below_anchor(live, pinned) {
+        health.chain_reset.store(false, Ordering::Relaxed);
+        return;
+    }
+    if tick % RESET_CHECK_EVERY_TICKS != 1 {
+        return;
+    }
+    match anchor_ledger_absent(http, &cfg.http_urls, pinned).await {
+        Some(true) => {
+            health.chain_reset.store(true, Ordering::Relaxed);
+            error!(
+                metric = "xrpl_chain_reset",
+                live_validated = live,
+                anchor = pinned,
+                "XRPL NETWORK RESET: the enclave's UNL anchor ledger does not exist on the live chain and \
+                 the live validated ledger is below it. Every SPV proof refuses (deposits, reconcile, the \
+                 signed price). A re-pin cannot fix it (the enclave refuses an anchor regress): recovery \
+                 is a new genesis on the new chain."
+            );
+        }
+        Some(false) => {
+            health.chain_reset.store(false, Ordering::Relaxed);
+            warn!(
+                metric = "xrpl_below_anchor",
+                live_validated = live,
+                anchor = pinned,
+                "the live validated ledger is below the UNL anchor, but the anchor ledger exists: \
+                 an endpoint is lagging or misconfigured, not a reset"
+            );
+        }
+        None => tracing::debug!("chain-reset check: no endpoint answered the anchor lookup"),
+    }
+}
+
 /// The loop. Never exits: a clock that gives up is a halt nobody asked for.
 pub async fn run_attested_clock(
     cfg: ClockDriverConfig,
@@ -537,9 +642,16 @@ pub async fn run_attested_clock(
     // A setup-state refusal repeats forever by definition, so it is announced once and
     // then counted. Otherwise the one message an operator needs is buried under itself.
     let mut announced_no_unl = false;
+    let mut tick: u64 = 0;
 
     loop {
-        match advance_once(&http, &cfg, &perp, &buffer).await {
+        tick = tick.wrapping_add(1);
+        let outcome = advance_once(&http, &cfg, &perp, &buffer).await;
+        // Reset detection: on any answer that names the live validated ledger, compare it to the anchor.
+        if let Ok((index, _, _)) = &outcome {
+            check_chain_reset(&http, &cfg, &perp, &health, *index, tick).await;
+        }
+        match outcome {
             Ok((index, rc, detail)) => match classify_clock_rc(rc) {
                 ClockOutcome::Advanced => {
                     health.advances.fetch_add(1, Ordering::Relaxed);
@@ -634,6 +746,92 @@ pub async fn run_attested_clock(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_reset_is_below_the_anchor_and_the_anchor_is_gone() {
+        use super::{below_anchor, ledger_lookup_says_absent};
+        // 2026-11-26: the testnet restarted at ~449 under an anchor of 22 605 235
+        assert!(below_anchor(192_722, 22_605_235));
+        assert!(
+            !below_anchor(22_605_235, 22_605_235),
+            "at the anchor is not below it"
+        );
+        assert!(!below_anchor(22_700_000, 22_605_235));
+        assert!(
+            !below_anchor(0, 22_605_235),
+            "no live reading is not a reset"
+        );
+        assert!(!below_anchor(449, 0), "no anchor read yet is not a reset");
+        let nf = serde_json::json!({"result": {"error": "lgrNotFound", "status": "error"}});
+        let have = serde_json::json!({"result": {"ledger": {"ledger_index": "22605235"}, "ledger_hash": "AB", "status": "success"}});
+        let busy = serde_json::json!({"result": {"error": "tooBusy", "status": "error"}});
+        assert_eq!(ledger_lookup_says_absent(&nf), Some(true));
+        assert_eq!(ledger_lookup_says_absent(&have), Some(false));
+        assert_eq!(
+            ledger_lookup_says_absent(&busy),
+            None,
+            "another error proves nothing"
+        );
+        assert_eq!(ledger_lookup_says_absent(&serde_json::json!({})), None);
+    }
+
+    async fn rpc_answering(body: serde_json::Value) -> String {
+        let app = axum::Router::new().route(
+            "/",
+            axum::routing::post(move || {
+                let b = body.clone();
+                async move { axum::Json(b) }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        format!("http://{addr}/")
+    }
+
+    #[tokio::test]
+    async fn the_anchor_is_absent_only_if_every_answer_says_so() {
+        let nf = serde_json::json!({"result": {"error": "lgrNotFound", "status": "error"}});
+        let have =
+            serde_json::json!({"result": {"ledger": {}, "ledger_hash": "AB", "status": "success"}});
+        let busy = serde_json::json!({"result": {"error": "tooBusy", "status": "error"}});
+        let (a, b, c) = (
+            rpc_answering(nf.clone()).await,
+            rpc_answering(have).await,
+            rpc_answering(busy).await,
+        );
+        let dead = "http://127.0.0.1:9/".to_string();
+        let http = reqwest::Client::new();
+        let q = |u: Vec<String>| {
+            let http = http.clone();
+            async move { super::anchor_ledger_absent(&http, &u, 22_605_235).await }
+        };
+        assert_eq!(
+            q(vec![a.clone(), a.clone()]).await,
+            Some(true),
+            "every endpoint: lgrNotFound → reset"
+        );
+        assert_eq!(
+            q(vec![a.clone(), b.clone()]).await,
+            Some(false),
+            "one endpoint has it → not a reset"
+        );
+        assert_eq!(
+            q(vec![b, a.clone()]).await,
+            Some(false),
+            "... in either order"
+        );
+        assert_eq!(
+            q(vec![a.clone(), c.clone(), dead.clone()]).await,
+            Some(true),
+            "busy / unreachable do not veto"
+        );
+        assert_eq!(
+            q(vec![c, dead]).await,
+            None,
+            "no usable answer → no verdict"
+        );
+    }
 
     #[test]
     fn anchor_gap_is_judged_in_ledgers() {
