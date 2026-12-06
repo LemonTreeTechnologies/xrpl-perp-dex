@@ -959,7 +959,7 @@ pub async fn run_follower(
         // the election task sees halts, sync and amnesia as they change
         el.push(link.as_ref(), &f);
         tokio::select! {
-            m = inbound.recv() => match m {
+            m = inbound.recv() => { let _stall = StallGuard::new("inbound"); match m {
                 // the transport routes election messages to the election task; one arriving here
                 // (no election task) is dropped
                 Some(LogInbound { msg: Parsed::Election(_), .. }) => {}
@@ -987,8 +987,9 @@ pub async fn run_follower(
                     tracing::error!("log inbound channel closed; the follower stops");
                     return;
                 }
-            },
+            }},
             _ = ticker.tick() => {
+                let _stall = StallGuard::new("tick");
                 // S1: rejoin after every start (and re-probe: an enclave restarted under this host is
                 // amnesic again). Independent of XRPL sync; never while halted.
                 if f.halted().is_none() && rejoiner.due(Instant::now()) {
@@ -1019,10 +1020,12 @@ pub async fn run_follower(
             }
             _ = prod_tick.tick(), if prod.is_some() => {
                 let (Some(pp), Some(l)) = (prod.as_mut(), link.as_ref()) else { continue };
+                let _stall = StallGuard::new("produce");
                 produce_tick(&mut f, &mut views, &mut el, l, pp, &mut ps, &p).await;
             }
             r = async { xrpl_check.as_mut().expect("guarded").await }, if xrpl_check.is_some() => {
                 xrpl_check = None;
+                let _stall = StallGuard::new("follow");
                 let verdict = match r {
                     Ok(si) => {
                         let v = gate.evaluate(&si, Instant::now());
@@ -1065,6 +1068,38 @@ pub async fn run_follower(
                     }
                 }
             }
+        }
+    }
+}
+
+/// A node-loop branch that runs longer than this is logged: the loop is one task, so while one branch
+/// awaits (a peer fetch, the enclave) the producer and the follower both wait.
+const LOOP_STALL_WARN: Duration = Duration::from_secs(2);
+
+/// Logs, when dropped, a node-loop branch that ran longer than [`LOOP_STALL_WARN`].
+struct StallGuard {
+    branch: &'static str,
+    since: Instant,
+}
+
+impl StallGuard {
+    fn new(branch: &'static str) -> Self {
+        StallGuard {
+            branch,
+            since: Instant::now(),
+        }
+    }
+}
+
+impl Drop for StallGuard {
+    fn drop(&mut self) {
+        let took = self.since.elapsed();
+        if took > LOOP_STALL_WARN {
+            tracing::warn!(
+                branch = self.branch,
+                took_ms = u64::try_from(took.as_millis()).unwrap_or(u64::MAX),
+                "log loop: one branch held the node loop"
+            );
         }
     }
 }

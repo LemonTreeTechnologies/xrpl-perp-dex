@@ -54,7 +54,7 @@ pub struct LogApi {
 /// 10d-1d R1: what the reads take from this node's enclave.
 #[async_trait::async_trait]
 pub trait LogReads: Send + Sync {
-    async fn head_seq(&self) -> Result<u64, LogError>;
+    async fn read_head(&self) -> Result<crate::log_client::ReadHead, LogError>;
     async fn book(&self) -> Result<Vec<BookOrder>, LogError>;
     /// `None`: the enclave has no account by that id.
     async fn balance(&self, user: &str) -> Result<Option<serde_json::Value>, LogError>;
@@ -62,8 +62,8 @@ pub trait LogReads: Send + Sync {
 
 #[async_trait::async_trait]
 impl LogReads for crate::log_client::LogClient {
-    async fn head_seq(&self) -> Result<u64, LogError> {
-        Ok(self.head().await?.seq)
+    async fn read_head(&self) -> Result<crate::log_client::ReadHead, LogError> {
+        crate::log_client::LogClient::read_head(self).await
     }
     async fn book(&self) -> Result<Vec<BookOrder>, LogError> {
         Ok(self.book_all().await?.orders)
@@ -251,7 +251,8 @@ async fn serve_read(api: &LogApi, r: Read, query: &str) -> Response {
             "this node's replicated state is not the cluster's (halted); use another node",
         );
     }
-    // R5 (until the enclave refuses reads inside an open batch): the producing leader does not serve
+    // The producing leader does not serve: its builder is open for most of each batch, and the
+    // followers serve the same committed state.
     if api.leadership.borrow().producing {
         return unavailable("reads are not served on the log leader; ask another member");
     }
@@ -271,10 +272,20 @@ async fn serve_read(api: &LogApi, r: Read, query: &str) -> Response {
             Err(_) => return bad("levels must be an unsigned integer"),
         },
     };
+    // R5': a seqlock over the head. Accept only if both head reads show one seq, no open batch and no
+    // fence (the auditor's refinement: a failed prologue/apply fences with seq unchanged and the
+    // builder closed, so seq + open alone would accept damaged state).
+    let clean = |h: &crate::log_client::ReadHead| !h.builder_open && !h.fenced;
     for _ in 0..2 {
-        let Ok(before) = api.reads.head_seq().await else {
+        let Ok(head1) = api.reads.read_head().await else {
             return unavailable("the enclave did not answer");
         };
+        if head1.fenced {
+            return unavailable(
+                "this node's replicated state is not the cluster's (fenced); use another node",
+            );
+        }
+        let before = head1.seq;
         // R3: not too far behind what the members have announced
         let seen = api.health.snapshot().max_seen_seq.unwrap_or(0);
         if before.saturating_add(READ_MAX_LAG) < seen {
@@ -297,10 +308,10 @@ async fn serve_read(api: &LogApi, r: Read, query: &str) -> Response {
                 Err(_) => Err(unavailable("the enclave did not answer")),
             },
         };
-        let Ok(after) = api.reads.head_seq().await else {
+        let Ok(head2) = api.reads.read_head().await else {
             return unavailable("the enclave did not answer");
         };
-        if after != before {
+        if head2.seq != before || !clean(&head1) || !clean(&head2) {
             continue;
         }
         return match data {
@@ -840,16 +851,16 @@ mod tests {
     /// R1: the enclave as the reads see it. `heads` are the successive head seqs (the last repeats).
     #[derive(Default)]
     struct FakeReads {
-        heads: std::sync::Mutex<std::collections::VecDeque<u64>>,
+        heads: std::sync::Mutex<std::collections::VecDeque<crate::log_client::ReadHead>>,
         book: Vec<BookOrder>,
         balances: std::collections::HashMap<String, serde_json::Value>,
     }
 
     #[async_trait::async_trait]
     impl LogReads for FakeReads {
-        async fn head_seq(&self) -> Result<u64, LogError> {
+        async fn read_head(&self) -> Result<crate::log_client::ReadHead, LogError> {
             let mut h = self.heads.lock().unwrap();
-            let v = *h.front().unwrap_or(&0);
+            let v = *h.front().unwrap_or(&clean_head(0));
             if h.len() > 1 {
                 h.pop_front();
             }
@@ -881,10 +892,27 @@ mod tests {
 
     const E8: i64 = 1_0000_0000;
 
+    fn clean_head(seq: u64) -> crate::log_client::ReadHead {
+        crate::log_client::ReadHead {
+            seq,
+            fenced: false,
+            builder_open: false,
+        }
+    }
+
     /// A follower (or the leader) whose enclave is at `heads`, having seen `max_seen` announced.
     fn read_app(
         producing: bool,
         heads: &[u64],
+        max_seen: Option<u64>,
+    ) -> (Router, Arc<crate::log_node::LogHealth>) {
+        let heads: Vec<_> = heads.iter().map(|&s| clean_head(s)).collect();
+        read_app_heads(producing, &heads, max_seen)
+    }
+
+    fn read_app_heads(
+        producing: bool,
+        heads: &[crate::log_client::ReadHead],
         max_seen: Option<u64>,
     ) -> (Router, Arc<crate::log_node::LogHealth>) {
         let cell: LogApiCell = Arc::new(OnceLock::new());
@@ -1008,5 +1036,78 @@ mod tests {
         let (r, _) = read_app(false, &[5, 6, 7, 8], None);
         let (st, _) = get_json(&r, "/v1/account/balance?user_id=rAlice").await;
         assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    /// R5': the seqlock refuses a read whose head showed an open batch or a fence at either end,
+    /// even with seq unchanged.
+    #[tokio::test]
+    async fn a_read_is_served_only_between_closed_unfenced_heads_at_one_seq() {
+        let h = |seq, builder_open, fenced| crate::log_client::ReadHead {
+            seq,
+            fenced,
+            builder_open,
+        };
+        let url = "/v1/account/balance?user_id=rAlice";
+        // open at the first check, closed at one seq on the retry: answered
+        let (r, _) = read_app_heads(
+            false,
+            &[h(5, true, false), h(5, false, false), h(5, false, false)],
+            None,
+        );
+        let (st, v) = get_json(&r, url).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        // open at the FIRST check only, at both passes (seq unchanged): never accepted
+        let (r, _) = read_app_heads(
+            false,
+            &[
+                h(5, true, false),
+                h(5, false, false),
+                h(5, true, false),
+                h(5, false, false),
+            ],
+            None,
+        );
+        let (st, v) = get_json(&r, url).await;
+        assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{v}");
+        // open at the SECOND check only (seq unchanged): not accepted on that pass
+        let (r, _) = read_app_heads(
+            false,
+            &[h(5, false, false), h(5, true, false), h(5, true, false)],
+            None,
+        );
+        let (st, v) = get_json(&r, url).await;
+        assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{v}");
+        // a builder left open: every read refused, stale-refused beats torn
+        let (r, _) = read_app_heads(false, &[h(5, true, false)], None);
+        let (st, _) = get_json(&r, url).await;
+        assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
+        // fenced at the first check: refused at once, as not the cluster's state
+        let (r, _) = read_app_heads(false, &[h(5, false, true), h(5, false, false)], None);
+        let (st, v) = get_json(&r, url).await;
+        assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(v["message"].as_str().unwrap().contains("fenced"), "{v}");
+        // fenced between the two checks, seq unchanged, builder closed: a failed prologue/apply
+        // leaves exactly this — refused
+        let (r, _) = read_app_heads(
+            false,
+            &[h(5, false, false), h(5, false, true), h(5, false, true)],
+            None,
+        );
+        let (st, v) = get_json(&r, url).await;
+        assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{v}");
+    }
+
+    #[test]
+    fn the_read_head_requires_builder_open() {
+        let ok = json!({"status": "success", "seq": 4, "t_batch": 1, "fenced": false, "builder_open": true,
+                        "on": true, "term": 1, "chain_hash": "00".repeat(32)});
+        let h = crate::log_client::LogClient::parse_read_head_for_test(ok).unwrap();
+        assert!(h.builder_open && !h.fenced && h.seq == 4);
+        let old = json!({"status": "success", "seq": 4, "t_batch": 1, "fenced": false, "on": true,
+                         "term": 1, "chain_hash": "00".repeat(32)});
+        assert!(
+            crate::log_client::LogClient::parse_read_head_for_test(old).is_err(),
+            "an enclave without builder_open: the read gate fails closed"
+        );
     }
 }

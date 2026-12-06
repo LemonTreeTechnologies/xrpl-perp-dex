@@ -157,6 +157,16 @@ pub struct Head {
     pub on: bool,
 }
 
+/// 10d-1d R5': what a read checks before and after it reads the enclave. The read saw committed,
+/// undamaged state only if both checks show one seq, no open batch and no fence: the builder closes
+/// only at commit (which advances seq), and a failed prologue or apply fences without advancing it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReadHead {
+    pub seq: u64,
+    pub fenced: bool,
+    pub builder_open: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct View {
     pub seq: u64,
@@ -435,6 +445,32 @@ impl LogClient {
                 on: v.get("on").and_then(Value::as_bool).context("missing on")?,
             })
         })
+    }
+
+    /// R5': the head as a read gate. An enclave that does not report `builder_open` is an error, so
+    /// the read is refused (fail-closed), never served unchecked.
+    pub async fn read_head(&self) -> Result<ReadHead, LogError> {
+        Self::parse_read_head(self.get("/perp/log/head").await?)
+    }
+
+    fn parse_read_head(v: Value) -> Result<ReadHead, LogError> {
+        Self::shape(v, |v| {
+            let flag = |k: &str| {
+                v.get(k)
+                    .and_then(Value::as_bool)
+                    .with_context(|| format!("missing {k}"))
+            };
+            Ok(ReadHead {
+                seq: u64f(v, "seq")?,
+                fenced: flag("fenced")?,
+                builder_open: flag("builder_open")?,
+            })
+        })
+    }
+
+    #[cfg(test)]
+    pub fn parse_read_head_for_test(v: Value) -> Result<ReadHead, LogError> {
+        Self::parse_read_head(v)
     }
 
     pub async fn view(&self) -> Result<View, LogError> {
