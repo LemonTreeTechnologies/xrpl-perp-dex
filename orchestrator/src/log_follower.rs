@@ -512,7 +512,8 @@ impl Follower {
     /// wedged producer or a builder left open: those need the enclave restarted.
     pub fn halt_is_repairable(&self) -> bool {
         use crate::log_client::rc;
-        matches!(self.halted, Some(c) if c == rc::DIVERGED || c == rc::FENCED || c == rc::ERR_FENCED || c == rc::REJOIN_FORK)
+        matches!(self.halted, Some(c) if c == rc::DIVERGED || c == rc::FENCED || c == rc::ERR_FENCED || c == rc::REJOIN_FORK
+            || c == rc::REJOIN_SET_FORK)
     }
 
     fn halt(&mut self, seq: u64, code: i64) -> Step {

@@ -174,9 +174,10 @@ pub enum LogOutbound {
 // signature and the challenge). The host only carries bytes: a request is the 32-byte challenge, a
 // response is a 1-byte flag and, when present, exactly one report. Both are read bounded.
 
-/// `perp_log.h` PERP_LOG_HEAD_REPORT_LEN: seq u64 | term u64 | chain_hash 32 | roster_epoch u64 | a
-/// member signature entry padded to its maximum.
-pub const HEAD_REPORT_LEN: usize = 162;
+/// `perp_log.h` PERP_LOG_HEAD_REPORT_LEN: seq u64 | term u64 | chain_hash 32 | roster_epoch u64 |
+/// roster_digest 32 (the reporter's signer set, so a rejoin targets an exact set) | a member signature
+/// entry padded to its maximum.
+pub const HEAD_REPORT_LEN: usize = 194;
 pub const HEAD_REPORT_CHALLENGE_LEN: usize = 32;
 
 /// A head-report answer: the peer's report, or `None` when it would not give one (not a member, its
