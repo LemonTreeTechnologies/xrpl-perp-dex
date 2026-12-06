@@ -744,7 +744,7 @@ async fn openapi_spec() -> impl IntoResponse {
             "/v1/attestation/quote": {
                 "post": {
                     "summary": "DCAP remote attestation (SGX Quote v3)",
-                    "description": "Returns Intel-signed SGX Quote v3. Azure DCsv3 only. Send user_data as challenge nonce.",
+                    "description": "Returns Intel-signed SGX Quote v3. Azure DCsv3 only. Send user_data (hex, up to 64 bytes) as your challenge nonce. The quote's report_data is SHA256(\"xperp/client-attest/v1|\" || user_data zero-padded to 64 bytes) || 32 zero bytes: recompute it to check the quote answers your challenge.",
                     "requestBody": {"content": {"application/json": {"schema": {"type": "object", "properties": {"user_data": {"type": "string"}}}}}},
                     "responses": {"200": {"description": "SGX Quote hex"}, "503": {"description": "DCAP not available"}}
                 }

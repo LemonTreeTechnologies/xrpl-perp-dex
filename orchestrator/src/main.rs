@@ -2324,14 +2324,10 @@ async fn main() -> Result<()> {
                         continue;
                     }
                 };
-                let rd = match announcer_client.ecdh_report_data(shard_id, &group_id).await {
-                    Ok(v) => v,
-                    Err(e) => {
-                        warn!(shard_id, "announcer ecdh_report_data failed: {:#}", e);
-                        continue;
-                    }
-                };
-                let quote = match announcer_client.attestation_quote(&rd).await {
+                let quote = match announcer_client
+                    .attestation_quote_ecdh_identity(shard_id, &group_id)
+                    .await
+                {
                     Ok(v) => v,
                     Err(e) => {
                         warn!(shard_id, "announcer attestation_quote failed: {:#}", e);

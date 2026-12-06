@@ -101,19 +101,25 @@ impl PoolPathAClient {
             .to_string())
     }
 
-    // ── DCAP quote (bound to user-supplied report_data) ─────────
+    // ── DCAP quote of this enclave's ECDH identity ──────────────
 
-    /// `POST /v1/pool/attestation-quote` with `{user_data}` — returns the
-    /// full DCAP quote bytes (lowercase hex, no `0x`) with `user_data`
-    /// placed in the 64-byte `report_data` field. For Path A, callers pass
-    /// the 64-byte output of `ecdh_report_data(shard_id, group_id)` as
-    /// `user_data_hex`; the receiver's `verify_peer_quote` recomputes the
-    /// same `report_data` formula and binds.
-    pub async fn attestation_quote(&self, user_data_hex: &str) -> Result<String> {
+    /// `POST /v1/pool/attestation-quote` with `{purpose: "ecdh_identity", shard_id, group_id}` —
+    /// returns the full DCAP quote bytes (lowercase hex, no `0x`). The enclave fills `report_data` itself
+    /// with its ECDH identity bound to `(shard_id, group_id)` (the value `ecdh_report_data` reports);
+    /// the receiver's `verify_peer_quote` recomputes that formula from the announced pubkey and binds.
+    pub async fn attestation_quote_ecdh_identity(
+        &self,
+        shard_id: u32,
+        group_id_hex: &str,
+    ) -> Result<String> {
         let v = self
             .post(
                 "/pool/attestation-quote",
-                serde_json::json!({ "user_data": user_data_hex }),
+                serde_json::json!({
+                    "purpose": "ecdh_identity",
+                    "shard_id": shard_id,
+                    "group_id": group_id_hex,
+                }),
             )
             .await?;
         Ok(v["quote_hex"]
@@ -467,8 +473,14 @@ mod tests {
     }
 
     async fn mock_attestation_quote(AxumJson(body): AxumJson<Value>) -> AxumJson<Value> {
-        // Wire contract: user_data is hex string.
-        assert!(body.get("user_data").and_then(|v| v.as_str()).is_some());
+        // Wire contract: an identity quote names its purpose and binding, and carries no report bytes.
+        assert_eq!(
+            body.get("purpose").and_then(|v| v.as_str()),
+            Some("ecdh_identity")
+        );
+        assert!(body.get("shard_id").and_then(|v| v.as_u64()).is_some());
+        assert!(body.get("group_id").and_then(|v| v.as_str()).is_some());
+        assert!(body.get("user_data").is_none());
         AxumJson(json!({
             "status": "success",
             "quote_hex": "0x".to_string() + &"22".repeat(64),
@@ -565,6 +577,17 @@ mod tests {
         let c = PoolPathAClient::new(&format!("http://{addr}/v1")).unwrap();
         let rd = c.ecdh_report_data(0, &"a".repeat(64)).await.unwrap();
         assert_eq!(rd.len(), 128, "64 bytes hex");
+    }
+
+    #[tokio::test]
+    async fn attestation_quote_ecdh_identity_round_trip() {
+        let (addr, _h) = spawn_mock().await;
+        let c = PoolPathAClient::new(&format!("http://{addr}/v1")).unwrap();
+        let q = c
+            .attestation_quote_ecdh_identity(0, &"a".repeat(64))
+            .await
+            .unwrap();
+        assert_eq!(q, "22".repeat(64), "lowercase hex, no 0x");
     }
 
     #[tokio::test]
