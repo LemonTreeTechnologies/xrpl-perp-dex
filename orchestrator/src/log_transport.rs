@@ -120,6 +120,13 @@ impl Outgoing {
     pub fn share_request(seq: u64, n: u64) -> Self {
         Self(crate::log_wire::LogGossip::ShareRequest { seq, n })
     }
+    /// A set-change proposal (#225 G5); the caller ran `log_propose::check_blob`.
+    pub fn propose(kind: u8, blob: &[u8]) -> Self {
+        Self(crate::log_wire::LogGossip::Propose {
+            kind,
+            blob: hex::encode(blob),
+        })
+    }
     /// An election message (10d-1b), numbered by its sender.
     pub fn election(m: &crate::log_election::Msg, n: u64) -> Self {
         Self(crate::log_wire::election(m, n))

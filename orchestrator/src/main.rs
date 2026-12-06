@@ -27,6 +27,7 @@ mod log_follower; // applies the replicated log in seq order; persists before AP
 mod log_genesis; // inc 11 / 10d-1 S2: the genesis descriptor, its owner signature, and seeding one node
 mod log_node; // runs the log on a node: startup refusal, watcher, follower loop, status
 mod log_producer; // 10d-1c: the leader's batch producer (host matcher; the enclave re-derives it)
+mod log_propose; // #225 G5: E8/E9 set-change proposals: framing, the held book, batch placement
 mod log_rejoin; // 10d-1 S0/S1: the start decision and the D11.3 rejoin after every start
 mod log_store; // durable per-node store of replicated-log records
 mod log_sync; // the XRPL sync gate: server_state, peers, validated-ledger age vs the measured close rate
@@ -833,6 +834,11 @@ struct RunArgs {
     /// transfer key with an LA report to the sender instead of a DCAP quote.
     #[arg(long)]
     log_xfer_same_platform: bool,
+
+    /// #225 G5: the admin listener (unix socket path, or a loopback port) for set-change proposals
+    /// (`POST /v1/admin/log/propose`, E8 membership epoch / E9 MRENCLAVE allowlist) in log mode.
+    #[arg(long)]
+    log_propose_listen: Option<String>,
 
     /// Persistent libp2p identity key path. Auto-generated on first run so
     /// the operator's peer_id is stable across restarts (required for any
@@ -3090,6 +3096,26 @@ async fn main() -> Result<()> {
                     cache: std::sync::Mutex::new(None),
                     max_age: Duration::from_secs(2),
                 };
+                // #225 G5: the set-change proposal route (off without --log-propose-listen)
+                let propose_rx = match cli.log_propose_listen.clone() {
+                    Some(addr) => {
+                        let (tx, rx) = tokio::sync::mpsc::channel(16);
+                        tokio::spawn(async move {
+                            if let Err(e) = admin_listen::serve_admin(
+                                "log-propose-listen",
+                                &addr,
+                                log_propose::router(tx),
+                                "log propose",
+                            )
+                            .await
+                            {
+                                error!("log propose listener exited: {e:#}");
+                            }
+                        });
+                        Some(rx)
+                    }
+                    None => None,
+                };
                 let manifests = log_node::VlManifests {
                     http: reqwest::Client::builder()
                         .timeout(Duration::from_secs(10))
@@ -3137,6 +3163,7 @@ async fn main() -> Result<()> {
                             backoff: Duration::from_secs(30),
                             retry: Duration::from_secs(5),
                         }),
+                        proposals: propose_rx,
                     };
                     let gate = log_sync::SyncGate::new(log_sync::SyncCfg::default());
                     log_node::run_follower(follower, views, gate, in_rx, parts).await;

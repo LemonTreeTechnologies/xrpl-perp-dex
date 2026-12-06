@@ -622,6 +622,8 @@ pub struct LoopParts<'a> {
     pub producer: Option<ProducerParts<'a>>,
     /// O-c: repair a repairable halt by taking the certified state from a member (off without it).
     pub xfer: Option<XferParts<'a>>,
+    /// #225 G5: set-change proposals from this node's admin route (off without it).
+    pub proposals: Option<tokio::sync::mpsc::Receiver<crate::log_propose::Local>>,
 }
 
 /// The quote blob a batch is begun with, and the pin it fixes.
@@ -755,6 +757,8 @@ struct ProdState {
     e1_retry_at: Option<Instant>,
     /// the seq the C1 hold was last logged for (logged once per held seq)
     held_logged: Option<u64>,
+    /// #225 G5: set-change proposals (E8/E9) held for whichever member leads (every member holds them)
+    proposals: crate::log_propose::Book,
 }
 
 fn sha(b: &[u8]) -> [u8; 32] {
@@ -1047,6 +1051,7 @@ pub async fn run_follower(
     };
     let mut prod = p.producer.take();
     let mut ps = ProdState::default();
+    let mut proposals_in = p.proposals.take();
     let mut prod_tick =
         tokio::time::interval(prod.as_ref().map_or(Duration::from_millis(200), |x| x.busy));
     prod_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -1082,6 +1087,10 @@ pub async fn run_follower(
                         p.net.publish(o).await;
                     }
                 }
+                // #225 G5: a member's set-change proposal: held for whichever member leads
+                Some(LogInbound { msg: Parsed::Propose { kind, blob }, .. }) => {
+                    let _ = ps.proposals.add(kind, blob, Instant::now());
+                }
                 Some(LogInbound { author, msg: Parsed::View(r) }) => {
                     let anchor = f.store().last_seq().unwrap_or(0);
                     let ev = views.add(author, r, anchor);
@@ -1101,6 +1110,20 @@ pub async fn run_follower(
                     return;
                 }
             }},
+            Some(lp) = async {
+                match proposals_in.as_mut() {
+                    Some(r) => r.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                // #225 G5: hold it here and hand it to every member (whoever leads includes it)
+                let added = ps.proposals.add(lp.kind, lp.blob.clone(), Instant::now());
+                if added == crate::log_propose::Added::New {
+                    p.net.publish(Outgoing::propose(lp.kind, &lp.blob)).await;
+                    tracing::info!(kind = lp.kind, "log: a set-change proposal is held and gossiped");
+                }
+                let _ = lp.reply.send(added);
+            },
             _ = ticker.tick() => {
                 let _stall = StallGuard::new("tick");
                 // S1: rejoin after every start (and re-probe: an enclave restarted under this host is
@@ -1398,7 +1421,7 @@ async fn produce_tick(
         return;
     }
     let idle_due = ps.last_batch.is_none_or(|t| t.elapsed() >= pp.idle);
-    if ps.backlog.is_empty() && !idle_due {
+    if ps.backlog.is_empty() && !idle_due && ps.proposals.len() == 0 {
         return;
     }
     let strike = |ps: &mut ProdState, el: &mut ElectState, f: &Follower, why: String| {
@@ -1446,10 +1469,16 @@ async fn produce_tick(
     };
     let e1 = e1_lead(pp, ps).await;
     let e1_hash = e1.as_ref().map(|(_, b)| sha(b));
-    let n = ps
-        .backlog
-        .len()
-        .min(crate::log_producer::MAX_REQS_PER_BATCH);
+    // #225 G5: the held set-change proposals follow E1; an E8 closes its batch, so that batch takes no orders
+    let (gov, has_e8) = ps.proposals.for_batch(Instant::now());
+    let gov_blobs: Vec<(u8, Vec<u8>)> = gov.iter().map(|(e, b)| (e[0], b.clone())).collect();
+    let n = if has_e8 {
+        0
+    } else {
+        ps.backlog
+            .len()
+            .min(crate::log_producer::MAX_REQS_PER_BATCH)
+    };
     let reqs: Vec<_> = ps.backlog.drain(..n).collect();
     let input = BatchIn {
         term: lead.term,
@@ -1457,7 +1486,7 @@ async fn produce_tick(
         quote_blob: &blob,
         pin,
         fill_band_bp: band,
-        lead: e1.into_iter().collect(),
+        lead: e1.into_iter().chain(gov).collect(),
     };
     match crate::log_producer::produce(pp.enclave, input, reqs).await {
         BatchEnd::Committed {
@@ -1470,6 +1499,23 @@ async fn produce_tick(
         } => {
             ps.strikes = 0;
             ps.last_batch = Some(Instant::now());
+            // #225 G5: every proposal the enclave answered (accepted or refused) leaves the book
+            let gov_out = &lead_out[usize::from(e1_hash.is_some()).min(lead_out.len())..];
+            for ((kind, b), r) in gov_blobs.iter().zip(gov_out) {
+                match r {
+                    Ok(()) => tracing::info!(
+                        seq = head.seq,
+                        kind,
+                        "log producer: a set-change proposal is in the log"
+                    ),
+                    Err(c) => tracing::warn!(
+                        code = c,
+                        kind,
+                        "log producer: the enclave refused a set-change proposal; dropped"
+                    ),
+                }
+                ps.proposals.settle(b);
+            }
             if let (Some(h), Some(r)) = (e1_hash, lead_out.first()) {
                 match r {
                     Ok(()) => {
@@ -2070,6 +2116,7 @@ mod tests {
             election,
             producer: None,
             xfer: None,
+            proposals: None,
         };
         let run = run_follower(
             f,
@@ -2280,6 +2327,7 @@ mod tests {
                 backoff: Duration::from_millis(20),
                 retry: Duration::from_millis(20),
             }),
+            proposals: None,
         };
         let run = run_follower(
             f,
@@ -2748,6 +2796,10 @@ mod producer_loop_tests {
         own_share: Option<Vec<u8>>,
         /// the batch commit returns (None = a short one, without a header term)
         batch: Option<Vec<u8>>,
+        /// G5: every add as (the begin it belongs to, entry type), and the answers to give to set-change
+        /// entries (12/13), in order (None = accept)
+        adds: Mutex<Vec<(u32, u8)>>,
+        gov_answers: Mutex<std::collections::VecDeque<Option<i64>>>,
     }
 
     /// `[pk33 | u8 len | DER]`, as the enclave's commit returns it
@@ -2773,6 +2825,15 @@ mod producer_loop_tests {
             self.begin_rc.map_or(Ok(()), |c| Err(e(c)))
         }
         async fn add(&self, entry: &[u8], blob: &[u8]) -> Result<(), LogError> {
+            let began = *self.began.lock().unwrap();
+            self.adds.lock().unwrap().push((began, entry[0]));
+            if entry[0] == crate::log_propose::TYPE_MEMBERSHIP_EPOCH
+                || entry[0] == crate::log_propose::TYPE_ALLOWLIST
+            {
+                if let Some(Some(c)) = self.gov_answers.lock().unwrap().pop_front() {
+                    return Err(e(c));
+                }
+            }
             if entry[0] == crate::log_entry::TYPE_MANIFESTS {
                 self.e1_adds.lock().unwrap().push(blob.len());
                 if let Some(Some(c)) = self.e1_answers.lock().unwrap().pop_front() {
@@ -2925,6 +2986,8 @@ mod producer_loop_tests {
         _in: mpsc::Sender<LogInbound>,
         _dir: tempfile::TempDir,
         peers: Vec<PeerId>,
+        /// G5: this node's admin-route end for set-change proposals
+        propose: mpsc::Sender<crate::log_propose::Local>,
     }
 
     /// Run the loop with a producer over `pf`, as the producing leader of term 1 (or not).
@@ -3040,6 +3103,7 @@ mod producer_loop_tests {
         let net = Arc::new(Quiet::default());
         let (in_tx, in_rx) = mpsc::channel(16);
         let (q_tx, q_rx) = mpsc::channel(16);
+        let (p_tx, p_rx) = mpsc::channel(16);
         let (it, ir) = watch::channel(ElectInputs::default());
         let (ct, cr) = mpsc::channel(16);
         let (lt, lr) = watch::channel(Leadership {
@@ -3087,6 +3151,7 @@ mod producer_loop_tests {
                     e1_refresh: e1_refresh.unwrap_or(Duration::from_secs(60)),
                 }),
                 xfer: None,
+                proposals: Some(p_rx),
             };
             run_follower(
                 f,
@@ -3107,6 +3172,7 @@ mod producer_loop_tests {
             _in: in_tx,
             _dir: d,
             peers: others,
+            propose: p_tx,
         }
     }
 
@@ -3529,6 +3595,215 @@ mod producer_loop_tests {
             assert!(matches!(ask(&r, place()).await, Reply::Committed { .. }));
         }
         assert_eq!(pf.e1_adds.lock().unwrap().len(), 2);
+    }
+
+    /// G5 test blobs in the enclave's framing (log_propose::check_blob passes them).
+    fn e8_blob(tag: u8) -> Vec<u8> {
+        let mut b = vec![0xE5; 20];
+        b.extend_from_slice(&2u32.to_be_bytes());
+        b.extend_from_slice(&3u32.to_be_bytes());
+        b.extend_from_slice(&2u64.to_be_bytes());
+        b.extend_from_slice(&[tag; 32]);
+        b.extend_from_slice(&[0x51; 72]);
+        b.extend_from_slice(&8u32.to_be_bytes());
+        b.extend_from_slice(b"QUORUMOK");
+        b
+    }
+    fn e9_blob(tag: u8) -> Vec<u8> {
+        let mut b = vec![1];
+        b.extend_from_slice(&[tag; 92]);
+        for p in [&b"QUORUMOK"[..], b"R", b"D"] {
+            b.extend_from_slice(&(p.len() as u32).to_be_bytes());
+            b.extend_from_slice(p);
+        }
+        b
+    }
+
+    /// The (begin, type) of every add made from `from` on, grouped by batch.
+    fn batches(pf: &PF) -> Vec<Vec<u8>> {
+        let mut out: Vec<(u32, Vec<u8>)> = vec![];
+        for (b, t) in pf.adds.lock().unwrap().iter() {
+            match out.last_mut() {
+                Some((x, v)) if x == b => v.push(*t),
+                _ => out.push((*b, vec![*t])),
+            }
+        }
+        out.into_iter().map(|(_, v)| v).collect()
+    }
+
+    async fn until(what: &str, mut ok: impl FnMut() -> bool) {
+        for _ in 0..250 {
+            if ok() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("timed out waiting for {what}");
+    }
+
+    #[tokio::test]
+    async fn a_gossiped_proposal_leads_a_batch_the_e8_last_and_alone_with_no_orders() {
+        let pf = leak(PF {
+            clock: NOW,
+            ..Default::default()
+        });
+        let r = rig_e1(pf, true, None, None);
+        let from = r.peers[0];
+        for (kind, blob) in [(12, e8_blob(1)), (13, e9_blob(1))] {
+            let m = LogInbound {
+                author: from,
+                msg: crate::log_wire::Parsed::Propose { kind, blob },
+            };
+            r._in.send(m).await.unwrap();
+        }
+        until("the proposal batch", || !batches(pf).is_empty()).await;
+        assert!(matches!(ask(&r, place()).await, Reply::Committed { .. }));
+        let b = batches(pf);
+        assert_eq!(
+            b[0],
+            vec![13, 12],
+            "the E9 first, the E8 last, and no order in its batch"
+        );
+        assert_eq!(
+            b[1],
+            vec![crate::log_entry::TYPE_PLACE],
+            "the order in the next batch"
+        );
+        assert!(matches!(ask(&r, place()).await, Reply::Committed { .. }));
+        assert_eq!(
+            batches(pf).len(),
+            3,
+            "carried once: the enclave answered it"
+        );
+        assert!(batches(pf)[2] == vec![crate::log_entry::TYPE_PLACE]);
+        assert!(
+            r.net
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|g| !matches!(g, crate::log_wire::LogGossip::Propose { .. })),
+            "a gossiped proposal is not re-gossiped"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_e8_batch_takes_no_orders_even_with_orders_waiting() {
+        let pf = leak(PF {
+            clock: NOW,
+            ..Default::default()
+        });
+        // no certifier: the producer waits for each batch's certificate, which the test sends
+        let r = rig_opts(pf, true, None, None, false);
+        assert!(matches!(ask(&r, place()).await, Reply::Committed { .. }));
+        // batch 1 is uncertified: an order and an E8 both wait for it
+        let (tx, rx) = oneshot::channel();
+        r.queue
+            .send(Pending {
+                req: place(),
+                reply: tx,
+            })
+            .await
+            .unwrap();
+        let m = LogInbound {
+            author: r.peers[0],
+            msg: crate::log_wire::Parsed::Propose {
+                kind: 12,
+                blob: e8_blob(1),
+            },
+        };
+        r._in.send(m).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(batches(pf).len(), 1, "nothing before batch 1 is certified");
+        assert!(send_shares(&r._in, r._dir.path(), &r.peers, 1).await);
+        until("batch 2", || batches(pf).len() >= 2).await;
+        assert!(send_shares(&r._in, r._dir.path(), &r.peers, 2).await);
+        let reply = tokio::time::timeout(Duration::from_secs(5), rx)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(reply, Reply::Committed { seq: 3, .. }),
+            "{reply:?}"
+        );
+        let b = batches(pf);
+        assert_eq!(b[1], vec![12], "the E8 alone");
+        assert_eq!(
+            b[2],
+            vec![crate::log_entry::TYPE_PLACE],
+            "the waiting order after it"
+        );
+    }
+
+    #[tokio::test]
+    async fn two_e8s_go_in_two_batches_and_a_refused_one_is_dropped() {
+        let pf = leak(PF {
+            clock: NOW,
+            ..Default::default()
+        });
+        pf.gov_answers.lock().unwrap().push_back(Some(-6018));
+        let r = rig_e1(pf, true, None, None);
+        for t in [1, 2] {
+            let m = LogInbound {
+                author: r.peers[0],
+                msg: crate::log_wire::Parsed::Propose {
+                    kind: 12,
+                    blob: e8_blob(t),
+                },
+            };
+            r._in.send(m).await.unwrap();
+        }
+        until("two proposal batches", || batches(pf).len() >= 2).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(
+            batches(pf),
+            vec![vec![12], vec![12]],
+            "one E8 per batch; the refused one is not retried"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_local_proposal_is_held_and_gossiped_once_even_off_the_leader() {
+        let pf = leak(PF {
+            clock: NOW,
+            ..Default::default()
+        });
+        let r = rig_e1(pf, false, None, None);
+        for want in [
+            crate::log_propose::Added::New,
+            crate::log_propose::Added::Known,
+        ] {
+            let (tx, rx) = oneshot::channel();
+            r.propose
+                .send(crate::log_propose::Local {
+                    kind: 13,
+                    blob: e9_blob(7),
+                    reply: tx,
+                })
+                .await
+                .unwrap();
+            assert_eq!(rx.await.unwrap(), want);
+        }
+        let gossiped: Vec<_> = r
+            .net
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|g| match g {
+                crate::log_wire::LogGossip::Propose { kind, blob } => Some((*kind, blob.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            gossiped,
+            vec![(13, hex::encode(e9_blob(7)))],
+            "gossiped once, as given"
+        );
+        assert!(
+            batches(pf).is_empty(),
+            "a member that is not leading only holds it"
+        );
     }
 
     #[tokio::test]

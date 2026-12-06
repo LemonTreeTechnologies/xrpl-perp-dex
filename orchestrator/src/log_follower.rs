@@ -573,8 +573,12 @@ impl Follower {
                 }
             }
             // View reports are compared by the loop (log_view), election messages go to the election,
-            // share requests are answered by the loop (it publishes).
-            Parsed::View(_) | Parsed::Election(_) | Parsed::ShareRequest(_) => {}
+            // share requests are answered by the loop (it publishes), set-change proposals are held by
+            // the loop for its producer.
+            Parsed::View(_)
+            | Parsed::Election(_)
+            | Parsed::ShareRequest(_)
+            | Parsed::Propose { .. } => {}
             Parsed::Applied(s) => {
                 if !self.in_window(s.seq) {
                     return;
