@@ -187,6 +187,9 @@ pub struct Follower {
     cert_gap: Option<(u64, Instant)>,
     /// 10d-1d O-b: this node's own batch that the cluster replaced (seq, term). Sticky.
     orphaned: Option<(u64, u64)>,
+    /// The view compare put this node in the minority at a seq whose batch is its own last stored one
+    /// and uncertified (when it was first seen): an orphan candidate, checked before halting.
+    odd_uncertified: Option<(u64, Instant)>,
     /// 10d-1d F4: this node's published APPLIED share per seq (within the window), and when it was last
     /// re-sent on a member's request.
     own_shares: BTreeMap<u64, (Outgoing, Option<Instant>)>,
@@ -220,6 +223,7 @@ impl Follower {
             final_seq: None,
             cert_gap: None,
             orphaned: None,
+            odd_uncertified: None,
             own_shares: BTreeMap::new(),
             share_requests: 0,
             max_announced: None,
@@ -349,7 +353,20 @@ impl Follower {
 
     /// The view compare put this node in the minority at `seq`: its state is not the cluster's. Stop
     /// applying (sticky, as for an enclave DIVERGED) — the node re-syncs by operator action.
+    ///
+    /// One exception (10d-1d O-b): the odd seq is this node's own LAST stored batch and it has no
+    /// certificate. That is the orphan shape (a leader cut off with one batch nobody else holds); the
+    /// majority's view differs because the cluster replaced the batch, not because this node's state
+    /// drifted. `step` then looks for the cluster's certified batch at that seq (`detect_orphan`) for up
+    /// to `cert_sweep`, and halts as Orphaned if it finds one or as ViewMinority if not. The node applies
+    /// nothing meanwhile.
     pub fn halt_view_minority(&mut self, seq: u64) {
+        if self.halted.is_none() && self.store.last_seq() == Some(seq) && !self.has_cert(seq) {
+            if self.odd_uncertified.is_none() {
+                self.odd_uncertified = Some((seq, Instant::now()));
+            }
+            return;
+        }
         self.raise(Alarm::ViewMinority { seq });
         self.halt(seq, crate::log_client::rc::DIVERGED);
     }
@@ -778,6 +795,26 @@ impl Follower {
     pub async fn step(&mut self, enclave: &dyn Enclave, net: &dyn Net, now: Instant) -> Step {
         if let Some(code) = self.halted {
             return Step::Halted(code);
+        }
+        if let Some((seq, since)) = self.odd_uncertified {
+            let Some(next) = seq.checked_add(1) else {
+                self.odd_uncertified = None;
+                self.raise(Alarm::ViewMinority { seq });
+                return self.halt(seq, crate::log_client::rc::DIVERGED);
+            };
+            self.detect_orphan(enclave, net, next).await;
+            if self.orphaned.is_some() {
+                self.odd_uncertified = None;
+                return self.halt(seq, crate::log_client::rc::DIVERGED);
+            }
+            if now.saturating_duration_since(since) >= self.cfg.cert_sweep {
+                self.odd_uncertified = None;
+                self.raise(Alarm::ViewMinority { seq });
+                return self.halt(seq, crate::log_client::rc::DIVERGED);
+            }
+            return Step::Wait(
+                "view odd at an uncertified own seq: looking for the cluster's certificate",
+            );
         }
         let head = match enclave.head().await {
             Ok(h) => h,
@@ -2066,6 +2103,58 @@ mod tests {
         }));
         // the cluster's certificate was checked under ITS batch's term and chain hash
         assert_eq!(e.terms.lock().unwrap().last().copied(), Some(TERM + 1));
+    }
+
+    #[tokio::test]
+    async fn a_view_minority_at_an_uncertified_own_last_seq_is_checked_for_an_orphan_first() {
+        // the view compare names this node odd at 3, its own uncertified last batch, which the cluster replaced
+        let (mut s, e, net) = orphan_case(false, true, true);
+        s.f.halt_view_minority(3);
+        assert_eq!(s.f.halted(), None, "not halted on the view alone");
+        assert_eq!(
+            s.f.step(&e, &net, Instant::now()).await,
+            Step::Halted(rc::DIVERGED)
+        );
+        assert_eq!(s.f.orphaned(), Some((3, TERM)));
+        let alarms = s.f.take_alarms();
+        assert!(
+            alarms.contains(&Alarm::Orphaned { seq: 3, term: TERM }),
+            "{alarms:?}"
+        );
+        assert!(
+            !alarms
+                .iter()
+                .any(|a| matches!(a, Alarm::ViewMinority { .. })),
+            "{alarms:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_view_minority_without_an_orphan_proof_halts_as_minority_after_cert_sweep() {
+        // no quorum certifies the cluster's batch: no orphan proof
+        let (mut s, e, net) = orphan_case(false, true, false);
+        s.f.halt_view_minority(3);
+        let t0 = Instant::now();
+        assert!(
+            matches!(s.f.step(&e, &net, t0).await, Step::Wait(_)),
+            "waits within cert_sweep"
+        );
+        assert_eq!(s.f.halted(), None);
+        let later = t0 + s.f.cfg.cert_sweep + Duration::from_secs(1);
+        assert_eq!(s.f.step(&e, &net, later).await, Step::Halted(rc::DIVERGED));
+        assert!(s.f.take_alarms().contains(&Alarm::ViewMinority { seq: 3 }));
+    }
+
+    #[tokio::test]
+    async fn a_view_minority_at_a_certified_or_earlier_seq_halts_at_once() {
+        // own 3 certified: never an orphan
+        let (mut s, _e, _net) = orphan_case(true, true, true);
+        s.f.halt_view_minority(3);
+        assert_eq!(s.f.halted(), Some(rc::DIVERGED));
+        // not the last stored seq
+        let (mut s, _e, _net) = orphan_case(false, true, true);
+        s.f.halt_view_minority(2);
+        assert_eq!(s.f.halted(), Some(rc::DIVERGED));
     }
 
     #[tokio::test]
