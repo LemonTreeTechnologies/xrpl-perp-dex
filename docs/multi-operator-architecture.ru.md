@@ -350,7 +350,7 @@ Phase 2.1c полностью выполнен и live-validated. Репозит
 |---|---|---|---|
 | 2.2-A | `validate_signing_policy` per-`TransactionType` dispatcher + `validate_signerlist_set_specific` (14 constraint'ов, 28 unit-тестов) | (в `p2p.rs`) | ✅ landed `fce46ff` |
 | 2.2-B | wire-level integration tests против in-process axum mock enclave'а (4 `#[tokio::test]`) | (в `p2p.rs`) | ✅ landed `f7a707f` |
-| 2.2-C | `signerlist_update.rs` admin route (`POST /admin/signerlist-update`) + `--signerlist-admin-listen` CLI flag (18 unit-тестов) | cluster-coordinated | ✅ landed `0b1dae5` |
+| 2.2-C | `signerlist_update.rs` admin route (`POST /admin/signerlist-update`) + `--signerlist-admin-listen` CLI flag (18 unit-тестов) | cluster-coordinated | ✅ landed `0b1dae5`; маршрут удалён 2026-12-06 (его заменил β-поток: запечатать эпоху → спроецировать → подтвердить) |
 | 2.2-D | live testnet rotation 2-of-3 ↔ 3-of-3, on-chain подтверждение | (live-only) | ✅ validated 2026-04-29 |
 
 Relay теперь принимает два `TransactionType`'а — `Payment` (сохранён verbatim, audit-approved) и `SignerListSet`. У каждого tx type свой dedicated validator со своим constraint set'ом; универсальная X-C1 hardening (replay guard, peer allowlist, per-peer rate limit, source-account binding, multisig marker, signer-identity binding) живёт в dispatcher'е и применяется к каждому allowed type'у. Equal-weight (`SignerWeight=1`) и SignerQuorum∈[2, N] enforced pre-sign — quorum-math footgun'ы недостижимы.

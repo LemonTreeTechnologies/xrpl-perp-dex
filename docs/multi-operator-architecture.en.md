@@ -350,7 +350,7 @@ Phase 2.1c is complete and live-validated. The repository no longer contains any
 |---|---|---|---|
 | 2.2-A | `validate_signing_policy` per-`TransactionType` dispatcher + `validate_signerlist_set_specific` (14 constraints, 28 unit tests) | (in `p2p.rs`) | ✅ landed `fce46ff` |
 | 2.2-B | wire-level integration tests against an in-process axum mock enclave (4 `#[tokio::test]`) | (in `p2p.rs`) | ✅ landed `f7a707f` |
-| 2.2-C | `signerlist_update.rs` admin route (`POST /admin/signerlist-update`) + `--signerlist-admin-listen` CLI flag (18 unit tests) | cluster-coordinated | ✅ landed `0b1dae5` |
+| 2.2-C | `signerlist_update.rs` admin route (`POST /admin/signerlist-update`) + `--signerlist-admin-listen` CLI flag (18 unit tests) | cluster-coordinated | ✅ landed `0b1dae5`; route removed 2026-12-06 (superseded by the β flow: seal epoch → project → confirm) |
 | 2.2-D | live testnet rotation 2-of-3 ↔ 3-of-3, on-chain confirmed | (live-only) | ✅ validated 2026-04-29 |
 
 The relay now accepts two `TransactionType`s — `Payment` (preserved verbatim, audit-approved) and `SignerListSet`. Each tx type has a dedicated validator with its own constraint set; the universal X-C1 hardening (replay guard, peer allowlist, per-peer rate limit, source-account binding, multisig marker, signer-identity binding) lives in the dispatcher and applies to every allowed type. Equal-weight (`SignerWeight=1`) and SignerQuorum∈[2, N] are enforced pre-sign so quorum-math footguns are unreachable.
