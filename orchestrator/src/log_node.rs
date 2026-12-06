@@ -655,6 +655,8 @@ struct ProdState {
     e1_blob: Option<(Vec<u8>, Instant)>,
     e1_settled: Option<[u8; 32]>,
     e1_retry_at: Option<Instant>,
+    /// the seq the C1 hold was last logged for (logged once per held seq)
+    held_logged: Option<u64>,
 }
 
 fn sha(b: &[u8]) -> [u8; 32] {
@@ -1183,9 +1185,22 @@ async fn produce_tick(
         return;
     }
     // C1: members disagree on the state with no majority: hold the next batch
-    if views.hold() {
+    if let Some((seq, groups)) = views.hold_at() {
+        if ps.held_logged != Some(seq) {
+            ps.held_logged = Some(seq);
+            let groups: Vec<Vec<String>> = groups
+                .iter()
+                .map(|g| g.iter().map(|p| p.to_string()).collect())
+                .collect();
+            tracing::warn!(
+                seq,
+                ?groups,
+                "log producer: C1 hold — the views at this seq disagree with no majority yet"
+            );
+        }
         return;
     }
+    ps.held_logged = None;
     // O-a: no batch S+1 before batch S is certified by 2 of 3 members. A leader cut off from the others
     // then strands at most its last batch (the orphan); it never builds a chain nobody else holds.
     let waits = f.store().last_seq().filter(|&s| !f.has_cert(s));
