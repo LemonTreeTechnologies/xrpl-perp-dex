@@ -1237,6 +1237,8 @@ async fn produce_tick(
                     Ok(order_id) if stored => Reply::Committed {
                         order_id,
                         seq: head.seq,
+                        term: head.term,
+                        chain_hash: head.chain_hash,
                     },
                     Ok(_) => Reply::Failed("committed but not stored on this node".into()),
                     Err(refusal) => refusal,
@@ -2603,12 +2605,15 @@ mod producer_loop_tests {
             None,
             false,
         );
-        assert_eq!(
-            ask(&r, place()).await,
-            Reply::Committed {
-                order_id: 1,
-                seq: 1
-            },
+        assert!(
+            matches!(
+                ask(&r, place()).await,
+                Reply::Committed {
+                    order_id: 1,
+                    seq: 1,
+                    ..
+                }
+            ),
             "the first batch has none to wait for"
         );
         let (tx, mut rx) = oneshot::channel();
@@ -2670,17 +2675,25 @@ mod producer_loop_tests {
         let r = rig(
             PF {
                 clock: NOW,
+                head: Mutex::new((0, 4)),
                 ..Default::default()
             },
             true,
             None,
         );
         let got = ask(&r, place()).await;
+        // F2: the reply names the batch exactly as it was stored: its term and its record's chain hash
+        let stored = crate::log_store::decode_record(
+            &std::fs::read(r._dir.path().join(format!("{:020}.rec", 1))).unwrap(),
+        )
+        .unwrap();
         assert_eq!(
             got,
             Reply::Committed {
                 order_id: 1,
-                seq: 1
+                seq: 1,
+                term: 4,
+                chain_hash: stored.chain_hash,
             }
         );
         // the announcement is made only from what the store returned (durable), and it was already

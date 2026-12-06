@@ -155,8 +155,15 @@ pub enum Req {
 /// The answer to one request, sent only after the batch is durable.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Reply {
-    /// In the batch at `seq` (the order's id for a PLACE; the target's for a CANCEL).
-    Committed { order_id: u64, seq: u64 },
+    /// In the batch at `seq` (the order's id for a PLACE; the target's for a CANCEL), of leader term
+    /// `term`, whose record has chain hash `chain_hash` (10d-1d F2: a client compares it with what the
+    /// other members hold at `seq`).
+    Committed {
+        order_id: u64,
+        seq: u64,
+        term: u64,
+        chain_hash: [u8; 32],
+    },
     /// The enclave refused the entry with this code; nothing changed.
     Refused(i64),
     /// No answer can be given (the batch was not committed, or this node stopped producing).

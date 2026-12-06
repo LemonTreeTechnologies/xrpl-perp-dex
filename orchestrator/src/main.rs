@@ -2991,7 +2991,7 @@ async fn main() -> Result<()> {
                 info!(term_file = %term_path.display(), "replicated log: election term store");
                 let (in_tx, in_rx) = tokio::sync::mpsc::channel(256);
                 let (out_tx, out_rx) = tokio::sync::mpsc::channel(256);
-                p2p_node.enable_log_transport(dir, in_tx, out_rx)?;
+                p2p_node.enable_log_transport(dir.clone(), in_tx, out_rx)?;
                 // 10d-1c: the election runs in its own task, fed straight by the transport
                 let (el_tx, el_rx) = tokio::sync::mpsc::channel(256);
                 p2p_node.enable_election(el_tx)?;
@@ -3006,6 +3006,7 @@ async fn main() -> Result<()> {
                         leadership: election_link.leadership.clone(),
                         wall_ripple_secs,
                         reply_timeout: Duration::from_secs(15),
+                        store_dir: dir.clone(),
                     })
                     .is_err()
                 {

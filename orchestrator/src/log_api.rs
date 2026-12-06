@@ -10,6 +10,7 @@
 //!     the producing leader (D6: 503 otherwise, never forwarded);
 //!   - answers 503 on every other trading route (D7: the legacy order paths are unreachable; reads come
 //!     in 10d-1d);
+//!   - serves `GET /v1/log/batch/{seq}` from this node's store (10d-1d F2: is a batch final here);
 //!   - lets everything else through (status, markets list, attestation, ...).
 //!
 //! Before the log is set up (legacy mode) it lets everything through.
@@ -37,6 +38,8 @@ pub struct LogApi {
     pub wall_ripple_secs: fn() -> u64,
     /// How long a request waits for its batch to be durable.
     pub reply_timeout: Duration,
+    /// This node's log store directory (F2 answers from the files in it).
+    pub store_dir: std::path::PathBuf,
 }
 
 pub type LogApiCell = Arc<OnceLock<LogApi>>;
@@ -77,6 +80,11 @@ pub async fn log_mode_gate(
     };
     let path = request.uri().path().to_string();
     let method = request.method().clone();
+    if method == Method::GET {
+        if let Some(seq) = path.strip_prefix("/v1/log/batch/") {
+            return batch_state(&api.store_dir, seq);
+        }
+    }
     if !is_trading_path(&path) {
         return next.run(request).await;
     }
@@ -126,9 +134,20 @@ async fn submit(api: &LogApi, req: Req) -> Response {
         );
     }
     match tokio::time::timeout(api.reply_timeout, rx).await {
-        Ok(Ok(Reply::Committed { order_id, seq })) => answer(
+        Ok(Ok(Reply::Committed {
+            order_id,
+            seq,
+            term,
+            chain_hash,
+        })) => answer(
             StatusCode::OK,
-            json!({"status": "committed", "order_id": order_id, "seq": seq}),
+            json!({
+                "status": "committed",
+                "order_id": order_id,
+                "seq": seq,
+                "term": term,
+                "chain_hash": hex::encode(chain_hash),
+            }),
         ),
         Ok(Ok(Reply::Refused(code))) => answer(
             StatusCode::CONFLICT,
@@ -144,6 +163,48 @@ async fn submit(api: &LogApi, req: Req) -> Response {
             json!({"status": "error", "message": "no answer from the producer; the order may or may not be in the log"}),
         ),
     }
+}
+
+/// 10d-1d F2: what this node holds at `seq`. "final": the record and a certificate (verified in the
+/// enclave before it was stored); "stored": the record, no certificate yet; "unknown": no record. A
+/// client told "committed" at S asks any member: S final there under a different chain hash means its
+/// order is not in the log (orphaned) and its nonce is free again. Read from the files, bounded, like a
+/// peer fetch (they are only ever renamed into place whole).
+fn batch_state(store_dir: &std::path::Path, seq: &str) -> Response {
+    use crate::log_transport::served;
+    use crate::log_wire::FetchKind;
+    let Ok(seq) = seq.parse::<u64>() else {
+        return bad("seq must be an unsigned integer");
+    };
+    let Some(body) = served(store_dir, FetchKind::Record, seq) else {
+        return answer(StatusCode::OK, json!({"seq": seq, "state": "unknown"}));
+    };
+    let rec = match crate::log_store::decode_record(&body) {
+        Ok(r) if r.seq == seq => r,
+        _ => {
+            return answer(
+                StatusCode::SERVICE_UNAVAILABLE,
+                json!({"status": "error", "message": "the stored record is unreadable"}),
+            )
+        }
+    };
+    let Some(term) = crate::log_store::batch_term(&rec.batch) else {
+        return answer(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"status": "error", "message": "the stored record has no batch header"}),
+        );
+    };
+    let certified = served(store_dir, FetchKind::Cert, seq)
+        .is_some_and(|c| crate::log_store::decode_cert(&c, seq).is_ok());
+    answer(
+        StatusCode::OK,
+        json!({
+            "seq": seq,
+            "state": if certified { "final" } else { "stored" },
+            "term": term,
+            "chain_hash": hex::encode(rec.chain_hash),
+        }),
+    )
 }
 
 /// A u64 given as a JSON number or a decimal string (a nonce can exceed 2^53).
@@ -295,6 +356,20 @@ mod tests {
         set: bool,
         answer_with: Option<Reply>,
     ) -> (Router, Arc<std::sync::Mutex<Vec<String>>>) {
+        app_at(
+            std::path::Path::new("/nonexistent/log-store"),
+            producing,
+            set,
+            answer_with,
+        )
+    }
+
+    fn app_at(
+        store_dir: &std::path::Path,
+        producing: bool,
+        set: bool,
+        answer_with: Option<Reply>,
+    ) -> (Router, Arc<std::sync::Mutex<Vec<String>>>) {
         let cell: LogApiCell = Arc::new(OnceLock::new());
         let (tx, mut rx) = mpsc::channel::<Pending>(8);
         let (_lt, lr) = watch::channel(Leadership {
@@ -308,6 +383,7 @@ mod tests {
                 leadership: lr,
                 wall_ripple_secs: || NOW,
                 reply_timeout: Duration::from_secs(2),
+                store_dir: store_dir.into(),
             });
         }
         let seen = Arc::new(std::sync::Mutex::new(vec![]));
@@ -365,12 +441,20 @@ mod tests {
             Some(Reply::Committed {
                 order_id: 5,
                 seq: 9,
+                term: 3,
+                chain_hash: [0xab; 32],
             }),
         );
         let (st, b) = call(&r, "POST", "/v1/orders", place_body(NOW)).await;
         assert_eq!(st, StatusCode::OK, "{b}");
         assert!(
             b.contains("\"order_id\":5") && b.contains("\"seq\":9"),
+            "{b}"
+        );
+        // F2: the client gets what it needs to check the batch on any other member
+        assert!(
+            b.contains("\"term\":3")
+                && b.contains(&format!("\"chain_hash\":\"{}\"", "ab".repeat(32))),
             "{b}"
         );
         assert_eq!(seen.lock().unwrap().len(), 1);
@@ -400,6 +484,8 @@ mod tests {
             Some(Reply::Committed {
                 order_id: 1,
                 seq: 1,
+                term: 3,
+                chain_hash: [0xab; 32],
             }),
         );
         let (st, b) = call(&r, "POST", "/v1/orders", place_body(NOW)).await;
@@ -428,6 +514,8 @@ mod tests {
             Some(Reply::Committed {
                 order_id: 1,
                 seq: 1,
+                term: 3,
+                chain_hash: [0xab; 32],
             }),
         );
         let mut bad_side = place_body(NOW);
@@ -461,5 +549,74 @@ mod tests {
         .await;
         assert_eq!(st, StatusCode::OK);
         assert_eq!(seen.lock().unwrap().len(), 1);
+    }
+
+    /// 10d-1d F2: a store holding seq 1 with a certificate and seq 2 without.
+    fn f2_store() -> (tempfile::TempDir, [u8; 32], [u8; 32]) {
+        use crate::log_store::{Cert, LogRecord, LogStore};
+        let d = tempfile::tempdir().unwrap();
+        let mut st = LogStore::open(d.path()).unwrap();
+        let mut chains = [[0u8; 32]; 2];
+        for q in 1..=2u64 {
+            let mut batch = vec![0u8; 108];
+            batch[100..108].copy_from_slice(&(10 + q).to_be_bytes());
+            let r = LogRecord {
+                seq: q,
+                chain_hash: [0x40 + q as u8; 32],
+                market_id: 0,
+                batch,
+                quote_blob: vec![9; 40],
+                side_blobs: vec![],
+                sig_bundle: vec![7; 72],
+            };
+            chains[(q - 1) as usize] = r.chain_hash;
+            st.put(&r).unwrap();
+        }
+        st.put_cert(
+            1,
+            &Cert {
+                view: [5; 32],
+                bundle: vec![0xc0, 1],
+            },
+        )
+        .unwrap();
+        (d, chains[0], chains[1])
+    }
+
+    #[tokio::test]
+    async fn a_batch_is_final_stored_or_unknown_here_with_its_term_and_chain_hash() {
+        let (d, c1, c2) = f2_store();
+        let (r, seen) = app_at(d.path(), false, true, None);
+        let (st, b) = call(&r, "GET", "/v1/log/batch/1", json!({})).await;
+        assert_eq!(st, StatusCode::OK, "{b}");
+        let v: serde_json::Value = serde_json::from_str(&b).unwrap();
+        assert_eq!(
+            v,
+            json!({"seq": 1, "state": "final", "term": 11, "chain_hash": hex::encode(c1)})
+        );
+        let v: serde_json::Value =
+            serde_json::from_str(&call(&r, "GET", "/v1/log/batch/2", json!({})).await.1).unwrap();
+        assert_eq!(
+            v,
+            json!({"seq": 2, "state": "stored", "term": 12, "chain_hash": hex::encode(c2)}),
+            "a record without a certificate is not final"
+        );
+        let v: serde_json::Value =
+            serde_json::from_str(&call(&r, "GET", "/v1/log/batch/3", json!({})).await.1).unwrap();
+        assert_eq!(v, json!({"seq": 3, "state": "unknown"}));
+        let (st, _) = call(&r, "GET", "/v1/log/batch/x", json!({})).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        // served by a node that is not the leader, and nothing is queued
+        assert!(seen.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_certificate_file_that_does_not_decode_does_not_make_a_batch_final() {
+        let (d, _, _) = f2_store();
+        std::fs::write(d.path().join(format!("{:020}.cert", 2)), b"junk").unwrap();
+        let (r, _) = app_at(d.path(), true, true, None);
+        let v: serde_json::Value =
+            serde_json::from_str(&call(&r, "GET", "/v1/log/batch/2", json!({})).await.1).unwrap();
+        assert_eq!(v["state"], "stored");
     }
 }
