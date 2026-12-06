@@ -46,6 +46,14 @@ pub struct ViewBook {
 }
 
 impl ViewBook {
+    /// O-c: forget every report (this node's state was replaced by an install; what it reported before
+    /// is not its view any more, and the peers' reports were compared against that).
+    pub fn clear(&mut self) {
+        self.by_seq.clear();
+        self.decided.clear();
+        self.named.clear();
+    }
+
     /// `members`: every member, this node included.
     pub fn new(me: PeerId, members: Vec<PeerId>, window: u64) -> Self {
         Self {
@@ -137,13 +145,20 @@ impl ViewBook {
     /// Whether the leader must hold its next commit: some recent seq has views that disagree with no
     /// majority (yet or ever). `anchor` as in [`add`](Self::add).
     pub fn hold(&self) -> bool {
+        self.hold_at().is_some()
+    }
+
+    /// The lowest seq that holds, with who reported what there (for the log): `(seq, groups)`, each
+    /// group the members that reported one view.
+    pub fn hold_at(&self) -> Option<(u64, Vec<Vec<PeerId>>)> {
         let maj = self.majority();
-        self.by_seq.values().any(|slot| {
-            let mut groups: HashMap<Value, usize> = HashMap::new();
-            for v in slot.values() {
-                *groups.entry(*v).or_default() += 1;
+        self.by_seq.iter().find_map(|(&seq, slot)| {
+            let mut groups: HashMap<Value, Vec<PeerId>> = HashMap::new();
+            for (p, v) in slot {
+                groups.entry(*v).or_default().push(*p);
             }
-            groups.len() > 1 && groups.values().all(|&c| c < maj)
+            (groups.len() > 1 && groups.values().all(|g| g.len() < maj))
+                .then(|| (seq, groups.into_values().collect()))
         })
     }
 

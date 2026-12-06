@@ -419,6 +419,43 @@ impl LogStore {
         Ok(proof(Stored::New))
     }
 
+    /// O-c: this node's enclave installed the cluster's certified state at `r.seq`. Every stored file
+    /// is moved aside (into a sibling directory named after the seq, kept: an orphaned batch's orders are
+    /// evidence for the users it named), then the certified record and its certificate are stored. The
+    /// store then starts at `r.seq`; older records are the other members' to serve.
+    pub fn replace_all(&mut self, r: &LogRecord, cert: &Cert) -> Result<PathBuf> {
+        let name = self
+            .dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .context("log store directory name")?;
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let aside = self
+            .dir
+            .with_file_name(format!("{name}.replaced-at-{}-{stamp}", r.seq));
+        fs::create_dir(&aside).with_context(|| format!("creating {}", aside.display()))?;
+        for e in
+            fs::read_dir(&self.dir).with_context(|| format!("listing {}", self.dir.display()))?
+        {
+            let p = e?.path();
+            let to = aside.join(p.file_name().context("file name")?);
+            fs::rename(&p, &to).with_context(|| format!("moving {} aside", p.display()))?;
+        }
+        for d in [&aside, &self.dir] {
+            File::open(d)
+                .and_then(|f| f.sync_all())
+                .with_context(|| format!("syncing {}", d.display()))?;
+        }
+        self.first = None;
+        self.last = None;
+        self.put(r)?;
+        self.put_cert(r.seq, cert)?;
+        Ok(aside)
+    }
+
     pub fn get(&self, seq: u64) -> Result<Option<LogRecord>> {
         let Some(bytes) = Self::read_bounded(&self.path(seq, REC_EXT), MAX_REC_FILE)? else {
             return Ok(None);

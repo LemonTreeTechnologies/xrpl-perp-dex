@@ -81,6 +81,18 @@ pub enum LogGossip {
         to: String,
         n: u64,
     },
+    /// 10d-1d F4: "no member serves a certificate for `seq`; re-send your APPLIED share for it". `n` is a
+    /// per-sender counter (gossipsub drops a repeat identical to one it has seen).
+    ShareRequest {
+        seq: u64,
+        n: u64,
+    },
+    /// #225 G5: a set-change proposal (E8 = 12, E9 = 13) for whichever member leads. Its authority is
+    /// inside the blob and is verified by every enclave at apply.
+    Propose {
+        kind: u8,
+        blob: String,
+    },
 }
 
 fn hex32(s: &str, what: &str) -> Result<[u8; 32]> {
@@ -123,6 +135,13 @@ pub enum Parsed {
     Applied(Share),
     View(ViewReport),
     Election(crate::log_election::Msg),
+    /// 10d-1d F4: a member asks for APPLIED shares at this seq.
+    ShareRequest(u64),
+    /// #225 G5: a set-change proposal whose framing checked.
+    Propose {
+        kind: u8,
+        blob: Vec<u8>,
+    },
 }
 
 /// Parse one gossip message strictly (size first, unknown fields refused, every field checked).
@@ -217,6 +236,12 @@ pub fn parse_gossip(data: &[u8]) -> Result<Parsed> {
                 term,
                 to: peer(&to)?,
             }))
+        }
+        LogGossip::ShareRequest { seq, n: _ } => Ok(Parsed::ShareRequest(seq)),
+        LogGossip::Propose { kind, blob } => {
+            let blob = hex::decode(&blob).context("blob is not hex")?;
+            crate::log_propose::check_blob(kind, &blob)?;
+            Ok(Parsed::Propose { kind, blob })
         }
     }
 }
@@ -596,6 +621,38 @@ impl CertCollector {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_proposal_parses_only_with_the_enclaves_framing() {
+        let mut e9 = vec![1u8];
+        e9.extend_from_slice(&[3; 92]);
+        for p in [&b"QUORUMOK"[..], b"R", b"D"] {
+            e9.extend_from_slice(&(p.len() as u32).to_be_bytes());
+            e9.extend_from_slice(p);
+        }
+        let ok = serde_json::to_vec(&LogGossip::Propose {
+            kind: 13,
+            blob: hex::encode(&e9),
+        })
+        .unwrap();
+        assert_eq!(
+            parse_gossip(&ok).unwrap(),
+            Parsed::Propose {
+                kind: 13,
+                blob: e9.clone()
+            }
+        );
+        let wrong_kind = serde_json::to_vec(&LogGossip::Propose {
+            kind: 12,
+            blob: hex::encode(&e9),
+        })
+        .unwrap();
+        assert!(parse_gossip(&wrong_kind).is_err(), "an E9 blob is no E8");
+        let not_hex = br#"{"type":"propose","kind":13,"blob":"zz"}"#;
+        assert!(parse_gossip(not_hex).is_err());
+        let extra = br#"{"type":"propose","kind":13,"blob":"00","x":1}"#;
+        assert!(parse_gossip(extra).is_err(), "unknown fields refused");
+    }
+
     #[test]
     fn election_messages_round_trip_strictly() {
         use crate::log_election::Msg;
@@ -1050,5 +1107,14 @@ mod tests {
         assert_eq!(f.add(share(u64::MAX, 9, 7), 10), ShareOutcome::OutOfWindow);
         assert_eq!(f.add(share(11, 2, 7), 10), ShareOutcome::Pending);
         assert!(matches!(f.add(share(11, 3, 7), 10), ShareOutcome::Ready(_)));
+    }
+
+    #[test]
+    fn a_share_request_round_trips_and_its_fields_are_strict() {
+        let g = LogGossip::ShareRequest { seq: 42, n: 3 };
+        let b = serde_json::to_vec(&g).unwrap();
+        assert_eq!(parse_gossip(&b).unwrap(), Parsed::ShareRequest(42));
+        assert!(parse_gossip(br#"{"type":"share_request","seq":1,"n":1,"x":0}"#).is_err());
+        assert!(parse_gossip(br#"{"type":"share_request","seq":-1,"n":1}"#).is_err());
     }
 }

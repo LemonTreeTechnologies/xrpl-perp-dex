@@ -27,12 +27,14 @@ mod log_follower; // applies the replicated log in seq order; persists before AP
 mod log_genesis; // inc 11 / 10d-1 S2: the genesis descriptor, its owner signature, and seeding one node
 mod log_node; // runs the log on a node: startup refusal, watcher, follower loop, status
 mod log_producer; // 10d-1c: the leader's batch producer (host matcher; the enclave re-derives it)
+mod log_propose; // #225 G5: E8/E9 set-change proposals: framing, the held book, batch placement
 mod log_rejoin; // 10d-1 S0/S1: the start decision and the D11.3 rejoin after every start
 mod log_store; // durable per-node store of replicated-log records
 mod log_sync; // the XRPL sync gate: server_state, peers, validated-ledger age vs the measured close rate
 mod log_transport; // replicated-log fetch protocol (bounded) and log channel types
 mod log_view; // C1: member view reports compared after each seq; odd member, split, leader hold
 mod log_wire; // replicated-log transport framing, fetch checks, certificate assembly
+mod log_xfer; // O-c: state transfer between members (wire, codec, sender serve, receiver recover)
 mod membership_admin;
 mod membership_apply;
 mod membership_canonical;
@@ -827,6 +829,16 @@ struct RunArgs {
     /// the log follower. An enclave in log mode refuses to run without all three.
     #[arg(long)]
     log_store_dir: Option<PathBuf>,
+
+    /// O-c state transfer: the members share this machine (the SIM cluster), so the receiver attests its
+    /// transfer key with an LA report to the sender instead of a DCAP quote.
+    #[arg(long)]
+    log_xfer_same_platform: bool,
+
+    /// #225 G5: the admin listener (unix socket path, or a loopback port) for set-change proposals
+    /// (`POST /v1/admin/log/propose`, E8 membership epoch / E9 MRENCLAVE allowlist) in log mode.
+    #[arg(long)]
+    log_propose_listen: Option<String>,
 
     /// Persistent libp2p identity key path. Auto-generated on first run so
     /// the operator's peer_id is stable across restarts (required for any
@@ -2053,6 +2065,8 @@ async fn main() -> Result<()> {
     let peer_count = Arc::new(std::sync::atomic::AtomicU32::new(0));
 
     let log_health = Arc::new(log_node::LogHealth::new("starting"));
+    // 10d-1d F3: the log's `final` / `orphaned` events go out on the WS `log` channel
+    log_health.publish_events_to(ws_tx.clone());
     let log_api_cell: log_api::LogApiCell = Arc::new(std::sync::OnceLock::new());
     let maintenance_mode = Arc::new(std::sync::atomic::AtomicBool::new(matches!(
         std::env::var("PERP_MAINTENANCE").ok().as_deref(),
@@ -2988,7 +3002,7 @@ async fn main() -> Result<()> {
                 info!(term_file = %term_path.display(), "replicated log: election term store");
                 let (in_tx, in_rx) = tokio::sync::mpsc::channel(256);
                 let (out_tx, out_rx) = tokio::sync::mpsc::channel(256);
-                p2p_node.enable_log_transport(dir, in_tx, out_rx)?;
+                p2p_node.enable_log_transport(dir.clone(), in_tx, out_rx)?;
                 // 10d-1c: the election runs in its own task, fed straight by the transport
                 let (el_tx, el_rx) = tokio::sync::mpsc::channel(256);
                 p2p_node.enable_election(el_tx)?;
@@ -3003,6 +3017,9 @@ async fn main() -> Result<()> {
                         leadership: election_link.leadership.clone(),
                         wall_ripple_secs,
                         reply_timeout: Duration::from_secs(15),
+                        store_dir: dir.clone(),
+                        reads: Arc::new(log_client.clone()),
+                        health: log_health.clone(),
                     })
                     .is_err()
                 {
@@ -3025,6 +3042,29 @@ async fn main() -> Result<()> {
                     session_key,
                 };
                 tokio::spawn(log_node::serve_head_reports(reporter, ask_rx));
+                // O-c: serve the other members' state-transfer requests from this enclave (never while
+                // this node is the producing leader).
+                let (xfer_tx, xfer_rx) = tokio::sync::mpsc::channel(4);
+                p2p_node.enable_xfer_serve(xfer_tx)?;
+                {
+                    let sender = log_node::EnclaveAdapter {
+                        client: log_client::LogClient::new(&cli.enclave_url)?,
+                        account_id: account_id.clone(),
+                        session_key,
+                    };
+                    let leadership = election_link.leadership.clone();
+                    let store_dir = dir.clone();
+                    tokio::spawn(async move {
+                        log_xfer::serve(
+                            &sender,
+                            store_dir,
+                            move || leadership.borrow().producing,
+                            xfer_rx,
+                        )
+                        .await
+                    });
+                }
+                let same_platform = cli.log_xfer_same_platform;
                 let peers = log_node::other_members(&members, &p2p_node.peer_id);
                 let follower = log_follower::Follower::new(
                     log_follower::FollowerCfg::default(),
@@ -3052,6 +3092,26 @@ async fn main() -> Result<()> {
                     market_id: SIGNED_PRICE_MARKET_ID,
                     cache: std::sync::Mutex::new(None),
                     max_age: Duration::from_secs(2),
+                };
+                // #225 G5: the set-change proposal route (off without --log-propose-listen)
+                let propose_rx = match cli.log_propose_listen.clone() {
+                    Some(addr) => {
+                        let (tx, rx) = tokio::sync::mpsc::channel(16);
+                        tokio::spawn(async move {
+                            if let Err(e) = admin_listen::serve_admin(
+                                "log-propose-listen",
+                                &addr,
+                                log_propose::router(tx),
+                                "log propose",
+                            )
+                            .await
+                            {
+                                error!("log propose listener exited: {e:#}");
+                            }
+                        });
+                        Some(rx)
+                    }
+                    None => None,
                 };
                 let manifests = log_node::VlManifests {
                     http: reqwest::Client::builder()
@@ -3093,6 +3153,14 @@ async fn main() -> Result<()> {
                             manifests: Some(&manifests),
                             e1_refresh: Duration::from_secs(60),
                         }),
+                        xfer: Some(log_node::XferParts {
+                            enclave: &enclave,
+                            net: &net,
+                            same_platform,
+                            backoff: Duration::from_secs(30),
+                            retry: Duration::from_secs(5),
+                        }),
+                        proposals: propose_rx,
                     };
                     let gate = log_sync::SyncGate::new(log_sync::SyncCfg::default());
                     log_node::run_follower(follower, views, gate, in_rx, parts).await;

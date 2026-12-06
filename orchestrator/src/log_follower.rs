@@ -38,6 +38,11 @@ pub trait Enclave: Send + Sync {
     async fn view(&self) -> Result<crate::log_client::View, LogError>;
     /// Apply one batch: this node's APPLIED share (empty when it signs none) and post-batch view.
     async fn apply(&self, input: &ApplyInput<'_>) -> Result<Applied, LogError>;
+    /// 10d-1d: whether a batch is being built in the enclave (begin..commit). A fake that does not
+    /// model the builder answers false.
+    async fn builder_open(&self) -> Result<bool, LogError> {
+        Ok(false)
+    }
     async fn check_applied(
         &self,
         seq: u64,
@@ -95,6 +100,19 @@ pub enum Alarm {
     Fenced,
     /// D11.3 rejoin: the members' reports prove a fork (the enclave fenced itself).
     RejoinFork,
+    /// 10d-1d R5': the enclave's batch builder stayed open across two loop ticks with no batch of
+    /// this process in flight: a producer died (or a commit failed) between begin and commit. The
+    /// enclave refuses begin and apply until it restarts, and reads are refused. Recovery: restart the
+    /// enclave service (it reloads its last seal and rejoins), not only the orchestrator.
+    BatchLeftOpen { seq: u64 },
+    /// 10d-1d O-b: this node's stored batch `seq` (its term `term`) never got a certificate, and the
+    /// cluster certified a different batch at `seq`. The batch is orphaned: its orders are not in the
+    /// cluster's history, and this node halts (it is recovered by operator action).
+    Orphaned { seq: u64, term: u64 },
+    /// O-c: this node took the cluster's certified state at `seq` from `peer` (its store restarted there).
+    Reinstalled { seq: u64, peer: PeerId },
+    /// O-c: a state transfer could not complete; the node stays halted and tries again.
+    XferFailed { why: String },
     /// D11.3 rejoin: `rounds` consecutive rounds without a quorum of reports (this node stays amnesic:
     /// it applies, but it cannot lead, sign or certify).
     RejoinStuck { rounds: u32 },
@@ -130,6 +148,17 @@ pub struct FollowerCfg {
     pub window: u64,
     /// Distinct APPLIED shares that make a certificate (the sealed quorum; 2 of 3).
     pub quorum_shares: usize,
+    /// 10d-1d F4: a stored batch still without a certificate after this long is asked for one from the
+    /// peers. A share the transport dropped then delays "final"; it never loses it.
+    pub cert_sweep: Duration,
+    /// A peer whose fetch failed (timed out, dropped) is skipped by every fetch for this long, doubling
+    /// on each further failure up to `peer_backoff_max`; its first answer clears it. The loop is one
+    /// task: one unreachable member must not cost every round a full transport timeout.
+    pub peer_backoff: Duration,
+    pub peer_backoff_max: Duration,
+    /// With no announcement of the next seq, the peers are still asked for it this often (an
+    /// announcement can be lost), never by the producing leader (its head is the tip).
+    pub idle_probe: Duration,
 }
 
 impl Default for FollowerCfg {
@@ -139,6 +168,10 @@ impl Default for FollowerCfg {
             stale_alarm_after: Duration::from_secs(60),
             window: 256,
             quorum_shares: 2,
+            cert_sweep: Duration::from_secs(5),
+            peer_backoff: Duration::from_secs(30),
+            peer_backoff_max: Duration::from_secs(300),
+            idle_probe: Duration::from_secs(5),
         }
     }
 }
@@ -152,6 +185,28 @@ pub struct Follower {
     /// Quorum certificates verified in the enclave for seqs this node has not stored yet.
     pending_certs: BTreeMap<u64, Cert>,
     stale_since: Option<(u64, Instant)>,
+    /// 10d-1d F1: every stored seq up to here has a certificate (cached; it only moves forward).
+    final_seq: Option<u64>,
+    /// 10d-1d F4: the lowest stored seq without a certificate, and since when it has been that.
+    cert_gap: Option<(u64, Instant)>,
+    /// 10d-1d O-b: this node's own batch that the cluster replaced (seq, term). Sticky.
+    orphaned: Option<(u64, u64)>,
+    /// The view compare put this node in the minority at a seq whose batch is its own last stored one
+    /// and uncertified (when it was first seen): an orphan candidate, checked before halting.
+    odd_uncertified: Option<(u64, Instant)>,
+    /// 10d-1d F4: this node's published APPLIED share per seq (within the window), and when it was last
+    /// re-sent on a member's request.
+    own_shares: BTreeMap<u64, (Outgoing, Option<Instant>)>,
+    /// 10d-1d F4: the counter of this node's share requests.
+    share_requests: u64,
+    /// 10d-1d R3: the highest seq a member announced (within the window).
+    max_announced: Option<u64>,
+    /// Peers skipped by fetches until the instant, and the backoff that got them there.
+    unreachable: std::collections::HashMap<PeerId, (Instant, Duration)>,
+    /// When `step` last asked for an unannounced next seq.
+    last_probe: Option<Instant>,
+    /// This node is the producing leader (set by the loop before each follow round).
+    leading: bool,
     raised: HashSet<Alarm>,
     alarms: Vec<Alarm>,
     halted: Option<i64>,
@@ -169,6 +224,16 @@ impl Follower {
             announced: BTreeMap::new(),
             pending_certs: BTreeMap::new(),
             stale_since: None,
+            final_seq: None,
+            cert_gap: None,
+            orphaned: None,
+            odd_uncertified: None,
+            own_shares: BTreeMap::new(),
+            share_requests: 0,
+            max_announced: None,
+            unreachable: std::collections::HashMap::new(),
+            last_probe: None,
+            leading: false,
             raised: HashSet::new(),
             alarms: Vec::new(),
             halted: None,
@@ -186,6 +251,105 @@ impl Follower {
         seq > a.saturating_sub(self.cfg.window) && seq <= a.saturating_add(self.cfg.window)
     }
 
+    /// 10d-1d F1: the highest seq S such that this node stores a certificate for EVERY stored seq up to
+    /// S — the batches that are final here. None while the first stored batch has none.
+    pub fn final_seq(&mut self) -> Option<u64> {
+        let (Some(first), Some(last)) = (self.store.first_seq(), self.store.last_seq()) else {
+            return None;
+        };
+        let mut n = self
+            .final_seq
+            .map_or(first, |f| f.saturating_add(1))
+            .max(first);
+        while n <= last && matches!(self.store.get_cert(n), Ok(Some(_))) {
+            self.final_seq = Some(n);
+            match n.checked_add(1) {
+                Some(x) => n = x,
+                None => break,
+            }
+        }
+        self.final_seq
+    }
+
+    /// Whether this node stores a certificate for `seq`.
+    pub fn has_cert(&self, seq: u64) -> bool {
+        matches!(self.store.get_cert(seq), Ok(Some(_)))
+    }
+
+    /// 10d-1d F4: fill certificate gaps from the peers. The lowest stored seq without a certificate is
+    /// left alone for `cert_sweep` (its shares are normally on their way). After that, this node asks the
+    /// peers for the certificate of that seq and the ones after it, at most `MAX_CERT_SWEEP` per call, and
+    /// keeps each one the enclave verifies at quorum. It stops at the first seq no peer can certify, and
+    /// that seq waits another `cert_sweep`. Returns how many certificates it stored.
+    pub async fn sweep_certs(
+        &mut self,
+        enclave: &dyn Enclave,
+        net: &dyn Net,
+        now: Instant,
+    ) -> usize {
+        const MAX_CERT_SWEEP: usize = 16;
+        let Some(last) = self.store.last_seq() else {
+            return 0;
+        };
+        let Some(first) = self.store.first_seq() else {
+            return 0;
+        };
+        let gap = self.final_seq().map_or(first, |f| f.saturating_add(1));
+        if gap > last {
+            self.cert_gap = None;
+            return 0;
+        }
+        match self.cert_gap {
+            Some((s, since)) if s == gap => {
+                if now.saturating_duration_since(since) < self.cfg.cert_sweep {
+                    return 0;
+                }
+            }
+            _ => {
+                self.cert_gap = Some((gap, now));
+                return 0;
+            }
+        }
+        let mut stored = 0;
+        let mut n = gap;
+        while n <= last && stored < MAX_CERT_SWEEP {
+            if !self.has_cert(n) {
+                let Ok(Some(rec)) = self.store.get(n) else {
+                    break;
+                };
+                let Some(term) = crate::log_store::batch_term(&rec.batch) else {
+                    break;
+                };
+                let Some(cert) = self.find_cert(enclave, net, n, term, &rec.chain_hash).await
+                else {
+                    // no member serves one: ask them to re-send their shares, so one can form here
+                    self.share_requests = self.share_requests.saturating_add(1);
+                    net.publish(Outgoing::share_request(n, self.share_requests))
+                        .await;
+                    break;
+                };
+                match self.store.put_cert(n, &cert) {
+                    Ok(_) => stored += 1,
+                    Err(e) => {
+                        tracing::error!(seq = n, "storing a fetched certificate: {e:#}");
+                        break;
+                    }
+                }
+            }
+            match n.checked_add(1) {
+                Some(x) => n = x,
+                None => break,
+            }
+        }
+        let after = self.final_seq().map_or(first, |f| f.saturating_add(1));
+        // the seq that could not be certified waits a full period again; a filled gap starts afresh
+        self.cert_gap = (after <= last).then_some((after, now));
+        if stored > 0 {
+            tracing::info!(stored, final_seq = ?self.final_seq, "log: certificates fetched from peers");
+        }
+        stored
+    }
+
     /// Raise an alarm from outside the follower (the view compare); deduplicated like the others.
     pub fn alarm(&mut self, a: Alarm) {
         self.raise(a);
@@ -193,7 +357,20 @@ impl Follower {
 
     /// The view compare put this node in the minority at `seq`: its state is not the cluster's. Stop
     /// applying (sticky, as for an enclave DIVERGED) — the node re-syncs by operator action.
+    ///
+    /// One exception (10d-1d O-b): the odd seq is this node's own LAST stored batch and it has no
+    /// certificate. That is the orphan shape (a leader cut off with one batch nobody else holds); the
+    /// majority's view differs because the cluster replaced the batch, not because this node's state
+    /// drifted. `step` then looks for the cluster's certified batch at that seq (`detect_orphan`) for up
+    /// to `cert_sweep`, and halts as Orphaned if it finds one or as ViewMinority if not. The node applies
+    /// nothing meanwhile.
     pub fn halt_view_minority(&mut self, seq: u64) {
+        if self.halted.is_none() && self.store.last_seq() == Some(seq) && !self.has_cert(seq) {
+            if self.odd_uncertified.is_none() {
+                self.odd_uncertified = Some((seq, Instant::now()));
+            }
+            return;
+        }
         self.raise(Alarm::ViewMinority { seq });
         self.halt(seq, crate::log_client::rc::DIVERGED);
     }
@@ -222,8 +399,120 @@ impl Follower {
         self.halted
     }
 
+    /// 10d-1d R3: the highest seq the cluster is known to have: a member's announcement (within the
+    /// window) or this node's own store.
+    pub fn max_seen_seq(&self) -> Option<u64> {
+        self.max_announced.max(self.store.last_seq())
+    }
+
+    /// 10d-1d O-b: the seq and term of this node's batch the cluster replaced, once detected.
+    pub fn orphaned(&self) -> Option<(u64, u64)> {
+        self.orphaned
+    }
+
+    #[cfg(test)]
+    pub fn set_orphaned(&mut self, o: (u64, u64)) {
+        self.orphaned = Some(o);
+    }
+
+    /// 10d-1d O-b, called when the enclave refused `next` as DIVERGED: is this node's last stored batch
+    /// (`next` - 1) an orphan? Only if it has no certificate here AND a peer serves a different batch at
+    /// that seq whose certificate the enclave verifies at quorum: two members applied the cluster's batch,
+    /// so this node's never will be. A peer's record alone proves nothing (anyone can serve bytes); the
+    /// certificate is the proof.
+    async fn detect_orphan(&mut self, enclave: &dyn Enclave, net: &dyn Net, next: u64) {
+        let Some(seq) = next.checked_sub(1) else {
+            return;
+        };
+        if seq == 0 || self.store.last_seq() != Some(seq) || self.has_cert(seq) {
+            return;
+        }
+        let Ok(Some(own)) = self.store.get(seq) else {
+            return;
+        };
+        let Some(own_term) = crate::log_store::batch_term(&own.batch) else {
+            return;
+        };
+        let mut plan = self.plan(None);
+        while let Some(p) = plan.next_peer() {
+            let Some(body) = self.fetch(net, FetchKind::Record, seq, p).await else {
+                continue;
+            };
+            let Ok(theirs) = decode_record(&body) else {
+                continue;
+            };
+            if theirs.seq != seq || theirs.chain_hash == own.chain_hash {
+                continue;
+            }
+            let Some(term) = crate::log_store::batch_term(&theirs.batch) else {
+                continue;
+            };
+            let Some(file) = self.fetch(net, FetchKind::Cert, seq, p).await else {
+                continue;
+            };
+            let Ok(cert) = decode_cert(&file, seq) else {
+                continue;
+            };
+            if enclave
+                .check_applied(
+                    seq,
+                    term,
+                    &theirs.chain_hash,
+                    &cert.view,
+                    &cert.bundle,
+                    true,
+                )
+                .await
+                .is_ok()
+            {
+                self.orphaned = Some((seq, own_term));
+                self.raise(Alarm::Orphaned {
+                    seq,
+                    term: own_term,
+                });
+                return;
+            }
+        }
+    }
+
     pub fn store(&self) -> &LogStore {
         &self.store
+    }
+
+    /// O-c: this node's enclave installed the certified state at `r.seq`. The store restarts at that
+    /// record and certificate, and every per-seq memory of the old state goes with it; the halt is
+    /// lifted (the enclave is at a certified head). Alarms raised so far stay in the history.
+    pub fn reinstalled(
+        &mut self,
+        r: &LogRecord,
+        cert: &Cert,
+        peer: PeerId,
+    ) -> anyhow::Result<std::path::PathBuf> {
+        let aside = self.store.replace_all(r, cert)?;
+        self.collector = CertCollector::new(self.cfg.quorum_shares, self.cfg.window);
+        self.announced.clear();
+        self.pending_certs.clear();
+        self.stale_since = None;
+        self.final_seq = None;
+        self.cert_gap = None;
+        self.orphaned = None;
+        self.odd_uncertified = None;
+        self.own_shares.clear();
+        self.max_announced = None;
+        self.unreachable.clear();
+        self.last_probe = None;
+        self.halted = None;
+        self.raised.clear();
+        self.raise(Alarm::Reinstalled { seq: r.seq, peer });
+        Ok(aside)
+    }
+
+    /// O-c: the halts a state transfer repairs: the node's batch was orphaned or its view is in the
+    /// minority (DIVERGED), or its enclave fenced itself (FENCED, a fork found at rejoin). Not a
+    /// wedged producer or a builder left open: those need the enclave restarted.
+    pub fn halt_is_repairable(&self) -> bool {
+        use crate::log_client::rc;
+        matches!(self.halted, Some(c) if c == rc::DIVERGED || c == rc::FENCED || c == rc::ERR_FENCED || c == rc::REJOIN_FORK)
     }
 
     fn halt(&mut self, seq: u64, code: i64) -> Step {
@@ -232,8 +521,21 @@ impl Follower {
         Step::Halted(code)
     }
 
+    /// 10d-1d F4: a member asked for the APPLIED shares at `seq`. This node's own, if it signed one and
+    /// did not re-send it within the last sweep period (a member cannot make it flood the network).
+    pub fn share_to_resend(&mut self, seq: u64, now: Instant) -> Option<Outgoing> {
+        let period = self.cfg.cert_sweep;
+        let (msg, last) = self.own_shares.get_mut(&seq)?;
+        if last.is_some_and(|t| now.saturating_duration_since(t) < period) {
+            return None;
+        }
+        *last = Some(now);
+        Some(msg.clone())
+    }
+
     fn prune(&mut self) {
         let floor = self.anchor().saturating_sub(self.cfg.window);
+        self.own_shares.retain(|&q, _| q > floor);
         self.announced.retain(|&q, _| q > floor);
         self.pending_certs.retain(|&q, _| q > floor);
         self.raised.retain(|a| match a {
@@ -253,6 +555,9 @@ impl Follower {
             Alarm::ViewMinority { .. } => true,
             Alarm::Halted { .. } => true,
             Alarm::Fenced | Alarm::RejoinFork | Alarm::RejoinStuck { .. } => true,
+            Alarm::Orphaned { .. } => true,
+            Alarm::BatchLeftOpen { .. } => true,
+            Alarm::Reinstalled { .. } | Alarm::XferFailed { .. } => true,
         });
     }
 
@@ -260,12 +565,20 @@ impl Follower {
     pub async fn on_inbound(&mut self, enclave: &dyn Enclave, m: LogInbound) {
         match m.msg {
             Parsed::Announce(a) => {
+                if self.in_window(a.seq) && Some(a.seq) > self.max_announced {
+                    self.max_announced = Some(a.seq);
+                }
                 if self.in_window(a.seq) && a.seq > self.anchor() {
                     self.announced.insert(a.seq, (a, m.author));
                 }
             }
-            // View reports are compared by the loop (log_view), election messages go to the election.
-            Parsed::View(_) | Parsed::Election(_) => {}
+            // View reports are compared by the loop (log_view), election messages go to the election,
+            // share requests are answered by the loop (it publishes), set-change proposals are held by
+            // the loop for its producer.
+            Parsed::View(_)
+            | Parsed::Election(_)
+            | Parsed::ShareRequest(_)
+            | Parsed::Propose { .. } => {}
             Parsed::Applied(s) => {
                 if !self.in_window(s.seq) {
                     return;
@@ -320,6 +633,77 @@ impl Follower {
         }
     }
 
+    /// The loop says whether this node is the producing leader (it then never probes for an
+    /// unannounced next seq).
+    pub fn set_leading(&mut self, leading: bool) {
+        self.leading = leading;
+    }
+
+    fn reachable(&self, p: &PeerId, now: Instant) -> bool {
+        self.unreachable
+            .get(p)
+            .is_none_or(|(until, _)| now >= *until)
+    }
+
+    /// A fetch plan over the peers not in backoff: `announcer` first.
+    fn plan(&self, announcer: Option<PeerId>) -> FetchPlan<PeerId> {
+        let now = Instant::now();
+        let peers: Vec<PeerId> = self
+            .members
+            .iter()
+            .filter(|p| self.reachable(p, now))
+            .copied()
+            .collect();
+        FetchPlan::new(
+            announcer.filter(|p| self.reachable(p, now)),
+            &peers,
+            self.cfg.max_fetch_attempts,
+        )
+    }
+
+    /// One fetch, with the peer's backoff kept: a failure (timeout, dropped) puts it in backoff, any
+    /// answer (a body or "none") clears it.
+    async fn fetch(
+        &mut self,
+        net: &dyn Net,
+        kind: FetchKind,
+        seq: u64,
+        p: PeerId,
+    ) -> Option<Vec<u8>> {
+        match net.fetch(kind, seq, p).await {
+            Ok(body) => {
+                self.unreachable.remove(&p);
+                body
+            }
+            Err(_) => {
+                let next = match self.unreachable.get(&p) {
+                    Some((_, d)) => d.saturating_mul(2).min(self.cfg.peer_backoff_max),
+                    None => self.cfg.peer_backoff,
+                };
+                self.unreachable.insert(p, (Instant::now() + next, next));
+                None
+            }
+        }
+    }
+
+    /// The peers in backoff now (status, tests).
+    /// A message from `p` arrived (gossip, authenticated author): it is reachable again, so its fetch
+    /// backoff ends now rather than after the backoff period. Without this a member that healed from a
+    /// partition stayed skipped for up to `peer_backoff_max`, and an orphan check right after the heal
+    /// found no member to ask.
+    pub fn heard_from(&mut self, p: PeerId) {
+        self.unreachable.remove(&p);
+    }
+
+    pub fn unreachable_peers(&self) -> Vec<PeerId> {
+        let now = Instant::now();
+        self.unreachable
+            .iter()
+            .filter(|(_, (u, _))| now < *u)
+            .map(|(p, _)| *p)
+            .collect()
+    }
+
     fn announcer(&self, seq: u64) -> Option<PeerId> {
         self.announced.get(&seq).map(|(_, p)| *p)
     }
@@ -351,13 +735,9 @@ impl Follower {
         if let Some(c) = self.pending_certs.get(&seq) {
             return Some(c.clone());
         }
-        let mut plan = FetchPlan::new(
-            self.announcer(seq),
-            &self.members,
-            self.cfg.max_fetch_attempts,
-        );
+        let mut plan = self.plan(self.announcer(seq));
         while let Some(p) = plan.next_peer() {
-            let Ok(Some(file)) = net.fetch(FetchKind::Cert, seq, p).await else {
+            let Some(file) = self.fetch(net, FetchKind::Cert, seq, p).await else {
                 continue;
             };
             let Ok(cert) = decode_cert(&file, seq) else {
@@ -377,9 +757,9 @@ impl Follower {
     /// The head moved past the store (a crash between apply and store): fetch the head's record from a
     /// peer and store it, so the store stays contiguous and this node can serve it.
     async fn repair_tail(&mut self, net: &dyn Net, head: &Head) -> bool {
-        let mut plan = FetchPlan::new(None, &self.members, self.cfg.max_fetch_attempts);
+        let mut plan = self.plan(None);
         while let Some(p) = plan.next_peer() {
-            let Ok(Some(body)) = net.fetch(FetchKind::Record, head.seq, p).await else {
+            let Some(body) = self.fetch(net, FetchKind::Record, head.seq, p).await else {
                 continue;
             };
             let Ok(r) = decode_record(&body) else {
@@ -430,6 +810,7 @@ impl Follower {
                 durable.term(),
             ) {
                 (Ok(msg), Ok((pubkey, der)), Some(term)) => {
+                    self.own_shares.insert(seq, (msg.clone(), None));
                     net.publish(msg).await;
                     self.collect(
                         enclave,
@@ -468,6 +849,26 @@ impl Follower {
         if let Some(code) = self.halted {
             return Step::Halted(code);
         }
+        if let Some((seq, since)) = self.odd_uncertified {
+            let Some(next) = seq.checked_add(1) else {
+                self.odd_uncertified = None;
+                self.raise(Alarm::ViewMinority { seq });
+                return self.halt(seq, crate::log_client::rc::DIVERGED);
+            };
+            self.detect_orphan(enclave, net, next).await;
+            if self.orphaned.is_some() {
+                self.odd_uncertified = None;
+                return self.halt(seq, crate::log_client::rc::DIVERGED);
+            }
+            if now.saturating_duration_since(since) >= self.cfg.cert_sweep {
+                self.odd_uncertified = None;
+                self.raise(Alarm::ViewMinority { seq });
+                return self.halt(seq, crate::log_client::rc::DIVERGED);
+            }
+            return Step::Wait(
+                "view odd at an uncertified own seq: looking for the cluster's certificate",
+            );
+        }
         let head = match enclave.head().await {
             Ok(h) => h,
             Err(_) => return Step::Wait("enclave unavailable"),
@@ -493,17 +894,26 @@ impl Follower {
             return Step::Wait("seq exhausted");
         };
 
-        let mut plan = FetchPlan::new(
-            self.announcer(n),
-            &self.members,
-            self.cfg.max_fetch_attempts,
-        );
+        // Ask for n only if a member announced it; else at most every `idle_probe` (an announcement
+        // can be lost), and never on the producing leader. Asking every round costs a full transport
+        // timeout per round when a member is down, and the loop is one task (the producer waits).
+        if self.max_announced.is_none_or(|m| m < n) {
+            if self.leading
+                || self
+                    .last_probe
+                    .is_some_and(|t| now.saturating_duration_since(t) < self.cfg.idle_probe)
+            {
+                return Step::Idle;
+            }
+            self.last_probe = Some(now);
+        }
+        let mut plan = self.plan(self.announcer(n));
         let mut any_copy = false;
         let mut only_bad_sig = true;
         let mut last_code = 0i64;
         let mut cert: Option<Cert> = self.pending_certs.get(&n).cloned();
         while let Some(p) = plan.next_peer() {
-            let Ok(Some(body)) = net.fetch(FetchKind::Record, n, p).await else {
+            let Some(body) = self.fetch(net, FetchKind::Record, n, p).await else {
                 continue;
             };
             any_copy = true;
@@ -528,7 +938,11 @@ impl Follower {
                 }
             }
             match outcome {
-                Ok(applied) => return self.finish_applied(enclave, net, rec, applied).await,
+                Ok(applied) => {
+                    // catching up: the next seq is asked for at once, announced or not
+                    self.last_probe = None;
+                    return self.finish_applied(enclave, net, rec, applied).await;
+                }
                 Err(LogError::Enclave(o)) => match o {
                     LogOutcome::Ok | LogOutcome::AlreadyApplied => {
                         return Step::Wait("the head moved")
@@ -560,7 +974,12 @@ impl Follower {
                         return Step::Wait("stale: no quorum certificate yet");
                     }
                     LogOutcome::Transient(_) => return Step::Wait("transient"),
-                    LogOutcome::Halted(c) => return self.halt(n, c),
+                    LogOutcome::Halted(c) => {
+                        if c == crate::log_client::rc::DIVERGED {
+                            self.detect_orphan(enclave, net, n).await;
+                        }
+                        return self.halt(n, c);
+                    }
                     LogOutcome::Off => return Step::Off,
                     LogOutcome::NotRun => return Step::Wait("enclave unavailable"),
                     LogOutcome::Refused(c) => {
@@ -773,6 +1192,8 @@ mod tests {
         fetches: Mutex<Vec<(FetchKind, u64, PeerId)>>,
         published: Mutex<Vec<(LogGossip, bool)>>,
         dir: PathBuf,
+        /// Peers whose every fetch fails (a transport timeout).
+        down: HashSet<PeerId>,
     }
 
     impl FakeNet {
@@ -782,7 +1203,20 @@ mod tests {
                 fetches: Mutex::new(vec![]),
                 published: Mutex::new(vec![]),
                 dir: dir.into(),
+                down: HashSet::new(),
             }
+        }
+        fn down(mut self, p: PeerId) -> Self {
+            self.down.insert(p);
+            self
+        }
+        fn fetches_to(&self, p: PeerId) -> usize {
+            self.fetches
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(_, _, q)| *q == p)
+                .count()
         }
         fn serve(mut self, kind: FetchKind, seq: u64, p: PeerId, body: Vec<u8>) -> Self {
             self.serves.insert((kind, seq, p), body);
@@ -808,13 +1242,17 @@ mod tests {
             peer: PeerId,
         ) -> anyhow::Result<Option<Vec<u8>>> {
             self.fetches.lock().unwrap().push((kind, seq, peer));
+            if self.down.contains(&peer) {
+                anyhow::bail!("fetch timed out");
+            }
             Ok(self.serves.get(&(kind, seq, peer)).cloned())
         }
         async fn publish(&self, out: Outgoing) {
             let seq = match out.gossip() {
                 LogGossip::Announce { seq, .. }
                 | LogGossip::Applied { seq, .. }
-                | LogGossip::View { seq, .. } => *seq,
+                | LogGossip::View { seq, .. }
+                | LogGossip::ShareRequest { seq, .. } => *seq,
                 _ => return,
             };
             let on_disk = self.dir.join(format!("{seq:020}.rec")).exists();
@@ -973,7 +1411,11 @@ mod tests {
 
     #[tokio::test]
     async fn bad_sig_from_every_peer_is_bounded_and_raises_the_non_member_alarm_once() {
-        let mut s = setup(FollowerCfg::default());
+        // probing every step (no announcement in this test): the probe gate has its own tests
+        let mut s = setup(FollowerCfg {
+            idle_probe: Duration::ZERO,
+            ..FollowerCfg::default()
+        });
         let (a, b) = (s.peers[0], s.peers[1]);
         let net = FakeNet::new(dir(&s))
             .serve(FetchKind::Record, 1, a, file(1))
@@ -1044,6 +1486,7 @@ mod tests {
     async fn stale_without_a_certificate_waits_and_alarms_only_after_the_bound() {
         let cfg = FollowerCfg {
             stale_alarm_after: Duration::from_secs(30),
+            idle_probe: Duration::ZERO,
             ..FollowerCfg::default()
         };
         let mut s = setup(cfg);
@@ -1070,6 +1513,148 @@ mod tests {
         assert_eq!(s.f.take_alarms(), vec![Alarm::Stale { seq: 1, secs: 30 }]);
         // Transient: the node keeps following (and so keeps serving reads), however long it waits.
         assert_eq!(s.f.halted(), None);
+    }
+
+    /// A store holding records 1..=n, with a certificate on the seqs in `certified`.
+    fn store_setup(n: u64, certified: &[u64]) -> Setup {
+        let d = tempfile::tempdir().unwrap();
+        let mut st = LogStore::open(d.path()).unwrap();
+        for q in 1..=n {
+            st.put(&rec(q)).unwrap();
+        }
+        for &q in certified {
+            st.put_cert(
+                q,
+                &Cert {
+                    view: VIEW,
+                    bundle: vec![0xc0, q as u8],
+                },
+            )
+            .unwrap();
+        }
+        let peers = vec![PeerId::random(), PeerId::random()];
+        let f = Follower::new(FollowerCfg::default(), peers.clone(), st);
+        Setup { _d: d, f, peers }
+    }
+
+    /// The certificate file a peer serves for `seq`.
+    fn peer_cert_file(seq: u64, bundle: &[u8]) -> Vec<u8> {
+        let d = tempfile::tempdir().unwrap();
+        let mut st = LogStore::open(d.path()).unwrap();
+        for q in 1..=seq {
+            st.put(&rec(q)).unwrap();
+        }
+        st.put_cert(
+            seq,
+            &Cert {
+                view: VIEW,
+                bundle: bundle.to_vec(),
+            },
+        )
+        .unwrap();
+        std::fs::read(d.path().join(format!("{seq:020}.cert"))).unwrap()
+    }
+
+    #[test]
+    fn final_seq_is_the_contiguous_certified_prefix() {
+        assert_eq!(store_setup(0, &[]).f.final_seq(), None, "nothing stored");
+        assert_eq!(store_setup(3, &[]).f.final_seq(), None, "nothing certified");
+        assert_eq!(
+            store_setup(3, &[2, 3]).f.final_seq(),
+            None,
+            "the first stored batch is not certified"
+        );
+        assert_eq!(
+            store_setup(3, &[1, 3]).f.final_seq(),
+            Some(1),
+            "a gap at 2 stops it at 1, though 3 is certified"
+        );
+        assert_eq!(store_setup(3, &[1, 2, 3]).f.final_seq(), Some(3));
+    }
+
+    #[tokio::test]
+    async fn a_certificate_gap_is_filled_from_a_peer_after_the_sweep_period_and_never_before() {
+        // the case the 10d-1c SIM run left on its restarted node: batches applied while catching up, their
+        // shares long gone, so no certificate ever formed for them here
+        let mut s = store_setup(4, &[1, 4]);
+        let (a, b) = (s.peers[0], s.peers[1]);
+        let net = FakeNet::new(dir(&s))
+            .serve(FetchKind::Cert, 2, a, peer_cert_file(2, &[0xd2]))
+            .serve(FetchKind::Cert, 3, b, peer_cert_file(3, &[0xd3]))
+            .serve(FetchKind::Cert, 3, a, peer_cert_file(3, &[0xbb]));
+        let e = FakeEnclave::ok();
+        e.good.lock().unwrap().insert(vec![0xd2]);
+        e.good.lock().unwrap().insert(vec![0xd3]);
+        let t0 = Instant::now();
+        assert_eq!(s.f.final_seq(), Some(1));
+        assert_eq!(
+            s.f.sweep_certs(&e, &net, t0).await,
+            0,
+            "the gap is only noted"
+        );
+        assert_eq!(
+            s.f.sweep_certs(&e, &net, t0 + Duration::from_millis(4999))
+                .await,
+            0,
+            "the shares may still be on their way: no fetch before the period"
+        );
+        assert!(
+            net.fetches.lock().unwrap().is_empty(),
+            "nothing asked of the peers yet"
+        );
+        assert_eq!(
+            s.f.sweep_certs(&e, &net, t0 + Duration::from_secs(5)).await,
+            2
+        );
+        assert_eq!(s.f.final_seq(), Some(4), "1..=4 are final now");
+        assert_eq!(
+            s.f.store().get_cert(3).unwrap().unwrap().bundle,
+            vec![0xd3],
+            "only the one the enclave verified"
+        );
+        assert_eq!(
+            s.f.sweep_certs(&e, &net, t0 + Duration::from_secs(60))
+                .await,
+            0,
+            "no gap, no fetch"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_seq_no_peer_can_certify_stops_the_sweep_and_waits_a_full_period_again() {
+        let mut s = store_setup(3, &[1]);
+        let a = s.peers[0];
+        // 3's certificate is out there, 2's is not: the sweep must not skip 2 (final is contiguous)
+        let net = FakeNet::new(dir(&s)).serve(FetchKind::Cert, 3, a, peer_cert_file(3, &[0xd3]));
+        let e = FakeEnclave::ok();
+        e.good.lock().unwrap().insert(vec![0xd3]);
+        let t0 = Instant::now();
+        s.f.sweep_certs(&e, &net, t0).await;
+        assert_eq!(
+            s.f.sweep_certs(&e, &net, t0 + Duration::from_secs(5)).await,
+            0
+        );
+        assert_eq!(s.f.final_seq(), Some(1));
+        assert!(
+            s.f.store().get_cert(3).unwrap().is_none(),
+            "nothing past the seq that failed"
+        );
+        let asked = net.fetches.lock().unwrap().len();
+        assert_eq!(
+            s.f.sweep_certs(&e, &net, t0 + Duration::from_secs(9)).await,
+            0
+        );
+        assert_eq!(
+            net.fetches.lock().unwrap().len(),
+            asked,
+            "a failed seq waits a full period"
+        );
+        s.f.sweep_certs(&e, &net, t0 + Duration::from_secs(10))
+            .await;
+        assert!(
+            net.fetches.lock().unwrap().len() > asked,
+            "then it is asked again"
+        );
     }
 
     #[tokio::test]
@@ -1518,6 +2103,353 @@ mod tests {
                 seq: 3,
                 stored: Some(1)
             }]
+        );
+    }
+
+    /// 10d-1d O-b: a node that stored batch 3 (uncertified) while the cluster certified a different
+    /// batch 3 and built 4 on it. The enclave refuses 4 (DIVERGED: it chains on the other 3).
+    fn orphan_case(
+        own_certified: bool,
+        cluster_differs: bool,
+        cluster_cert_verifies: bool,
+    ) -> (Setup, FakeEnclave, FakeNet) {
+        let s = store_setup(3, if own_certified { &[1, 2, 3] } else { &[1, 2] });
+        let a = s.peers[0];
+        let mut theirs = rec(3);
+        if cluster_differs {
+            theirs.chain_hash = [0x33; 32];
+            theirs.batch[100..108].copy_from_slice(&(TERM + 1).to_be_bytes());
+        }
+        let bundle = vec![0xc1, 3];
+        let net = FakeNet::new(dir(&s))
+            .serve(FetchKind::Record, 3, a, encode_record(&theirs).unwrap())
+            .serve(FetchKind::Cert, 3, a, peer_cert_file(3, &bundle))
+            .serve(FetchKind::Record, 4, a, file(4));
+        let e = FakeEnclave::new(Box::new(|_, _| Err(rc::DIVERGED)));
+        {
+            let mut h = e.head.lock().unwrap();
+            h.seq = 3;
+            h.chain_hash = [3; 32];
+        }
+        if cluster_cert_verifies {
+            e.good.lock().unwrap().insert(bundle);
+        }
+        (s, e, net)
+    }
+
+    #[tokio::test]
+    async fn an_uncertified_batch_the_cluster_replaced_is_reported_orphaned() {
+        let (mut s, e, net) = orphan_case(false, true, true);
+        assert_eq!(
+            s.f.step(&e, &net, Instant::now()).await,
+            Step::Halted(rc::DIVERGED)
+        );
+        assert_eq!(s.f.orphaned(), Some((3, TERM)), "own seq and own term");
+        let alarms = s.f.take_alarms();
+        assert!(
+            alarms.contains(&Alarm::Orphaned { seq: 3, term: TERM }),
+            "{alarms:?}"
+        );
+        assert!(alarms.contains(&Alarm::Halted {
+            seq: 4,
+            code: rc::DIVERGED
+        }));
+        // the cluster's certificate was checked under ITS batch's term and chain hash
+        assert_eq!(e.terms.lock().unwrap().last().copied(), Some(TERM + 1));
+    }
+
+    #[tokio::test]
+    async fn a_view_minority_at_an_uncertified_own_last_seq_is_checked_for_an_orphan_first() {
+        // the view compare names this node odd at 3, its own uncertified last batch, which the cluster replaced
+        let (mut s, e, net) = orphan_case(false, true, true);
+        s.f.halt_view_minority(3);
+        assert_eq!(s.f.halted(), None, "not halted on the view alone");
+        assert_eq!(
+            s.f.step(&e, &net, Instant::now()).await,
+            Step::Halted(rc::DIVERGED)
+        );
+        assert_eq!(s.f.orphaned(), Some((3, TERM)));
+        let alarms = s.f.take_alarms();
+        assert!(
+            alarms.contains(&Alarm::Orphaned { seq: 3, term: TERM }),
+            "{alarms:?}"
+        );
+        assert!(
+            !alarms
+                .iter()
+                .any(|a| matches!(a, Alarm::ViewMinority { .. })),
+            "{alarms:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_view_minority_without_an_orphan_proof_halts_as_minority_after_cert_sweep() {
+        // no quorum certifies the cluster's batch: no orphan proof
+        let (mut s, e, net) = orphan_case(false, true, false);
+        s.f.halt_view_minority(3);
+        let t0 = Instant::now();
+        assert!(
+            matches!(s.f.step(&e, &net, t0).await, Step::Wait(_)),
+            "waits within cert_sweep"
+        );
+        assert_eq!(s.f.halted(), None);
+        let later = t0 + s.f.cfg.cert_sweep + Duration::from_secs(1);
+        assert_eq!(s.f.step(&e, &net, later).await, Step::Halted(rc::DIVERGED));
+        assert!(s.f.take_alarms().contains(&Alarm::ViewMinority { seq: 3 }));
+    }
+
+    #[tokio::test]
+    async fn a_view_minority_at_a_certified_or_earlier_seq_halts_at_once() {
+        // own 3 certified: never an orphan
+        let (mut s, _e, _net) = orphan_case(true, true, true);
+        s.f.halt_view_minority(3);
+        assert_eq!(s.f.halted(), Some(rc::DIVERGED));
+        // not the last stored seq
+        let (mut s, _e, _net) = orphan_case(false, true, true);
+        s.f.halt_view_minority(2);
+        assert_eq!(s.f.halted(), Some(rc::DIVERGED));
+    }
+
+    #[tokio::test]
+    async fn no_orphan_without_a_cluster_certificate_or_a_different_batch_or_when_own_is_certified()
+    {
+        for (own_cert, differs, verifies, why) in [
+            (
+                false,
+                true,
+                false,
+                "a different batch no quorum certified proves nothing",
+            ),
+            (
+                false,
+                false,
+                true,
+                "the cluster holds this node's own batch",
+            ),
+            (true, true, true, "a certified batch cannot be orphaned"),
+        ] {
+            let (mut s, e, net) = orphan_case(own_cert, differs, verifies);
+            assert_eq!(
+                s.f.step(&e, &net, Instant::now()).await,
+                Step::Halted(rc::DIVERGED),
+                "{why}"
+            );
+            assert_eq!(s.f.orphaned(), None, "{why}");
+            assert!(
+                !s.f.take_alarms()
+                    .iter()
+                    .any(|a| matches!(a, Alarm::Orphaned { .. })),
+                "{why}"
+            );
+        }
+    }
+
+    fn share_requests(net: &FakeNet) -> Vec<u64> {
+        net.published
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|(g, _)| match g {
+                LogGossip::ShareRequest { seq, .. } => Some(*seq),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// 10d-1d F4: no member serves a certificate for 2 (every share for it was dropped): this node asks
+    /// for the shares again, and the re-sent ones make it final.
+    #[tokio::test]
+    async fn a_seq_no_member_has_a_certificate_for_is_asked_for_and_the_re_sent_shares_certify_it()
+    {
+        let mut s = store_setup(2, &[1]);
+        let (a, b) = (s.peers[0], s.peers[1]);
+        let net = FakeNet::new(dir(&s));
+        let e = FakeEnclave::ok();
+        e.good.lock().unwrap().extend([
+            bundle(&[0xa1], 2),
+            bundle(&[0xb1], 2),
+            bundle(&[0xa1, 0xb1], 2),
+            bundle(&[0xb1, 0xa1], 2),
+        ]);
+        let t0 = Instant::now();
+        s.f.sweep_certs(&e, &net, t0).await;
+        s.f.sweep_certs(&e, &net, t0 + Duration::from_secs(4)).await;
+        assert!(
+            share_requests(&net).is_empty(),
+            "not before the sweep period"
+        );
+        s.f.sweep_certs(&e, &net, t0 + Duration::from_secs(5)).await;
+        assert_eq!(share_requests(&net), vec![2], "asked once, for the gap");
+        for (author, k) in [(a, 0xa1), (b, 0xb1)] {
+            s.f.on_inbound(
+                &e,
+                LogInbound {
+                    author,
+                    msg: Parsed::Applied(share(2, k)),
+                },
+            )
+            .await;
+        }
+        assert_eq!(s.f.final_seq(), Some(2));
+    }
+
+    /// 10d-1d F4, the other side: this node re-sends the share it signed, at most once per sweep period,
+    /// and has nothing to send for a seq it did not sign.
+    #[tokio::test]
+    async fn an_own_share_is_re_sent_on_request_at_most_once_per_period() {
+        let mut s = setup(FollowerCfg::default());
+        let net = FakeNet::new(dir(&s)).serve(FetchKind::Record, 1, s.peers[0], file(1));
+        let e = FakeEnclave::ok();
+        let t0 = Instant::now();
+        assert_eq!(s.f.step(&e, &net, t0).await, Step::Applied { seq: 1 });
+        let signed = net
+            .published
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(g, _)| matches!(g, LogGossip::Applied { seq: 1, .. }))
+            .expect("the share was published")
+            .0
+            .clone();
+        let again = s.f.share_to_resend(1, t0).expect("re-sent");
+        assert_eq!(again.gossip(), &signed, "the same share, byte for byte");
+        assert!(
+            s.f.share_to_resend(1, t0 + Duration::from_secs(4))
+                .is_none(),
+            "not twice within a period"
+        );
+        assert!(s
+            .f
+            .share_to_resend(1, t0 + Duration::from_secs(5))
+            .is_some());
+        assert!(
+            s.f.share_to_resend(2, t0).is_none(),
+            "nothing it did not sign"
+        );
+    }
+
+    /// 10d-1d R3: the highest seq a member announced, within the window; this node's own store counts.
+    #[tokio::test]
+    async fn max_seen_seq_is_the_highest_announcement_in_the_window() {
+        let cfg = FollowerCfg {
+            window: 8,
+            ..FollowerCfg::default()
+        };
+        let mut s = setup(cfg);
+        let a = s.peers[0];
+        let e = FakeEnclave::ok();
+        assert_eq!(s.f.max_seen_seq(), None);
+        for q in [3, 9, 2] {
+            s.f.on_inbound(
+                &e,
+                LogInbound {
+                    author: a,
+                    msg: announce(q),
+                },
+            )
+            .await;
+        }
+        assert_eq!(
+            s.f.max_seen_seq(),
+            Some(3),
+            "9 is outside the window, 2 is lower"
+        );
+    }
+
+    /// The node loop is one task: a step must not ask the peers for an unannounced seq every round.
+    #[tokio::test]
+    async fn an_unannounced_next_seq_is_probed_at_most_every_idle_probe_and_never_by_the_leader() {
+        let mut s = setup(FollowerCfg::default());
+        let a = s.peers[0];
+        let net = FakeNet::new(dir(&s));
+        let e = FakeEnclave::new(Box::new(|_, _| Ok(vec![])));
+        let t0 = Instant::now();
+        assert_eq!(s.f.step(&e, &net, t0).await, Step::Idle);
+        let first = net.fetches_to(a);
+        assert_eq!(first, 1, "the first step probes");
+        assert_eq!(
+            s.f.step(&e, &net, t0 + Duration::from_secs(1)).await,
+            Step::Idle
+        );
+        assert_eq!(net.fetches_to(a), first, "within idle_probe: no fetch");
+        assert_eq!(
+            s.f.step(&e, &net, t0 + Duration::from_secs(5)).await,
+            Step::Idle
+        );
+        assert_eq!(
+            net.fetches_to(a),
+            first + 1,
+            "after idle_probe: probed again"
+        );
+        s.f.set_leading(true);
+        assert_eq!(
+            s.f.step(&e, &net, t0 + Duration::from_secs(60)).await,
+            Step::Idle
+        );
+        assert_eq!(
+            net.fetches_to(a),
+            first + 1,
+            "the producing leader never probes"
+        );
+        // an announcement of the next seq is fetched at once, leader or not
+        s.f.on_inbound(
+            &e,
+            LogInbound {
+                author: a,
+                msg: announce(1),
+            },
+        )
+        .await;
+        s.f.step(&e, &net, t0 + Duration::from_secs(61)).await;
+        assert_eq!(net.fetches_to(a), first + 2, "announced: fetched");
+    }
+
+    #[tokio::test]
+    async fn a_peer_that_timed_out_is_skipped_until_its_backoff_ends() {
+        let mut s = setup(FollowerCfg {
+            idle_probe: Duration::ZERO,
+            peer_backoff: Duration::from_millis(300),
+            ..FollowerCfg::default()
+        });
+        let (a, b) = (s.peers[0], s.peers[1]);
+        let net = FakeNet::new(dir(&s)).down(a);
+        let e = FakeEnclave::new(Box::new(|_, _| Ok(vec![])));
+        let now = Instant::now();
+        s.f.step(&e, &net, now).await;
+        assert_eq!((net.fetches_to(a), net.fetches_to(b)), (1, 1));
+        assert_eq!(s.f.unreachable_peers(), vec![a]);
+        s.f.step(&e, &net, now).await;
+        s.f.step(&e, &net, now).await;
+        assert_eq!(net.fetches_to(a), 1, "in backoff: not asked");
+        assert_eq!(net.fetches_to(b), 3, "the reachable peer still is");
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        s.f.step(&e, &net, now).await;
+        assert_eq!(net.fetches_to(a), 2, "backoff over: asked again");
+        // the second failure doubles the backoff
+        let (_, d) = s.f.unreachable[&a];
+        assert_eq!(d, Duration::from_millis(600));
+    }
+
+    #[tokio::test]
+    async fn a_peer_heard_from_leaves_backoff_at_once() {
+        let mut s = setup(FollowerCfg {
+            idle_probe: Duration::ZERO,
+            peer_backoff: Duration::from_secs(60),
+            ..FollowerCfg::default()
+        });
+        let a = s.peers[0];
+        let net = FakeNet::new(dir(&s)).down(a);
+        let e = FakeEnclave::new(Box::new(|_, _| Ok(vec![])));
+        let now = Instant::now();
+        s.f.step(&e, &net, now).await;
+        assert_eq!(s.f.unreachable_peers(), vec![a]);
+        s.f.heard_from(a);
+        assert!(s.f.unreachable_peers().is_empty());
+        s.f.step(&e, &net, now).await;
+        assert_eq!(
+            net.fetches_to(a),
+            2,
+            "asked again without waiting out the backoff"
         );
     }
 }

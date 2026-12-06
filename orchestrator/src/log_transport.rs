@@ -115,6 +115,18 @@ impl Outgoing {
     pub fn view(v: &crate::log_wire::ViewReport) -> Self {
         Self(crate::log_wire::view(v))
     }
+    /// A request for the members' APPLIED shares at `seq` (10d-1d F4; it announces and signs nothing),
+    /// numbered `n` by its sender.
+    pub fn share_request(seq: u64, n: u64) -> Self {
+        Self(crate::log_wire::LogGossip::ShareRequest { seq, n })
+    }
+    /// A set-change proposal (#225 G5); the caller ran `log_propose::check_blob`.
+    pub fn propose(kind: u8, blob: &[u8]) -> Self {
+        Self(crate::log_wire::LogGossip::Propose {
+            kind,
+            blob: hex::encode(blob),
+        })
+    }
     /// An election message (10d-1b), numbered by its sender.
     pub fn election(m: &crate::log_election::Msg, n: u64) -> Self {
         Self(crate::log_wire::election(m, n))
@@ -139,6 +151,12 @@ pub enum LogOutbound {
         seq: u64,
         peer: libp2p::PeerId,
         reply: oneshot::Sender<anyhow::Result<FetchResponse>>,
+    },
+    /// O-c: one state-transfer request to one member peer.
+    Xfer {
+        req: crate::log_xfer::XferReq,
+        peer: libp2p::PeerId,
+        reply: oneshot::Sender<anyhow::Result<crate::log_xfer::XferResponse>>,
     },
     /// D11.3 rejoin: ask one member peer for its enclave-signed head report over `challenge`.
     HeadReport {

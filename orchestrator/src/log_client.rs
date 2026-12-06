@@ -52,6 +52,22 @@ pub mod rc {
     pub const GENESIS_BAD: i64 = -164;
     /// Inc 11 genesis: the state's price-publisher dials differ from the descriptor's.
     pub const GENESIS_DIALS: i64 = -165;
+    /// O-c state transfer (perp_log_xfer.h).
+    pub const XFER_NO_CHALLENGE: i64 = -440;
+    pub const XFER_ADMIT: i64 = -441;
+    pub const XFER_BINDING: i64 = -442;
+    pub const XFER_CERT: i64 = -443;
+    pub const XFER_ENCODE: i64 = -444;
+    pub const XFER_NO_TRANSFER: i64 = -445;
+    pub const XFER_ALLOC: i64 = -447;
+    pub const XFER_HEADER: i64 = -448;
+    /// The sender's signer list or allowlist differs from the receiver's (the sets do not travel yet).
+    pub const XFER_SETS: i64 = -450;
+    /// The install would not move this node forward (below its head or fence seq, or at its own seq on
+    /// a healthy node): wait for the cluster to certify a later head.
+    pub const XFER_BACKWARD: i64 = -451;
+    pub const XFER_AEAD: i64 = -452;
+    pub const XFER_ECDH: i64 = -453;
     /// The ecall did not run (enclave not initialised, SGX status, malformed account on the host side).
     pub const NOT_RUN: i64 = -1000;
     /// HOST code, never an enclave's: 10d-1c Q-P5, this node's producer left a batch open in its
@@ -157,6 +173,16 @@ pub struct Head {
     pub on: bool,
 }
 
+/// 10d-1d R5': what a read checks before and after it reads the enclave. The read saw committed,
+/// undamaged state only if both checks show one seq, no open batch and no fence: the builder closes
+/// only at commit (which advances seq), and a failed prologue or apply fences without advancing it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReadHead {
+    pub seq: u64,
+    pub fenced: bool,
+    pub builder_open: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct View {
     pub seq: u64,
@@ -213,6 +239,15 @@ pub const BOOK_USER_ID_LEN: usize = 36;
 /// One book record: order_id 8 | user_id 36 | side kind tif reduce_only 4 | target 4 | 4 × i64.
 pub const BOOK_REC_LEN: usize = 8 + BOOK_USER_ID_LEN + 4 + 4 + 32;
 
+/// An account id safe to put in a query string as is.
+pub fn plain_account_id(user: &str) -> bool {
+    !user.is_empty()
+        && user.len() <= BOOK_USER_ID_LEN
+        && user
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
 /// Decode a page of book records. Strict: the length must be exactly `n` whole records, and a user id
 /// must be printable ASCII up to its first NUL, with only zeros after it.
 pub fn decode_book_page(page: &[u8], n: u32) -> Result<Vec<BookOrder>> {
@@ -265,6 +300,33 @@ fn hex32(v: &Value, key: &str) -> Result<[u8; 32]> {
     let b = hex::decode(s).with_context(|| format!("{key} is not hex"))?;
     b.try_into()
         .map_err(|_| anyhow::anyhow!("{key} is not 32 bytes"))
+}
+
+/// `perp_log_xfer.h` PERP_LOG_XFER_HEADER_LEN.
+pub const XFER_HEADER_LEN: usize = 254;
+
+/// The receiver's attestation of its transfer key, as the sender's enclave admits it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum XferEvidence {
+    /// A DCAP quote; the sender's host runs QvE over it (cross-machine).
+    Quote(Vec<u8>),
+    /// An LA report addressed to the sender's enclave (same platform).
+    LaReport(Vec<u8>),
+}
+
+#[derive(Debug, Clone)]
+pub struct XferOpened {
+    pub eph_pub: Vec<u8>,
+    /// One member signature entry over the binding (wrap it in a bundle to send).
+    pub binding_sig: Vec<u8>,
+    pub evidence: XferEvidence,
+}
+
+#[derive(Debug, Clone)]
+pub struct XferExported {
+    pub header: Vec<u8>,
+    /// One member signature entry over the header digest.
+    pub header_sig: Vec<u8>,
 }
 
 fn hexv(v: &Value, key: &str) -> Result<Vec<u8>> {
@@ -428,6 +490,32 @@ impl LogClient {
         })
     }
 
+    /// R5': the head as a read gate. An enclave that does not report `builder_open` is an error, so
+    /// the read is refused (fail-closed), never served unchecked.
+    pub async fn read_head(&self) -> Result<ReadHead, LogError> {
+        Self::parse_read_head(self.get("/perp/log/head").await?)
+    }
+
+    fn parse_read_head(v: Value) -> Result<ReadHead, LogError> {
+        Self::shape(v, |v| {
+            let flag = |k: &str| {
+                v.get(k)
+                    .and_then(Value::as_bool)
+                    .with_context(|| format!("missing {k}"))
+            };
+            Ok(ReadHead {
+                seq: u64f(v, "seq")?,
+                fenced: flag("fenced")?,
+                builder_open: flag("builder_open")?,
+            })
+        })
+    }
+
+    #[cfg(test)]
+    pub fn parse_read_head_for_test(v: Value) -> Result<ReadHead, LogError> {
+        Self::parse_read_head(v)
+    }
+
     pub async fn view(&self) -> Result<View, LogError> {
         let v = self.get("/perp/log/view").await?;
         Self::shape(v, |v| {
@@ -478,11 +566,7 @@ impl LogClient {
         user: &str,
         position_id: u32,
     ) -> Result<Option<i64>, LogError> {
-        if user.is_empty()
-            || !user
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-        {
+        if !plain_account_id(user) {
             return Err(LogError::Http {
                 status: 400,
                 body: "user id is not a plain account id".into(),
@@ -505,6 +589,24 @@ impl LogClient {
             }
             Ok(None)
         })
+    }
+
+    /// 10d-1d R1: `user`'s balance and positions from the enclave (`/perp/balance` `data`), or `None`
+    /// when the enclave has none for it (the route answers 500 without a code for an unknown account).
+    pub async fn balance(&self, user: &str) -> Result<Option<Value>, LogError> {
+        if !plain_account_id(user) {
+            return Err(LogError::Http {
+                status: 400,
+                body: "user id is not a plain account id".into(),
+            });
+        }
+        match self.get(&format!("/perp/balance?user_id={user}")).await {
+            Ok(v) => Self::shape(v, |v| {
+                v.get("data").cloned().context("missing data").map(Some)
+            }),
+            Err(LogError::Http { status: 500, .. }) => Ok(None),
+            Err(e) => Err(e),
+        }
     }
 
     pub async fn book(&self, offset: u32, limit: u32) -> Result<BookPage, LogError> {
@@ -591,6 +693,138 @@ impl LogClient {
     pub async fn rejoin_challenge(&self) -> Result<[u8; 32], LogError> {
         let v = self.post("/perp/log/rejoin_challenge", json!({})).await?;
         Self::shape(v, |v| hex32(v, "challenge"))
+    }
+
+    // ── #225 10d-1d O-c: the state transfer (the host carries bytes; the enclaves decide) ──
+
+    /// Sender: a fresh single-use challenge (the next one replaces it; the export consumes it).
+    pub async fn xfer_challenge(&self) -> Result<[u8; 32], LogError> {
+        let v = self.post("/perp/log/xfer/challenge", json!({})).await?;
+        Self::shape(v, |v| hex32(v, "challenge"))
+    }
+
+    /// Sender: this enclave's report target info (512 bytes), for a receiver on the SAME platform to
+    /// address an LA report to it.
+    pub async fn target_info(&self) -> Result<Vec<u8>, LogError> {
+        let v = self.post("/path-a/target-info", json!({})).await?;
+        Self::shape(v, |v| {
+            let t = hexv(v, "target_info_hex")?;
+            anyhow::ensure!(t.len() == 512, "target info of {} bytes", t.len());
+            Ok(t)
+        })
+    }
+
+    /// Receiver: open a transfer over the sender's `challenge`. With the sender's `target_info` the
+    /// evidence is an LA report (same platform); without it, a DCAP quote (cross-machine).
+    pub async fn xfer_open(
+        &self,
+        challenge: &[u8; 32],
+        target_info: Option<&[u8]>,
+        account_id: &str,
+        session_key: &[u8; 32],
+    ) -> Result<XferOpened, LogError> {
+        let mut body = json!({"challenge": hex::encode(challenge), "account_id": account_id,
+                              "session_key": hex::encode(session_key)});
+        if let Some(t) = target_info {
+            body["target_info"] = json!(hex::encode(t));
+        }
+        let v = self.post("/perp/log/xfer/open", body).await?;
+        Self::shape(v, |v| {
+            let eph = hexv(v, "eph_pub")?;
+            anyhow::ensure!(eph.len() == 33, "eph pub of {} bytes", eph.len());
+            let evidence = if v.get("quote").is_some() {
+                XferEvidence::Quote(hexv(v, "quote")?)
+            } else {
+                let r = hexv(v, "report")?;
+                anyhow::ensure!(r.len() == 432, "report of {} bytes", r.len());
+                XferEvidence::LaReport(r)
+            };
+            Ok(XferOpened {
+                eph_pub: eph,
+                binding_sig: hexv(v, "sig")?,
+                evidence,
+            })
+        })
+    }
+
+    /// Sender: admit the receiver's evidence and encode + key this node's certified view for it.
+    pub async fn xfer_export(
+        &self,
+        receiver_eph_pub: &[u8],
+        binding_bundle: &[u8],
+        evidence: &XferEvidence,
+        cert_bundle: &[u8],
+        account_id: &str,
+        session_key: &[u8; 32],
+    ) -> Result<XferExported, LogError> {
+        let mut body = json!({"receiver_eph_pub": hex::encode(receiver_eph_pub),
+                              "binding_sig": hex::encode(binding_bundle), "cert_bundle": hex::encode(cert_bundle),
+                              "account_id": account_id, "session_key": hex::encode(session_key)});
+        match evidence {
+            XferEvidence::LaReport(r) => body["la_report"] = json!(hex::encode(r)),
+            XferEvidence::Quote(q) => body["quote"] = json!(hex::encode(q)),
+        }
+        let v = self.post("/perp/log/xfer/export", body).await?;
+        Self::shape(v, |v| {
+            let header = hexv(v, "header")?;
+            anyhow::ensure!(
+                header.len() == XFER_HEADER_LEN,
+                "header of {} bytes",
+                header.len()
+            );
+            Ok(XferExported {
+                header,
+                header_sig: hexv(v, "header_sig")?,
+            })
+        })
+    }
+
+    /// Sender: sealed chunk `index` of the open export.
+    pub async fn xfer_chunk(
+        &self,
+        transfer_id: &[u8; 32],
+        index: u32,
+    ) -> Result<(Vec<u8>, [u8; 16]), LogError> {
+        let v = self
+            .post(
+                "/perp/log/xfer/chunk",
+                json!({"transfer_id": hex::encode(transfer_id), "index": index}),
+            )
+            .await?;
+        Self::shape(v, |v| {
+            let tag: [u8; 16] = hexv(v, "tag")?
+                .try_into()
+                .map_err(|_| anyhow::anyhow!("tag is not 16 bytes"))?;
+            Ok((hexv(v, "ct")?, tag))
+        })
+    }
+
+    /// Receiver: stage chunk `index` under the open transfer.
+    pub async fn xfer_put(
+        &self,
+        header: &[u8],
+        header_bundle: &[u8],
+        index: u32,
+        ct: &[u8],
+        tag: &[u8; 16],
+    ) -> Result<(), LogError> {
+        self.post(
+            "/perp/log/xfer/put",
+            json!({"header": hex::encode(header), "header_sig": hex::encode(header_bundle), "index": index,
+                   "ct": hex::encode(ct), "tag": hex::encode(tag)}),
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Receiver: install the staged view under a quorum certificate (sealed before it answers).
+    pub async fn xfer_install(&self, cert_bundle: &[u8]) -> Result<(), LogError> {
+        self.post(
+            "/perp/log/xfer/install",
+            json!({"cert_bundle": hex::encode(cert_bundle)}),
+        )
+        .await?;
+        Ok(())
     }
 
     /// D11.3: this node's enclave-signed head report over a PEER's challenge (a member signature).
@@ -1141,5 +1375,41 @@ mod tests {
     #[test]
     fn non_loopback_url_is_refused() {
         assert!(LogClient::new("https://10.0.0.5:9088/v1").is_err());
+    }
+
+    /// 10d-1d R1: the enclave's balance answer, an unknown account (500 without a code), and an id that
+    /// is never put into the query.
+    #[tokio::test]
+    async fn balance_reads_data_and_an_unknown_account_is_none() {
+        let app = Router::new().route(
+            "/v1/perp/balance",
+            get(
+                |axum::extract::Query(q): axum::extract::Query<
+                    std::collections::HashMap<String, String>,
+                >| async move {
+                    if q.get("user_id").map(String::as_str) == Some("rAlice") {
+                        (
+                            axum::http::StatusCode::OK,
+                            Json(json!({"status":"success","data":{"margin":"1.00000000"}})),
+                        )
+                    } else {
+                        (
+                            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                            Json(json!({"status":"error","message":"Failed to get balance"})),
+                        )
+                    }
+                },
+            ),
+        );
+        let c = LogClient::new(&serve(app).await).unwrap();
+        assert_eq!(
+            c.balance("rAlice").await.unwrap(),
+            Some(json!({"margin":"1.00000000"}))
+        );
+        assert_eq!(c.balance("rNobody").await.unwrap(), None);
+        assert!(matches!(
+            c.balance("rA&x=1").await,
+            Err(LogError::Http { status: 400, .. })
+        ));
     }
 }

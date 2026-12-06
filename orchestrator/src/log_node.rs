@@ -162,6 +162,9 @@ impl Enclave for EnclaveAdapter {
             .apply(input, &self.account_id, &self.session_key)
             .await
     }
+    async fn builder_open(&self) -> Result<bool, LogError> {
+        Ok(self.client.read_head().await?.builder_open)
+    }
     async fn check_applied(
         &self,
         seq: u64,
@@ -306,6 +309,102 @@ impl crate::log_rejoin::RejoinNet for NetAdapter {
     }
 }
 
+// ── O-c: the state transfer, through this node's enclave and the p2p node ──
+
+#[async_trait]
+impl crate::log_xfer::XferEnclave for EnclaveAdapter {
+    async fn head(&self) -> Result<Head, LogError> {
+        self.client.head().await
+    }
+    async fn xfer_challenge(&self) -> Result<[u8; 32], LogError> {
+        self.client.xfer_challenge().await
+    }
+    async fn target_info(&self) -> Result<Vec<u8>, LogError> {
+        self.client.target_info().await
+    }
+    async fn xfer_export(
+        &self,
+        eph_pub: &[u8],
+        binding: &[u8],
+        evidence: &crate::log_client::XferEvidence,
+        cert_bundle: &[u8],
+    ) -> Result<crate::log_client::XferExported, LogError> {
+        self.client
+            .xfer_export(
+                eph_pub,
+                binding,
+                evidence,
+                cert_bundle,
+                &self.account_id,
+                &self.session_key,
+            )
+            .await
+    }
+    async fn xfer_chunk(
+        &self,
+        transfer_id: &[u8; 32],
+        index: u32,
+    ) -> Result<(Vec<u8>, [u8; 16]), LogError> {
+        self.client.xfer_chunk(transfer_id, index).await
+    }
+    async fn xfer_open(
+        &self,
+        challenge: &[u8; 32],
+        target_info: Option<&[u8]>,
+    ) -> Result<crate::log_client::XferOpened, LogError> {
+        self.client
+            .xfer_open(challenge, target_info, &self.account_id, &self.session_key)
+            .await
+    }
+    async fn xfer_put(
+        &self,
+        header: &[u8],
+        header_bundle: &[u8],
+        index: u32,
+        ct: &[u8],
+        tag: &[u8; 16],
+    ) -> Result<(), LogError> {
+        self.client
+            .xfer_put(header, header_bundle, index, ct, tag)
+            .await
+    }
+    async fn xfer_install(&self, cert_bundle: &[u8]) -> Result<(), LogError> {
+        self.client.xfer_install(cert_bundle).await
+    }
+}
+
+#[async_trait]
+impl crate::log_xfer::XferNet for NetAdapter {
+    async fn xfer(
+        &self,
+        peer: PeerId,
+        req: crate::log_xfer::XferReq,
+    ) -> anyhow::Result<crate::log_xfer::XferResponse> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(LogOutbound::Xfer { req, peer, reply })
+            .await
+            .map_err(|_| anyhow::anyhow!("p2p log channel closed"))?;
+        // a transfer request may run QvE or carry a 1 MiB chunk: the transport's own timeout bounds it
+        match tokio::time::timeout(Duration::from_secs(90), rx).await {
+            Ok(Ok(r)) => r,
+            Ok(Err(_)) => bail!("state transfer request dropped"),
+            Err(_) => bail!("state transfer request timed out"),
+        }
+    }
+}
+
+/// O-c: what the loop needs to repair a repairable halt by a state transfer.
+pub struct XferParts<'a> {
+    pub enclave: &'a dyn crate::log_xfer::XferEnclave,
+    pub net: &'a dyn crate::log_xfer::XferNet,
+    /// The members share this machine (the SIM cluster): LA evidence instead of a DCAP quote.
+    pub same_platform: bool,
+    /// After a failed transfer, wait this long before the next (a "not ahead" answer waits `retry`).
+    pub backoff: Duration,
+    pub retry: Duration,
+}
+
 // ── Health ─────────────────────────────────────────────────────────────
 
 /// Alarms kept for the status endpoint.
@@ -319,6 +418,16 @@ pub struct LogStatus {
     pub on: bool,
     pub enclave_seq: u64,
     pub stored_seq: Option<u64>,
+    /// 10d-1d F1: every stored batch up to here has a 2-of-3 certificate on this node: it is final.
+    /// Batches above it are stored, not final.
+    pub final_seq: Option<u64>,
+    /// 10d-1d O-a: the producer holds its next batch until this stored batch is certified.
+    pub producer_waits_cert: Option<u64>,
+    /// 10d-1d O-b: this node's batch at this seq was replaced by the cluster's certified one (it is not
+    /// in the cluster's history); the node is halted.
+    pub orphaned_seq: Option<u64>,
+    /// The term of the orphaned batch.
+    pub orphaned_term: Option<u64>,
     /// This node stopped following (code of the refusal).
     pub halted: Option<i64>,
     /// This node's replicated state differs from the log it was given: its reads are not the cluster's.
@@ -326,6 +435,9 @@ pub struct LogStatus {
     pub last_step: String,
     /// The leader must hold its next commit: member views disagree with no majority (C1).
     pub view_hold: bool,
+    /// 10d-1d R3: the highest seq the cluster is known to have (a member's announcement or this
+    /// node's store); reads lag it by at most K.
+    pub max_seen_seq: Option<u64>,
     /// The last seq every member reported the same view for.
     pub view_agreed_seq: Option<u64>,
     /// This node's XRPL sync gate.
@@ -360,14 +472,31 @@ impl LogStatus {
 }
 
 #[derive(Debug, Default)]
-pub struct LogHealth(Mutex<LogStatus>);
+pub struct LogHealth(
+    Mutex<LogStatus>,
+    /// 10d-1d F3: where the log's public events go (the WS `log` channel), once wired.
+    std::sync::OnceLock<tokio::sync::broadcast::Sender<crate::ws::WsEvent>>,
+);
 
 impl LogHealth {
     pub fn new(mode: &'static str) -> Self {
-        Self(Mutex::new(LogStatus {
-            mode,
-            ..LogStatus::default()
-        }))
+        Self(
+            Mutex::new(LogStatus {
+                mode,
+                ..LogStatus::default()
+            }),
+            std::sync::OnceLock::new(),
+        )
+    }
+
+    /// 10d-1d F3: send `final` and `orphaned` events here (the WS broadcast).
+    pub fn publish_events_to(&self, tx: tokio::sync::broadcast::Sender<crate::ws::WsEvent>) {
+        let _ = self.1.set(tx);
+    }
+
+    /// Whether this node runs the replicated log (no per-user WS channel then).
+    pub fn log_mode(&self) -> bool {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).mode == "follow"
     }
 
     pub fn snapshot(&self) -> LogStatus {
@@ -412,12 +541,25 @@ impl LogHealth {
     /// Record the follower's state, the step just taken (if any), the head, and drain its alarms.
     fn record(&self, f: &mut Follower, step: Option<&Step>, head: Option<&Head>, hold: bool) {
         let alarms = f.take_alarms();
+        let mut events = Vec::new();
         self.update(|s| {
+            // F3: one `final` per advance, carrying the new top; `orphaned` once
+            let fin = f.final_seq();
+            if fin.is_some() && fin > s.final_seq {
+                events.extend(fin.map(|seq| crate::ws::WsEvent::LogFinal { seq }));
+            }
+            if let (None, Some((seq, term))) = (s.orphaned_seq, f.orphaned()) {
+                events.push(crate::ws::WsEvent::LogOrphaned { seq, term });
+            }
             if let Some(h) = head {
                 s.on = h.on;
                 s.enclave_seq = h.seq;
             }
             s.stored_seq = f.store().last_seq();
+            s.final_seq = f.final_seq();
+            s.max_seen_seq = f.max_seen_seq();
+            s.orphaned_seq = f.orphaned().map(|(q, _)| q);
+            s.orphaned_term = f.orphaned().map(|(_, t)| t);
             s.halted = f.halted();
             s.diverged = matches!(f.halted(), Some(c) if c == crate::log_client::rc::DIVERGED);
             if let Some(step) = step {
@@ -432,6 +574,11 @@ impl LogHealth {
                 s.recent_alarms.push(format!("{a:?}"));
             }
         });
+        if let Some(tx) = self.1.get() {
+            for e in events {
+                let _ = tx.send(e);
+            }
+        }
     }
 }
 
@@ -473,6 +620,10 @@ pub struct LoopParts<'a> {
     pub election: Option<ElectionLink>,
     /// 10d-1c: the producer (needs the election): it builds batches while this node is the leader.
     pub producer: Option<ProducerParts<'a>>,
+    /// O-c: repair a repairable halt by taking the certified state from a member (off without it).
+    pub xfer: Option<XferParts<'a>>,
+    /// #225 G5: set-change proposals from this node's admin route (off without it).
+    pub proposals: Option<tokio::sync::mpsc::Receiver<crate::log_propose::Local>>,
 }
 
 /// The quote blob a batch is begun with, and the pin it fixes.
@@ -604,6 +755,10 @@ struct ProdState {
     e1_blob: Option<(Vec<u8>, Instant)>,
     e1_settled: Option<[u8; 32]>,
     e1_retry_at: Option<Instant>,
+    /// the seq the C1 hold was last logged for (logged once per held seq)
+    held_logged: Option<u64>,
+    /// #225 G5: set-change proposals (E8/E9) held for whichever member leads (every member holds them)
+    proposals: crate::log_propose::Book,
 }
 
 fn sha(b: &[u8]) -> [u8; 32] {
@@ -877,6 +1032,7 @@ pub async fn run_follower(
     mut p: LoopParts<'_>,
 ) {
     let mut ticker = tokio::time::interval(p.tick);
+    let mut left_open = LeftOpen::default();
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     // S0: a node whose enclave is fenced at start takes no part; repair is an operator action.
     if let Ok(h) = p.enclave.head().await {
@@ -895,6 +1051,7 @@ pub async fn run_follower(
     };
     let mut prod = p.producer.take();
     let mut ps = ProdState::default();
+    let mut proposals_in = p.proposals.take();
     let mut prod_tick =
         tokio::time::interval(prod.as_ref().map_or(Duration::from_millis(200), |x| x.busy));
     prod_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -907,14 +1064,33 @@ pub async fn run_follower(
     let mut xrpl_check: Option<
         std::pin::Pin<Box<dyn std::future::Future<Output = Result<ServerInfo>> + Send + '_>>,
     > = None;
+    // O-c: a state transfer runs IN FLIGHT too (it moves megabytes and may run QvE); an installed one
+    // whose record is not stored yet is kept until it is.
+    let mut xfer_run: Option<XferRun<'_>> = None;
+    let mut xfer_installed: Option<crate::log_xfer::Installed> = None;
+    let mut xfer_next = Instant::now();
     loop {
         // the election task sees halts, sync and amnesia as they change
         el.push(link.as_ref(), &f);
         tokio::select! {
-            m = inbound.recv() => match m {
+            m = inbound.recv() => { let _stall = StallGuard::new("inbound");
+                if let Some(x) = &m {
+                    f.heard_from(x.author);
+                }
+                match m {
                 // the transport routes election messages to the election task; one arriving here
                 // (no election task) is dropped
                 Some(LogInbound { msg: Parsed::Election(_), .. }) => {}
+                // F4: a member found no certificate at seq anywhere: re-send this node's share for it
+                Some(LogInbound { msg: Parsed::ShareRequest(seq), .. }) => {
+                    if let Some(o) = f.share_to_resend(seq, Instant::now()) {
+                        p.net.publish(o).await;
+                    }
+                }
+                // #225 G5: a member's set-change proposal: held for whichever member leads
+                Some(LogInbound { msg: Parsed::Propose { kind, blob }, .. }) => {
+                    let _ = ps.proposals.add(kind, blob, Instant::now());
+                }
                 Some(LogInbound { author, msg: Parsed::View(r) }) => {
                     let anchor = f.store().last_seq().unwrap_or(0);
                     let ev = views.add(author, r, anchor);
@@ -933,8 +1109,23 @@ pub async fn run_follower(
                     tracing::error!("log inbound channel closed; the follower stops");
                     return;
                 }
+            }},
+            Some(lp) = async {
+                match proposals_in.as_mut() {
+                    Some(r) => r.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                // #225 G5: hold it here and hand it to every member (whoever leads includes it)
+                let added = ps.proposals.add(lp.kind, lp.blob.clone(), Instant::now());
+                if added == crate::log_propose::Added::New {
+                    p.net.publish(Outgoing::propose(lp.kind, &lp.blob)).await;
+                    tracing::info!(kind = lp.kind, "log: a set-change proposal is held and gossiped");
+                }
+                let _ = lp.reply.send(added);
             },
             _ = ticker.tick() => {
+                let _stall = StallGuard::new("tick");
                 // S1: rejoin after every start (and re-probe: an enclave restarted under this host is
                 // amnesic again). Independent of XRPL sync; never while halted.
                 if f.halted().is_none() && rejoiner.due(Instant::now()) {
@@ -955,16 +1146,72 @@ pub async fn run_follower(
                     }
                     p.health.record(&mut f, None, None, views.hold());
                 }
+                // R5': a builder nobody is building in (the producer died between begin and commit)
+                if let Ok(open) = p.enclave.builder_open().await {
+                    let seq = f.store().last_seq().unwrap_or(0);
+                    if let Some(a) = left_open.observe(open, seq) {
+                        f.alarm(a);
+                        p.health.record(&mut f, None, None, views.hold());
+                    }
+                }
+                // F4: certificates the transport dropped are fetched from the peers
+                if f.halted().is_none() && f.sweep_certs(p.enclave, p.net, Instant::now()).await > 0 {
+                    p.health.record(&mut f, None, None, views.hold());
+                }
                 if xrpl_check.is_none() {
                     xrpl_check = Some(p.xrpl.server_info());
                 }
+                // O-c: an installed transfer's record, then a new transfer for a repairable halt
+                if let Some(i) = xfer_installed.take() {
+                    match store_installed(&mut f, p.net, &p.peers, &i).await {
+                        Ok(()) => {
+                            views.clear();
+                            rejoiner = crate::log_rejoin::Rejoiner::new(Instant::now());
+                        }
+                        Err(e) => {
+                            f.alarm(Alarm::XferFailed { why: format!("storing the installed record: {e:#}") });
+                            xfer_installed = Some(i);
+                        }
+                    }
+                    p.health.record(&mut f, None, None, views.hold());
+                } else if let Some(x) = p.xfer.as_ref() {
+                    if xfer_run.is_none() && f.halt_is_repairable() && Instant::now() >= xfer_next {
+                        let leader = link.as_ref().and_then(|l| l.leadership.borrow().leader);
+                        let mut peers = p.peers.clone();
+                        peers.sort_by_key(|q| Some(*q) == leader); // the producing leader never serves: ask it last
+                        let (e, n, sp) = (x.enclave, x.net, x.same_platform);
+                        tracing::info!(halt = ?f.halted(), "state transfer: taking the certified state from a member");
+                        xfer_run = Some(Box::pin(async move { crate::log_xfer::recover(e, n, &peers, sp).await }));
+                    }
+                }
+            }
+            r = async { xfer_run.as_mut().expect("guarded").await }, if xfer_run.is_some() => {
+                xfer_run = None;
+                let _stall = StallGuard::new("xfer");
+                let x = p.xfer.as_ref().expect("a transfer runs only with its parts");
+                match r {
+                    Ok(i) => {
+                        xfer_next = Instant::now() + x.retry;
+                        xfer_installed = Some(i);
+                    }
+                    Err(crate::log_xfer::XferFail::NotAhead) => {
+                        xfer_next = Instant::now() + x.retry;
+                    }
+                    Err(crate::log_xfer::XferFail::Failed(why)) => {
+                        xfer_next = Instant::now() + x.backoff;
+                        f.alarm(Alarm::XferFailed { why });
+                    }
+                }
+                p.health.record(&mut f, None, None, views.hold());
             }
             _ = prod_tick.tick(), if prod.is_some() => {
                 let (Some(pp), Some(l)) = (prod.as_mut(), link.as_ref()) else { continue };
+                let _stall = StallGuard::new("produce");
                 produce_tick(&mut f, &mut views, &mut el, l, pp, &mut ps, &p).await;
             }
             r = async { xrpl_check.as_mut().expect("guarded").await }, if xrpl_check.is_some() => {
                 xrpl_check = None;
+                let _stall = StallGuard::new("follow");
                 let verdict = match r {
                     Ok(si) => {
                         let v = gate.evaluate(&si, Instant::now());
@@ -984,6 +1231,7 @@ pub async fn run_follower(
                     p.health.record(&mut f, Some(&w), None, views.hold());
                     continue;
                 }
+                f.set_leading(link.as_ref().is_some_and(|l| l.leadership.borrow().producing));
                 loop {
                     let step = f.step(p.enclave, p.net, Instant::now()).await;
                     if let Step::Applied { seq } = step {
@@ -1007,6 +1255,103 @@ pub async fn run_follower(
                     }
                 }
             }
+        }
+    }
+}
+
+/// O-c: a state transfer in flight.
+type XferRun<'a> = std::pin::Pin<
+    Box<
+        dyn std::future::Future<
+                Output = Result<crate::log_xfer::Installed, crate::log_xfer::XferFail>,
+            > + Send
+            + 'a,
+    >,
+>;
+
+/// O-c: store the installed head's record (from the member that sent the state, else any member; it must
+/// be the record at that seq with that chain hash) and restart the follower there.
+async fn store_installed(
+    f: &mut Follower,
+    net: &dyn Net,
+    peers: &[PeerId],
+    i: &crate::log_xfer::Installed,
+) -> Result<()> {
+    let mut order = vec![i.peer];
+    order.extend(peers.iter().copied().filter(|q| *q != i.peer));
+    for q in order {
+        let Ok(Some(body)) = net.fetch(FetchKind::Record, i.seq, q).await else {
+            continue;
+        };
+        let Ok(r) = crate::log_store::decode_record(&body) else {
+            continue;
+        };
+        if r.seq != i.seq || r.chain_hash != i.chain_hash {
+            continue;
+        }
+        let aside = f.reinstalled(&r, &i.cert, i.peer)?;
+        tracing::info!(seq = i.seq, aside = %aside.display(), "state transfer: the store restarts at the installed head");
+        return Ok(());
+    }
+    bail!(
+        "no member served the record at seq {} with the installed chain hash",
+        i.seq
+    )
+}
+
+/// 10d-1d: the loop runs the producer to completion inside one branch, so at a tick no batch of this
+/// process is open. A builder seen open at two ticks in a row was left open; one tick is not enough
+/// (the enclave may be answering a begin that raced the tick on another connection).
+#[derive(Debug, Default)]
+struct LeftOpen {
+    ticks: u32,
+    raised: bool,
+}
+
+impl LeftOpen {
+    /// One tick's observation; the alarm to raise, once per episode.
+    fn observe(&mut self, open: bool, seq: u64) -> Option<Alarm> {
+        if !open {
+            *self = LeftOpen::default();
+            return None;
+        }
+        self.ticks = self.ticks.saturating_add(1);
+        if self.ticks >= 2 && !self.raised {
+            self.raised = true;
+            return Some(Alarm::BatchLeftOpen { seq });
+        }
+        None
+    }
+}
+
+/// A node-loop branch that runs longer than this is logged: the loop is one task, so while one branch
+/// awaits (a peer fetch, the enclave) the producer and the follower both wait.
+const LOOP_STALL_WARN: Duration = Duration::from_secs(2);
+
+/// Logs, when dropped, a node-loop branch that ran longer than [`LOOP_STALL_WARN`].
+struct StallGuard {
+    branch: &'static str,
+    since: Instant,
+}
+
+impl StallGuard {
+    fn new(branch: &'static str) -> Self {
+        StallGuard {
+            branch,
+            since: Instant::now(),
+        }
+    }
+}
+
+impl Drop for StallGuard {
+    fn drop(&mut self) {
+        let took = self.since.elapsed();
+        if took > LOOP_STALL_WARN {
+            tracing::warn!(
+                branch = self.branch,
+                took_ms = u64::try_from(took.as_millis()).unwrap_or(u64::MAX),
+                "log loop: one branch held the node loop"
+            );
         }
     }
 }
@@ -1038,6 +1383,7 @@ async fn produce_tick(
     let lead = link.leadership.borrow().clone();
     if !lead.producing || f.halted().is_some() {
         ps.band = None;
+        p.health.update(|s| s.producer_waits_cert = None);
         answer_all(&mut ps.backlog, Reply::NotLeader);
         // a node that resigned for a stalled clock stands again once the clock moves
         if el.cannot_begin && f.halted().is_none() {
@@ -1051,11 +1397,31 @@ async fn produce_tick(
         return;
     }
     // C1: members disagree on the state with no majority: hold the next batch
-    if views.hold() {
+    if let Some((seq, groups)) = views.hold_at() {
+        if ps.held_logged != Some(seq) {
+            ps.held_logged = Some(seq);
+            let groups: Vec<Vec<String>> = groups
+                .iter()
+                .map(|g| g.iter().map(|p| p.to_string()).collect())
+                .collect();
+            tracing::warn!(
+                seq,
+                ?groups,
+                "log producer: C1 hold — the views at this seq disagree with no majority yet"
+            );
+        }
+        return;
+    }
+    ps.held_logged = None;
+    // O-a: no batch S+1 before batch S is certified by 2 of 3 members. A leader cut off from the others
+    // then strands at most its last batch (the orphan); it never builds a chain nobody else holds.
+    let waits = f.store().last_seq().filter(|&s| !f.has_cert(s));
+    p.health.update(|s| s.producer_waits_cert = waits);
+    if waits.is_some() {
         return;
     }
     let idle_due = ps.last_batch.is_none_or(|t| t.elapsed() >= pp.idle);
-    if ps.backlog.is_empty() && !idle_due {
+    if ps.backlog.is_empty() && !idle_due && ps.proposals.len() == 0 {
         return;
     }
     let strike = |ps: &mut ProdState, el: &mut ElectState, f: &Follower, why: String| {
@@ -1103,10 +1469,16 @@ async fn produce_tick(
     };
     let e1 = e1_lead(pp, ps).await;
     let e1_hash = e1.as_ref().map(|(_, b)| sha(b));
-    let n = ps
-        .backlog
-        .len()
-        .min(crate::log_producer::MAX_REQS_PER_BATCH);
+    // #225 G5: the held set-change proposals follow E1; an E8 closes its batch, so that batch takes no orders
+    let (gov, has_e8) = ps.proposals.for_batch(Instant::now());
+    let gov_blobs: Vec<(u8, Vec<u8>)> = gov.iter().map(|(e, b)| (e[0], b.clone())).collect();
+    let n = if has_e8 {
+        0
+    } else {
+        ps.backlog
+            .len()
+            .min(crate::log_producer::MAX_REQS_PER_BATCH)
+    };
     let reqs: Vec<_> = ps.backlog.drain(..n).collect();
     let input = BatchIn {
         term: lead.term,
@@ -1114,7 +1486,7 @@ async fn produce_tick(
         quote_blob: &blob,
         pin,
         fill_band_bp: band,
-        lead: e1.into_iter().collect(),
+        lead: e1.into_iter().chain(gov).collect(),
     };
     match crate::log_producer::produce(pp.enclave, input, reqs).await {
         BatchEnd::Committed {
@@ -1127,6 +1499,23 @@ async fn produce_tick(
         } => {
             ps.strikes = 0;
             ps.last_batch = Some(Instant::now());
+            // #225 G5: every proposal the enclave answered (accepted or refused) leaves the book
+            let gov_out = &lead_out[usize::from(e1_hash.is_some()).min(lead_out.len())..];
+            for ((kind, b), r) in gov_blobs.iter().zip(gov_out) {
+                match r {
+                    Ok(()) => tracing::info!(
+                        seq = head.seq,
+                        kind,
+                        "log producer: a set-change proposal is in the log"
+                    ),
+                    Err(c) => tracing::warn!(
+                        code = c,
+                        kind,
+                        "log producer: the enclave refused a set-change proposal; dropped"
+                    ),
+                }
+                ps.proposals.settle(b);
+            }
             if let (Some(h), Some(r)) = (e1_hash, lead_out.first()) {
                 match r {
                     Ok(()) => {
@@ -1212,6 +1601,8 @@ async fn produce_tick(
                     Ok(order_id) if stored => Reply::Committed {
                         order_id,
                         seq: head.seq,
+                        term: head.term,
+                        chain_hash: head.chain_hash,
                     },
                     Ok(_) => Reply::Failed("committed but not stored on this node".into()),
                     Err(refusal) => refusal,
@@ -1724,6 +2115,8 @@ mod tests {
             peers: other_members(&members, &me),
             election,
             producer: None,
+            xfer: None,
+            proposals: None,
         };
         let run = run_follower(
             f,
@@ -1782,6 +2175,201 @@ mod tests {
                 digest: [d; 32],
             }),
         }
+    }
+
+    /// O-c in the loop: a node halted DIVERGED takes the certified state from a member (through the real
+    /// recover flow over fakes), stores the installed head's record from the peers, and leaves the halt.
+    /// A first transfer that fails leaves it halted with an XferFailed alarm until the next attempt.
+    #[tokio::test]
+    async fn a_diverged_node_repairs_itself_by_a_state_transfer() {
+        use crate::log_client::{XferEvidence, XferExported, XferOpened};
+        use crate::log_xfer::{XferEnclave, XferNet, XferReq, XferResponse};
+        struct Xe<'a> {
+            e: &'a OneApply,
+            installs: Mutex<u32>,
+        }
+        fn entry() -> Vec<u8> {
+            let mut v = vec![2u8; 33];
+            v.push(8);
+            v.extend_from_slice(&[0x30; 8]);
+            v
+        }
+        #[async_trait]
+        impl XferEnclave for Xe<'_> {
+            async fn head(&self) -> Result<Head, LogError> {
+                self.e.head().await
+            }
+            async fn xfer_challenge(&self) -> Result<[u8; 32], LogError> {
+                unreachable!("this node only receives")
+            }
+            async fn target_info(&self) -> Result<Vec<u8>, LogError> {
+                unreachable!()
+            }
+            async fn xfer_export(
+                &self,
+                _: &[u8],
+                _: &[u8],
+                _: &XferEvidence,
+                _: &[u8],
+            ) -> Result<XferExported, LogError> {
+                unreachable!()
+            }
+            async fn xfer_chunk(
+                &self,
+                _: &[u8; 32],
+                _: u32,
+            ) -> Result<(Vec<u8>, [u8; 16]), LogError> {
+                unreachable!()
+            }
+            async fn xfer_open(
+                &self,
+                _: &[u8; 32],
+                ti: Option<&[u8]>,
+            ) -> Result<XferOpened, LogError> {
+                assert!(ti.is_none(), "cross-machine parts: a quote");
+                Ok(XferOpened {
+                    eph_pub: vec![3u8; 33],
+                    binding_sig: entry(),
+                    evidence: XferEvidence::Quote(vec![4u8; 100]),
+                })
+            }
+            async fn xfer_put(
+                &self,
+                _: &[u8],
+                _: &[u8],
+                _: u32,
+                _: &[u8],
+                _: &[u8; 16],
+            ) -> Result<(), LogError> {
+                Ok(())
+            }
+            async fn xfer_install(&self, _: &[u8]) -> Result<(), LogError> {
+                let mut n = self.installs.lock().unwrap();
+                *n += 1;
+                if *n <= 2 {
+                    // the first attempt fails at both members: the node stays halted and tries again
+                    return Err(LogError::Enclave(crate::log_client::LogOutcome::Refused(
+                        rc::XFER_CERT,
+                    )));
+                }
+                *self.e.seq.lock().unwrap() = 3; // the enclave is at the installed head
+                Ok(())
+            }
+        }
+        struct Xn;
+        #[async_trait]
+        impl XferNet for Xn {
+            async fn xfer(&self, _: PeerId, req: XferReq) -> anyhow::Result<XferResponse> {
+                let mut h = vec![0u8; crate::log_client::XFER_HEADER_LEN];
+                h[32..40].copy_from_slice(&3u64.to_be_bytes());
+                h[48..80].copy_from_slice(&[3u8; 32]);
+                h[80..112].copy_from_slice(&[3u8; 32]);
+                h[112..116].copy_from_slice(&1u32.to_be_bytes());
+                Ok(Some(match req {
+                    XferReq::Hello => crate::log_xfer::encode_hello(&crate::log_xfer::Hello {
+                        challenge: [1u8; 32],
+                        target_info: vec![0u8; 512],
+                        head_seq: 3,
+                    })?,
+                    XferReq::Export { .. } => {
+                        crate::log_xfer::encode_exported(&crate::log_xfer::Exported {
+                            header: h,
+                            header_sig: entry(),
+                            cert: crate::log_store::Cert {
+                                view: [3u8; 32],
+                                bundle: vec![5u8; 80],
+                            },
+                        })?
+                    }
+                    XferReq::Chunk { .. } => crate::log_xfer::encode_chunk(&[1u8; 10], &[0u8; 16])?,
+                }))
+            }
+        }
+
+        let me = PeerId::random();
+        let members = vec![me, PeerId::random(), PeerId::random()];
+        let d = tempfile::tempdir().unwrap();
+        let store_dir = d.path().join("store"); // the moved-aside store lands beside it, inside the tempdir
+        let f = Follower::new(
+            FollowerCfg::default(),
+            other_members(&members, &me),
+            LogStore::open(&store_dir).unwrap(),
+        );
+        let health = std::sync::Arc::new(LogHealth::new("follow"));
+        let (_tx, rx) = mpsc::channel(16);
+        let e = OneApply {
+            code: rc::DIVERGED,
+            seq: Mutex::new(0),
+        };
+        let xe = Xe {
+            e: &e,
+            installs: Mutex::new(0),
+        };
+        let net = Serves::default();
+        let x: FixedXrpl = synced().into();
+        let rj = NoRejoin::default();
+        let parts = LoopParts {
+            enclave: &e,
+            net: &net,
+            xrpl: &x,
+            health: &health,
+            me,
+            tick: Duration::from_millis(5),
+            rejoin_enclave: &rj,
+            rejoin_net: &net,
+            peers: other_members(&members, &me),
+            election: None,
+            producer: None,
+            xfer: Some(XferParts {
+                enclave: &xe,
+                net: &Xn,
+                same_platform: false,
+                backoff: Duration::from_millis(20),
+                retry: Duration::from_millis(20),
+            }),
+            proposals: None,
+        };
+        let run = run_follower(
+            f,
+            ViewBook::new(me, members, 16),
+            SyncGate::new(Default::default()),
+            rx,
+            parts,
+        );
+        tokio::pin!(run);
+        let deadline = tokio::time::sleep(Duration::from_secs(5));
+        tokio::pin!(deadline);
+        let mut saw_halt = false;
+        let s = loop {
+            tokio::select! {
+                _ = &mut run => panic!("the loop ended"),
+                _ = &mut deadline => panic!("never repaired: {:?}", health.snapshot()),
+                _ = tokio::time::sleep(Duration::from_millis(5)) => {
+                    let s = health.snapshot();
+                    saw_halt |= s.halted == Some(rc::DIVERGED);
+                    if s.recent_alarms.iter().any(|a| a.starts_with("Reinstalled")) && s.halted.is_none() {
+                        break s;
+                    }
+                }
+            }
+        };
+        assert!(saw_halt, "it was halted DIVERGED first");
+        assert!(
+            s.recent_alarms.iter().any(|a| a.starts_with("XferFailed")),
+            "{:?}",
+            s.recent_alarms
+        );
+        assert_eq!((s.stored_seq, s.enclave_seq), (Some(3), 3));
+        assert_eq!(*xe.installs.lock().unwrap(), 3);
+        let aside: Vec<_> = std::fs::read_dir(d.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".replaced-at-3-"))
+            .collect();
+        assert_eq!(aside.len(), 1, "the old store was moved aside, not deleted");
+        let st = LogStore::open(&store_dir).unwrap();
+        assert_eq!((st.first_seq(), st.last_seq()), (Some(3), Some(3)));
+        assert!(st.get_cert(3).unwrap().is_some());
     }
 
     #[tokio::test]
@@ -2204,6 +2792,14 @@ mod producer_loop_tests {
         e1_answers: Mutex<std::collections::VecDeque<Option<i64>>>,
         /// the member signature entry commit returns (None = a well-formed one)
         sig_entry: Option<Vec<u8>>,
+        /// the leader's own APPLIED share commit returns (None = none)
+        own_share: Option<Vec<u8>>,
+        /// the batch commit returns (None = a short one, without a header term)
+        batch: Option<Vec<u8>>,
+        /// G5: every add as (the begin it belongs to, entry type), and the answers to give to set-change
+        /// entries (12/13), in order (None = accept)
+        adds: Mutex<Vec<(u32, u8)>>,
+        gov_answers: Mutex<std::collections::VecDeque<Option<i64>>>,
     }
 
     /// `[pk33 | u8 len | DER]`, as the enclave's commit returns it
@@ -2229,6 +2825,15 @@ mod producer_loop_tests {
             self.begin_rc.map_or(Ok(()), |c| Err(e(c)))
         }
         async fn add(&self, entry: &[u8], blob: &[u8]) -> Result<(), LogError> {
+            let began = *self.began.lock().unwrap();
+            self.adds.lock().unwrap().push((began, entry[0]));
+            if entry[0] == crate::log_propose::TYPE_MEMBERSHIP_EPOCH
+                || entry[0] == crate::log_propose::TYPE_ALLOWLIST
+            {
+                if let Some(Some(c)) = self.gov_answers.lock().unwrap().pop_front() {
+                    return Err(e(c));
+                }
+            }
             if entry[0] == crate::log_entry::TYPE_MANIFESTS {
                 self.e1_adds.lock().unwrap().push(blob.len());
                 if let Some(Some(c)) = self.e1_answers.lock().unwrap().pop_front() {
@@ -2243,9 +2848,9 @@ mod producer_loop_tests {
             }
             self.head.lock().unwrap().0 += 1;
             Ok(Committed {
-                batch: vec![1, 2],
+                batch: self.batch.clone().unwrap_or_else(|| vec![1, 2]),
                 sig: self.sig_entry.clone().unwrap_or_else(sig_entry),
-                cert: vec![],
+                cert: self.own_share.clone().unwrap_or_default(),
                 view: [5; 32],
             })
         }
@@ -2380,6 +2985,9 @@ mod producer_loop_tests {
         _lead: watch::Sender<Leadership>,
         _in: mpsc::Sender<LogInbound>,
         _dir: tempfile::TempDir,
+        peers: Vec<PeerId>,
+        /// G5: this node's admin-route end for set-change proposals
+        propose: mpsc::Sender<crate::log_propose::Local>,
     }
 
     /// Run the loop with a producer over `pf`, as the producing leader of term 1 (or not).
@@ -2392,6 +3000,76 @@ mod producer_loop_tests {
         producing: bool,
         store_from: Option<u64>,
         e1_refresh: Option<Duration>,
+    ) -> Rig {
+        rig_opts(pf, producing, store_from, e1_refresh, true)
+    }
+
+    /// The two other members' APPLIED shares for every batch this node stores, as a healthy cluster
+    /// sends them (O-a: the producer's next batch waits for the certificate they make).
+    fn certifier(
+        health: Arc<LogHealth>,
+        inbound: mpsc::Sender<LogInbound>,
+        dir: std::path::PathBuf,
+        peers: Vec<PeerId>,
+    ) {
+        tokio::spawn(async move {
+            let mut sent = 0u64;
+            loop {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                let Some(top) = health.snapshot().stored_seq else {
+                    continue;
+                };
+                while sent < top {
+                    if !send_shares(&inbound, &dir, &peers, sent + 1).await {
+                        break;
+                    }
+                    sent += 1;
+                }
+            }
+        });
+    }
+
+    /// The other members' APPLIED shares for the stored batch `seq`. False if it is not stored (yet).
+    async fn send_shares(
+        inbound: &mpsc::Sender<LogInbound>,
+        dir: &std::path::Path,
+        peers: &[PeerId],
+        seq: u64,
+    ) -> bool {
+        let Ok(bytes) = std::fs::read(dir.join(format!("{seq:020}.rec"))) else {
+            return false;
+        };
+        let Ok(rec) = crate::log_store::decode_record(&bytes) else {
+            return false;
+        };
+        for (i, author) in peers.iter().enumerate() {
+            let mut pubkey = [0x02u8; 33];
+            pubkey[1] = 0xa0 + i as u8;
+            let share = crate::log_wire::Share {
+                seq,
+                term: crate::log_store::batch_term(&rec.batch).unwrap_or(1),
+                chain_hash: rec.chain_hash,
+                view: [5; 32],
+                pubkey,
+                der: vec![0x30; 70],
+            };
+            let m = LogInbound {
+                author: *author,
+                msg: crate::log_wire::Parsed::Applied(share),
+            };
+            if inbound.send(m).await.is_err() {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn rig_opts(
+        pf: &'static PF,
+        producing: bool,
+        store_from: Option<u64>,
+        e1_refresh: Option<Duration>,
+        peers_certify: bool,
     ) -> Rig {
         let d = tempfile::tempdir().unwrap();
         let mut store = crate::log_store::LogStore::open(d.path()).unwrap();
@@ -2409,6 +3087,13 @@ mod producer_loop_tests {
                         sig_bundle: vec![7; 72],
                     })
                     .unwrap();
+                if peers_certify {
+                    let c = crate::log_store::Cert {
+                        view: [5; 32],
+                        bundle: vec![1],
+                    };
+                    store.put_cert(q, &c).unwrap();
+                }
             }
         }
         let me = PeerId::random();
@@ -2418,6 +3103,7 @@ mod producer_loop_tests {
         let net = Arc::new(Quiet::default());
         let (in_tx, in_rx) = mpsc::channel(16);
         let (q_tx, q_rx) = mpsc::channel(16);
+        let (p_tx, p_rx) = mpsc::channel(16);
         let (it, ir) = watch::channel(ElectInputs::default());
         let (ct, cr) = mpsc::channel(16);
         let (lt, lr) = watch::channel(Leadership {
@@ -2430,6 +3116,15 @@ mod producer_loop_tests {
             ctrl: ct,
             leadership: lr,
         };
+        let others = other_members(&members, &me);
+        if peers_certify {
+            certifier(
+                health.clone(),
+                in_tx.clone(),
+                d.path().to_path_buf(),
+                others.clone(),
+            );
+        }
         let (h2, n2) = (health.clone(), net.clone());
         tokio::spawn(async move {
             let x = Synced;
@@ -2455,6 +3150,8 @@ mod producer_loop_tests {
                     manifests: e1_refresh.map(|_| &M as &dyn ManifestSource),
                     e1_refresh: e1_refresh.unwrap_or(Duration::from_secs(60)),
                 }),
+                xfer: None,
+                proposals: Some(p_rx),
             };
             run_follower(
                 f,
@@ -2474,7 +3171,153 @@ mod producer_loop_tests {
             _lead: lt,
             _in: in_tx,
             _dir: d,
+            peers: others,
+            propose: p_tx,
         }
+    }
+
+    #[tokio::test]
+    async fn the_next_batch_waits_for_the_last_ones_certificate_then_goes() {
+        // O-a: the other members' APPLIED shares do not arrive (cut off, or dropped)
+        let (ev_tx, mut ev_rx) = tokio::sync::broadcast::channel(64);
+        let r = rig_opts(
+            leak(PF {
+                clock: NOW,
+                ..Default::default()
+            }),
+            true,
+            None,
+            None,
+            false,
+        );
+        r.health.publish_events_to(ev_tx);
+        assert!(
+            matches!(
+                ask(&r, place()).await,
+                Reply::Committed {
+                    order_id: 1,
+                    seq: 1,
+                    ..
+                }
+            ),
+            "the first batch has none to wait for"
+        );
+        let (tx, mut rx) = oneshot::channel();
+        r.queue
+            .send(Pending {
+                req: place(),
+                reply: tx,
+            })
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert!(
+            rx.try_recv().is_err(),
+            "no second batch while batch 1 has no certificate"
+        );
+        let st = r.health.snapshot();
+        assert_eq!(
+            st.producer_waits_cert,
+            Some(1),
+            "the status says what the producer waits for"
+        );
+        assert_eq!(st.stored_seq, Some(1), "batch 2 was not built");
+        assert_eq!(st.final_seq, None);
+        // the shares arrive: batch 1 is certified, so batch 2 goes
+        assert!(send_shares(&r._in, r._dir.path(), &r.peers, 1).await);
+        let got = tokio::time::timeout(Duration::from_secs(5), rx)
+            .await
+            .expect("an answer")
+            .unwrap();
+        assert!(matches!(got, Reply::Committed { seq: 2, .. }), "{got:?}");
+        tokio::time::sleep(Duration::from_millis(200)).await; // the status is refreshed on the next tick
+        let st = r.health.snapshot();
+        assert_eq!(st.final_seq, Some(1), "1 is final, 2 is stored");
+        // F3: exactly one `final` event, for the advance to 1, however often the status was recorded
+        let mut evs = vec![];
+        while let Ok(e) = ev_rx.try_recv() {
+            evs.push(serde_json::to_string(&e).unwrap());
+        }
+        assert_eq!(evs, vec![r#"{"type":"final","seq":1}"#.to_string()]);
+        assert_eq!(
+            st.producer_waits_cert,
+            Some(2),
+            "and the producer now waits for 2"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_members_share_request_gets_this_nodes_own_share_again() {
+        // F4: the leader signed APPLIED for its batch 1; a member that has no certificate asks for it
+        let r = rig(
+            PF {
+                clock: NOW,
+                own_share: Some(sig_entry()),
+                batch: Some({
+                    // the enclave's batch header: 108 bytes, the term at byte 100
+                    let mut b = vec![0u8; 108];
+                    b[100..108].copy_from_slice(&1u64.to_be_bytes());
+                    b
+                }),
+                ..Default::default()
+            },
+            true,
+            None,
+        );
+        assert!(matches!(
+            ask(&r, place()).await,
+            Reply::Committed { seq: 1, .. }
+        ));
+        let applied = |r: &Rig| {
+            r.net
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|g| matches!(g, crate::log_wire::LogGossip::Applied { seq: 1, .. }))
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(applied(&r).len(), 1, "published once when stored");
+        for _ in 0..3 {
+            r._in
+                .send(LogInbound {
+                    author: r.peers[0],
+                    msg: crate::log_wire::Parsed::ShareRequest(1),
+                })
+                .await
+                .unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let got = applied(&r);
+        assert_eq!(
+            got.len(),
+            2,
+            "re-sent once, however often it is asked within a period"
+        );
+        assert_eq!(got[0], got[1], "the same share");
+    }
+
+    #[test]
+    fn an_orphan_is_announced_once() {
+        let d = tempfile::tempdir().unwrap();
+        let mut f = Follower::new(
+            crate::log_follower::FollowerCfg::default(),
+            vec![],
+            crate::log_store::LogStore::open(d.path()).unwrap(),
+        );
+        let h = LogHealth::new("follow");
+        let (tx, mut rx) = tokio::sync::broadcast::channel(8);
+        h.publish_events_to(tx);
+        h.record(&mut f, None, None, false);
+        assert!(rx.try_recv().is_err(), "nothing to say yet");
+        f.set_orphaned((3, 7));
+        h.record(&mut f, None, None, false);
+        h.record(&mut f, None, None, false);
+        let e = serde_json::to_string(&rx.try_recv().unwrap()).unwrap();
+        assert_eq!(e, r#"{"type":"orphaned","seq":3,"term":7}"#);
+        assert!(rx.try_recv().is_err(), "once");
+        assert_eq!(h.snapshot().orphaned_seq, Some(3));
     }
 
     async fn ask(r: &Rig, req: Req) -> Reply {
@@ -2498,17 +3341,25 @@ mod producer_loop_tests {
         let r = rig(
             PF {
                 clock: NOW,
+                head: Mutex::new((0, 4)),
                 ..Default::default()
             },
             true,
             None,
         );
         let got = ask(&r, place()).await;
+        // F2: the reply names the batch exactly as it was stored: its term and its record's chain hash
+        let stored = crate::log_store::decode_record(
+            &std::fs::read(r._dir.path().join(format!("{:020}.rec", 1))).unwrap(),
+        )
+        .unwrap();
         assert_eq!(
             got,
             Reply::Committed {
                 order_id: 1,
-                seq: 1
+                seq: 1,
+                term: 4,
+                chain_hash: stored.chain_hash,
             }
         );
         // the announcement is made only from what the store returned (durable), and it was already
@@ -2746,6 +3597,215 @@ mod producer_loop_tests {
         assert_eq!(pf.e1_adds.lock().unwrap().len(), 2);
     }
 
+    /// G5 test blobs in the enclave's framing (log_propose::check_blob passes them).
+    fn e8_blob(tag: u8) -> Vec<u8> {
+        let mut b = vec![0xE5; 20];
+        b.extend_from_slice(&2u32.to_be_bytes());
+        b.extend_from_slice(&3u32.to_be_bytes());
+        b.extend_from_slice(&2u64.to_be_bytes());
+        b.extend_from_slice(&[tag; 32]);
+        b.extend_from_slice(&[0x51; 72]);
+        b.extend_from_slice(&8u32.to_be_bytes());
+        b.extend_from_slice(b"QUORUMOK");
+        b
+    }
+    fn e9_blob(tag: u8) -> Vec<u8> {
+        let mut b = vec![1];
+        b.extend_from_slice(&[tag; 92]);
+        for p in [&b"QUORUMOK"[..], b"R", b"D"] {
+            b.extend_from_slice(&(p.len() as u32).to_be_bytes());
+            b.extend_from_slice(p);
+        }
+        b
+    }
+
+    /// The (begin, type) of every add made from `from` on, grouped by batch.
+    fn batches(pf: &PF) -> Vec<Vec<u8>> {
+        let mut out: Vec<(u32, Vec<u8>)> = vec![];
+        for (b, t) in pf.adds.lock().unwrap().iter() {
+            match out.last_mut() {
+                Some((x, v)) if x == b => v.push(*t),
+                _ => out.push((*b, vec![*t])),
+            }
+        }
+        out.into_iter().map(|(_, v)| v).collect()
+    }
+
+    async fn until(what: &str, mut ok: impl FnMut() -> bool) {
+        for _ in 0..250 {
+            if ok() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("timed out waiting for {what}");
+    }
+
+    #[tokio::test]
+    async fn a_gossiped_proposal_leads_a_batch_the_e8_last_and_alone_with_no_orders() {
+        let pf = leak(PF {
+            clock: NOW,
+            ..Default::default()
+        });
+        let r = rig_e1(pf, true, None, None);
+        let from = r.peers[0];
+        for (kind, blob) in [(12, e8_blob(1)), (13, e9_blob(1))] {
+            let m = LogInbound {
+                author: from,
+                msg: crate::log_wire::Parsed::Propose { kind, blob },
+            };
+            r._in.send(m).await.unwrap();
+        }
+        until("the proposal batch", || !batches(pf).is_empty()).await;
+        assert!(matches!(ask(&r, place()).await, Reply::Committed { .. }));
+        let b = batches(pf);
+        assert_eq!(
+            b[0],
+            vec![13, 12],
+            "the E9 first, the E8 last, and no order in its batch"
+        );
+        assert_eq!(
+            b[1],
+            vec![crate::log_entry::TYPE_PLACE],
+            "the order in the next batch"
+        );
+        assert!(matches!(ask(&r, place()).await, Reply::Committed { .. }));
+        assert_eq!(
+            batches(pf).len(),
+            3,
+            "carried once: the enclave answered it"
+        );
+        assert!(batches(pf)[2] == vec![crate::log_entry::TYPE_PLACE]);
+        assert!(
+            r.net
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|g| !matches!(g, crate::log_wire::LogGossip::Propose { .. })),
+            "a gossiped proposal is not re-gossiped"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_e8_batch_takes_no_orders_even_with_orders_waiting() {
+        let pf = leak(PF {
+            clock: NOW,
+            ..Default::default()
+        });
+        // no certifier: the producer waits for each batch's certificate, which the test sends
+        let r = rig_opts(pf, true, None, None, false);
+        assert!(matches!(ask(&r, place()).await, Reply::Committed { .. }));
+        // batch 1 is uncertified: an order and an E8 both wait for it
+        let (tx, rx) = oneshot::channel();
+        r.queue
+            .send(Pending {
+                req: place(),
+                reply: tx,
+            })
+            .await
+            .unwrap();
+        let m = LogInbound {
+            author: r.peers[0],
+            msg: crate::log_wire::Parsed::Propose {
+                kind: 12,
+                blob: e8_blob(1),
+            },
+        };
+        r._in.send(m).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(batches(pf).len(), 1, "nothing before batch 1 is certified");
+        assert!(send_shares(&r._in, r._dir.path(), &r.peers, 1).await);
+        until("batch 2", || batches(pf).len() >= 2).await;
+        assert!(send_shares(&r._in, r._dir.path(), &r.peers, 2).await);
+        let reply = tokio::time::timeout(Duration::from_secs(5), rx)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(reply, Reply::Committed { seq: 3, .. }),
+            "{reply:?}"
+        );
+        let b = batches(pf);
+        assert_eq!(b[1], vec![12], "the E8 alone");
+        assert_eq!(
+            b[2],
+            vec![crate::log_entry::TYPE_PLACE],
+            "the waiting order after it"
+        );
+    }
+
+    #[tokio::test]
+    async fn two_e8s_go_in_two_batches_and_a_refused_one_is_dropped() {
+        let pf = leak(PF {
+            clock: NOW,
+            ..Default::default()
+        });
+        pf.gov_answers.lock().unwrap().push_back(Some(-6018));
+        let r = rig_e1(pf, true, None, None);
+        for t in [1, 2] {
+            let m = LogInbound {
+                author: r.peers[0],
+                msg: crate::log_wire::Parsed::Propose {
+                    kind: 12,
+                    blob: e8_blob(t),
+                },
+            };
+            r._in.send(m).await.unwrap();
+        }
+        until("two proposal batches", || batches(pf).len() >= 2).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(
+            batches(pf),
+            vec![vec![12], vec![12]],
+            "one E8 per batch; the refused one is not retried"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_local_proposal_is_held_and_gossiped_once_even_off_the_leader() {
+        let pf = leak(PF {
+            clock: NOW,
+            ..Default::default()
+        });
+        let r = rig_e1(pf, false, None, None);
+        for want in [
+            crate::log_propose::Added::New,
+            crate::log_propose::Added::Known,
+        ] {
+            let (tx, rx) = oneshot::channel();
+            r.propose
+                .send(crate::log_propose::Local {
+                    kind: 13,
+                    blob: e9_blob(7),
+                    reply: tx,
+                })
+                .await
+                .unwrap();
+            assert_eq!(rx.await.unwrap(), want);
+        }
+        let gossiped: Vec<_> = r
+            .net
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|g| match g {
+                crate::log_wire::LogGossip::Propose { kind, blob } => Some((*kind, blob.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            gossiped,
+            vec![(13, hex::encode(e9_blob(7)))],
+            "gossiped once, as given"
+        );
+        assert!(
+            batches(pf).is_empty(),
+            "a member that is not leading only holds it"
+        );
+    }
+
     #[tokio::test]
     async fn a_node_that_is_not_producing_begins_nothing_and_answers_not_the_leader() {
         let pf = PF {
@@ -2754,5 +3814,21 @@ mod producer_loop_tests {
         };
         let r = rig(pf, false, None);
         assert_eq!(ask(&r, place()).await, Reply::NotLeader);
+    }
+
+    #[test]
+    fn a_builder_open_at_two_ticks_running_is_alarmed_once_per_episode() {
+        let mut l = LeftOpen::default();
+        assert_eq!(l.observe(false, 4), None);
+        assert_eq!(l.observe(true, 4), None, "one tick may race a begin");
+        assert_eq!(l.observe(true, 4), Some(Alarm::BatchLeftOpen { seq: 4 }));
+        assert_eq!(l.observe(true, 4), None, "once");
+        assert_eq!(l.observe(false, 4), None, "closed: the episode ends");
+        assert_eq!(l.observe(true, 5), None);
+        assert_eq!(
+            l.observe(true, 5),
+            Some(Alarm::BatchLeftOpen { seq: 5 }),
+            "a new episode"
+        );
     }
 }

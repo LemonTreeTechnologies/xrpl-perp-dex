@@ -10,8 +10,15 @@
 //! - `orderbook`     — public: orderbook snapshot after each trade
 //! - `ticker`        — public: mark/index price updates
 //! - `liquidations`  — public: every Liquidation
-//! - `user:rXXX`     — private: per-user Fill, OrderUpdate, PositionChanged,
-//!   and Liquidation events where `user_id == rXXX`
+//! - `user:rXXX`     — per-user Fill, OrderUpdate, PositionChanged,
+//!   and Liquidation events where `user_id == rXXX`. NOT served in replicated-log
+//!   mode (10d-1d F3): /ws has no authentication, so a per-user channel would
+//!   publish one account's activity to anyone.
+//! - `log`           — public, replicated-log mode (10d-1d F3): `{"type":"final","seq":S}`
+//!   each time this node's final seq advances (S is the new top), and
+//!   `{"type":"orphaned","seq":S,"term":t}` when this node finds that the cluster
+//!   replaced its batch S. Sent even by a node that stopped (a halted node closes
+//!   the stream instead of sending trading data, but says why first).
 //!
 //! ## Client protocol
 //!
@@ -111,6 +118,14 @@ pub enum WsEvent {
         user_id: String,
         reason: String, // "fill" | "liquidation"
     },
+
+    // ── Replicated log (10d-1d F3), channel `log` ──────────────────
+    /// Every batch up to `seq` is final on this node (it holds a certificate for each).
+    #[serde(rename = "final")]
+    LogFinal { seq: u64 },
+    /// This node's batch `seq` (of term `term`) was replaced by the cluster's: it is not in the log.
+    #[serde(rename = "orphaned")]
+    LogOrphaned { seq: u64, term: u64 },
 }
 
 impl WsEvent {
@@ -123,6 +138,7 @@ impl WsEvent {
             WsEvent::Orderbook { .. } => Some("orderbook"),
             WsEvent::Ticker { .. } => Some("ticker"),
             WsEvent::Liquidation { .. } => Some("liquidations"),
+            WsEvent::LogFinal { .. } | WsEvent::LogOrphaned { .. } => Some("log"),
             WsEvent::Fill { .. }
             | WsEvent::OrderUpdate { .. }
             | WsEvent::PositionChanged { .. } => None,
@@ -141,13 +157,22 @@ impl WsEvent {
         }
     }
 
+    /// The replicated log's own events: not trading data.
+    fn is_log(&self) -> bool {
+        matches!(self, WsEvent::LogFinal { .. } | WsEvent::LogOrphaned { .. })
+    }
+
     /// Returns true if this event should be delivered to a client with the
-    /// given subscription set.
-    fn matches(&self, channels: &HashSet<String>) -> bool {
+    /// given subscription set. In replicated-log mode (`log_mode`) no `user:`
+    /// channel is served.
+    fn matches(&self, channels: &HashSet<String>, log_mode: bool) -> bool {
         if let Some(ch) = self.public_channel() {
             if channels.contains(ch) {
                 return true;
             }
+        }
+        if log_mode {
+            return false;
         }
         if let Some(uid) = self.user_id() {
             let user_ch = format!("user:{uid}");
@@ -188,7 +213,12 @@ pub async fn ws_handler(
     // Reject the upgrade on validators so nginx routes the WS to the
     // sequencer (cluster read-consistency, task #113 — mirrors the read
     // guard in api::require_sequencer_read).
-    if !state.is_sequencer.load(Ordering::Relaxed) {
+    // In replicated-log mode every member serves /ws: the legacy engine is off, so the stream carries
+    // only public data and the `log` channel, which is about the answering node itself (10d-1d F3).
+    if !serves_ws(
+        &state.log_health,
+        state.is_sequencer.load(Ordering::Relaxed),
+    ) {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             "this node is not the sequencer",
@@ -196,6 +226,11 @@ pub async fn ws_handler(
             .into_response();
     }
     upgrade(ws, state.log_health.clone(), state.ws_tx.subscribe())
+}
+
+/// Whether this node takes a /ws upgrade: in replicated-log mode any member, otherwise the sequencer.
+fn serves_ws(health: &crate::log_node::LogHealth, is_sequencer: bool) -> bool {
+    health.log_mode() || is_sequencer
 }
 
 /// The stream carries trading data (book, trades, fills, order updates), so it is gated like the trading
@@ -231,10 +266,10 @@ async fn client_loop(
             result = rx.recv() => {
                 match result {
                     Ok(event) => {
-                        if !event.matches(&channels) {
+                        if !event.matches(&channels, health.log_mode()) {
                             continue;
                         }
-                        if health.refuses_trading() {
+                        if !event.is_log() && health.refuses_trading() {
                             let _ = socket
                                 .send(Message::Close(Some(axum::extract::ws::CloseFrame {
                                     code: 1013,
@@ -331,6 +366,42 @@ mod tests {
     }
 
     #[test]
+    fn in_log_mode_every_member_serves_ws_otherwise_only_the_sequencer() {
+        use crate::log_node::LogHealth;
+        assert!(serves_ws(&LogHealth::new("follow"), false));
+        assert!(!serves_ws(&LogHealth::new("legacy"), false));
+        assert!(!serves_ws(&LogHealth::new("starting"), false));
+        assert!(serves_ws(&LogHealth::new("legacy"), true));
+    }
+
+    #[test]
+    fn log_events_go_to_the_log_channel_and_user_channels_are_off_in_log_mode() {
+        let fin = WsEvent::LogFinal { seq: 3 };
+        assert!(fin.matches(&set(&["log"]), true));
+        assert!(!fin.matches(&set(&["trades"]), true));
+        let fill = WsEvent::Fill {
+            user_id: "rAlice".into(),
+            order_id: 1,
+            trade_id: 1,
+            side: "long".into(),
+            role: "maker".into(),
+            price: "1".into(),
+            size: "1".into(),
+            timestamp_ms: 1,
+        };
+        assert!(fill.matches(&set(&["user:rAlice"]), false));
+        assert!(!fill.matches(&set(&["user:rAlice"]), true));
+        // a liquidation's public channel stays public
+        let liq = WsEvent::Liquidation {
+            position_id: 1,
+            user_id: "rAlice".into(),
+            price: "1".into(),
+        };
+        assert!(liq.matches(&set(&["liquidations"]), true));
+        assert!(!liq.matches(&set(&["user:rAlice"]), true));
+    }
+
+    #[test]
     fn trade_event_serialization() {
         let event = WsEvent::Trade {
             trade_id: 1,
@@ -396,8 +467,8 @@ mod tests {
             index_price: "0.5".into(),
             timestamp: 0,
         };
-        assert!(ticker.matches(&set(&["ticker"])));
-        assert!(!ticker.matches(&set(&["trades"])));
+        assert!(ticker.matches(&set(&["ticker"]), false));
+        assert!(!ticker.matches(&set(&["trades"]), false));
     }
 
     #[test]
@@ -413,9 +484,9 @@ mod tests {
             timestamp_ms: 0,
         };
         // Fill has no public channel — must subscribe by user
-        assert!(!fill.matches(&set(&["trades"])));
-        assert!(fill.matches(&set(&["user:rAlice"])));
-        assert!(!fill.matches(&set(&["user:rBob"])));
+        assert!(!fill.matches(&set(&["trades"]), false));
+        assert!(fill.matches(&set(&["user:rAlice"]), false));
+        assert!(!fill.matches(&set(&["user:rBob"]), false));
     }
 
     #[test]
@@ -425,9 +496,9 @@ mod tests {
             user_id: "rVictim".into(),
             price: "0.1".into(),
         };
-        assert!(liq.matches(&set(&["liquidations"])));
-        assert!(liq.matches(&set(&["user:rVictim"])));
-        assert!(!liq.matches(&set(&["user:rAlice"])));
+        assert!(liq.matches(&set(&["liquidations"]), false));
+        assert!(liq.matches(&set(&["user:rVictim"]), false));
+        assert!(!liq.matches(&set(&["user:rAlice"]), false));
     }
 
     #[test]
@@ -480,7 +551,7 @@ mod tests {
     mod state_gate {
         use super::*;
         use crate::log_node::LogHealth;
-        use futures_util::StreamExt;
+        use futures_util::{SinkExt, StreamExt};
         use tokio_tungstenite::tungstenite::Message as C;
 
         async fn serve(health: Arc<LogHealth>, tx: broadcast::Sender<WsEvent>) -> String {
@@ -535,6 +606,46 @@ mod tests {
 
             let e = tokio_tungstenite::connect_async(&url).await.unwrap_err();
             assert!(e.to_string().contains("503"), "{e}");
+        }
+
+        #[tokio::test]
+        async fn a_halted_node_still_says_why_on_the_log_channel_then_closes() {
+            let health = Arc::new(LogHealth::new("follow"));
+            let (tx, _keep) = broadcast::channel(16);
+            let url = serve(health.clone(), tx.clone()).await;
+            let (mut c, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+            c.send(C::Text(
+                r#"{"action":"subscribe","channels":["log","user:rA"]}"#.into(),
+            ))
+            .await
+            .unwrap();
+            let ack = c.next().await.unwrap().unwrap();
+            assert!(ack.to_text().unwrap().contains("subscribed"), "{ack:?}");
+            // log mode: a per-user event is not served, even to a subscriber of its channel
+            tx.send(WsEvent::PositionChanged {
+                user_id: "rA".into(),
+                reason: "fill".into(),
+            })
+            .unwrap();
+            tx.send(WsEvent::LogFinal { seq: 4 }).unwrap();
+            let m = c.next().await.unwrap().unwrap();
+            assert_eq!(m.to_text().unwrap(), r#"{"type":"final","seq":4}"#);
+            // the node finds its batch 5 orphaned and halts: the event still goes out, trading data not
+            health.update(|s| {
+                s.halted = Some(crate::log_client::rc::DIVERGED);
+                s.diverged = true;
+            });
+            tx.send(WsEvent::LogOrphaned { seq: 5, term: 2 }).unwrap();
+            let m = c.next().await.unwrap().unwrap();
+            assert_eq!(
+                m.to_text().unwrap(),
+                r#"{"type":"orphaned","seq":5,"term":2}"#
+            );
+            tx.send(trade(9)).unwrap();
+            match c.next().await.unwrap().unwrap() {
+                C::Close(Some(f)) => assert_eq!(u16::from(f.code), 1013),
+                other => panic!("the halted node sent {other:?} instead of closing"),
+            }
         }
     }
 }

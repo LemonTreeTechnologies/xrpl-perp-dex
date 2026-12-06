@@ -12,10 +12,12 @@ do not need one.
 
 | Route | Body | Answer |
 |---|---|---|
-| `POST /v1/orders` | a signed order (below) | `200 {"status":"committed","order_id":N,"seq":S}` |
-| `DELETE /v1/orders/{order_id}` | a signed cancel (below) | `200 {"status":"committed","order_id":N,"seq":S}` |
+| `POST /v1/orders` | a signed order (below) | `200 {"status":"committed","order_id":N,"seq":S,"term":T,"chain_hash":H}` |
+| `DELETE /v1/orders/{order_id}` | a signed cancel (below) | `200 {"status":"committed","order_id":N,"seq":S,"term":T,"chain_hash":H}` |
+| `GET /v1/log/batch/{seq}` | — | `200 {"seq":S,"state":"final"\|"stored"\|"unknown","term":T,"chain_hash":H}` (any member) |
 
-`seq` is the log batch the entry is in. The batch is stored on the leader before the answer is sent.
+`seq` is the log batch the entry is in, `term` the leader's term that built it, `chain_hash` (hex) the
+batch's hash in the log's chain. The batch is stored on the leader before the answer is sent.
 
 Other answers:
 
@@ -26,8 +28,66 @@ Other answers:
 | `503` "not the log leader" | this node is not producing batches now. Send the order to the leader. Nodes never forward orders. |
 | `503` (other) | the queue is full, or no answer arrived in time. A timed-out order **may or may not be in the log**: re-sending it with the same nonce is safe, because a nonce is placed at most once: if the first one is in the log, the resend is refused with `409` code −5108. |
 
-In this mode, the other trading routes (`/v1/account/*`, `/v1/positions/*`, `/v1/markets/{m}/*`,
-`/v1/withdraw`, `/v1/deposit-binding`, `GET/DELETE /v1/orders`) answer `503`.
+## Committed is not final
+
+"Committed" means the batch is stored on the leader. It is **final** once two of the three members
+have applied it and signed so: then the batch stays in the log whatever happens to any one node.
+Until then a leader cut off from the others can lose its last batch. It cannot lose more: a leader
+does not start a new batch until its previous one is final.
+
+- `GET /v1/log/batch/{seq}` on any member says what that member holds at `seq`:
+  - `final`: the batch and the members' signatures over it;
+  - `stored`: the batch, not yet final there;
+  - `unknown`: nothing at `seq` there (`term` and `chain_hash` are then absent).
+- `/v1/system/status` → `log.final_seq`: every batch up to this seq is final on that node. Anything a
+  node reports about a seq above its `final_seq` is not final.
+- **The orphan rule.** You got `committed` at `seq` S with chain hash H, and the leader went silent.
+  Ask any other member for S. If it answers `final` with a chain hash other than H, your entry is
+  **not in the log**: the cluster put another batch at S. Its nonce was never used on the cluster, so
+  re-sending the same signed order (same nonce) is safe: it is placed at most once.
+  `final` with H: it is in the log. `stored` (with either hash) or `unknown`: not decided there yet;
+  ask again later or ask the third member.
+- A node whose own batch the cluster replaced stops, and its status shows `log.orphaned_seq` and
+  `log.orphaned_term`.
+
+## WebSocket channel `log`
+
+Subscribe with `{"action":"subscribe","channels":["log"]}` on `/ws`. The answering node sends:
+
+- `{"type":"final","seq":S}` each time its `final_seq` advances (S is the new top; several batches
+  can become final in one step);
+- `{"type":"orphaned","seq":S,"term":T}` once, when it finds that the cluster replaced its batch S.
+  A stopped node still sends this on the streams already open before it closes them.
+
+`/ws` has no authentication: anyone can subscribe to any channel. So in this mode the per-account
+`user:<address>` channels are **not served**: they would show one account's activity to anyone.
+
+## Reads
+
+Served by a member that is **not** the current leader, from its own enclave:
+
+| Route | `data` |
+|---|---|
+| `GET /v1/account/balance?user_id=A` | the account's balance and positions, as the enclave reports them (`404` if the enclave has no such account) |
+| `GET /v1/orders?user_id=A` | `{"orders":[…]}`: the account's live orders (`order_id`, `side`, `kind`, `tif`, `reduce_only`, `target_position_id`, `limit`, `size`, `filled`, `leverage`) |
+| `GET /v1/markets/{m}/orderbook?levels=N` | `{"bids":[[price,size]…],"asks":[…]}`: remaining size per price, best first, `N` levels per side (default 20, at most 100) |
+
+Every answer is `{"status":"success","data":…,"seq":S,"final_seq":F}`: `S` is the batch the enclave
+had applied when it was read, `F` the answering node's `final_seq`. If `S` > `F`, what you read
+includes batches that are not final yet.
+
+`503` when the node is the leader (a read there could see a batch being built), when it has stopped,
+or when it is more than 2 batches behind the highest batch it has seen announced: ask another member.
+`400` for a missing or malformed `user_id`, or a parameter given twice.
+
+These reads need no login: **anyone who knows an account id can read its balance, positions and
+orders**.
+
+## Other routes
+
+In this mode, the other trading routes (`POST /v1/positions/*`, `/v1/account/trades`,
+`/v1/account/funding`, `/v1/markets/{m}/ticker|trades|funding`, `/v1/withdraw`,
+`/v1/deposit-binding`, `DELETE /v1/orders`) answer `503`.
 `/v1/system/status` keeps working.
 
 ## The order body
