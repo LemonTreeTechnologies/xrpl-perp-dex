@@ -928,6 +928,12 @@ pub async fn run_follower(
                 // the transport routes election messages to the election task; one arriving here
                 // (no election task) is dropped
                 Some(LogInbound { msg: Parsed::Election(_), .. }) => {}
+                // F4: a member found no certificate at seq anywhere: re-send this node's share for it
+                Some(LogInbound { msg: Parsed::ShareRequest(seq), .. }) => {
+                    if let Some(o) = f.share_to_resend(seq, Instant::now()) {
+                        p.net.publish(o).await;
+                    }
+                }
                 Some(LogInbound { author, msg: Parsed::View(r) }) => {
                     let anchor = f.store().last_seq().unwrap_or(0);
                     let ev = views.add(author, r, anchor);
@@ -2231,6 +2237,10 @@ mod producer_loop_tests {
         e1_answers: Mutex<std::collections::VecDeque<Option<i64>>>,
         /// the member signature entry commit returns (None = a well-formed one)
         sig_entry: Option<Vec<u8>>,
+        /// the leader's own APPLIED share commit returns (None = none)
+        own_share: Option<Vec<u8>>,
+        /// the batch commit returns (None = a short one, without a header term)
+        batch: Option<Vec<u8>>,
     }
 
     /// `[pk33 | u8 len | DER]`, as the enclave's commit returns it
@@ -2270,9 +2280,9 @@ mod producer_loop_tests {
             }
             self.head.lock().unwrap().0 += 1;
             Ok(Committed {
-                batch: vec![1, 2],
+                batch: self.batch.clone().unwrap_or_else(|| vec![1, 2]),
                 sig: self.sig_entry.clone().unwrap_or_else(sig_entry),
-                cert: vec![],
+                cert: self.own_share.clone().unwrap_or_default(),
                 view: [5; 32],
             })
         }
@@ -2652,6 +2662,58 @@ mod producer_loop_tests {
             Some(2),
             "and the producer now waits for 2"
         );
+    }
+
+    #[tokio::test]
+    async fn a_members_share_request_gets_this_nodes_own_share_again() {
+        // F4: the leader signed APPLIED for its batch 1; a member that has no certificate asks for it
+        let r = rig(
+            PF {
+                clock: NOW,
+                own_share: Some(sig_entry()),
+                batch: Some({
+                    // the enclave's batch header: 108 bytes, the term at byte 100
+                    let mut b = vec![0u8; 108];
+                    b[100..108].copy_from_slice(&1u64.to_be_bytes());
+                    b
+                }),
+                ..Default::default()
+            },
+            true,
+            None,
+        );
+        assert!(matches!(
+            ask(&r, place()).await,
+            Reply::Committed { seq: 1, .. }
+        ));
+        let applied = |r: &Rig| {
+            r.net
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|g| matches!(g, crate::log_wire::LogGossip::Applied { seq: 1, .. }))
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(applied(&r).len(), 1, "published once when stored");
+        for _ in 0..3 {
+            r._in
+                .send(LogInbound {
+                    author: r.peers[0],
+                    msg: crate::log_wire::Parsed::ShareRequest(1),
+                })
+                .await
+                .unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let got = applied(&r);
+        assert_eq!(
+            got.len(),
+            2,
+            "re-sent once, however often it is asked within a period"
+        );
+        assert_eq!(got[0], got[1], "the same share");
     }
 
     async fn ask(r: &Rig, req: Req) -> Reply {

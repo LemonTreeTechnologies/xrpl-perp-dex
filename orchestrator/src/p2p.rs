@@ -2123,7 +2123,10 @@ impl P2PNode {
                     | crate::log_wire::LogGossip::ElectAck { .. }
                     | crate::log_wire::LogGossip::ElectTimeoutNow { .. } => self.log_topic.clone(),
                     crate::log_wire::LogGossip::Applied { .. }
-                    | crate::log_wire::LogGossip::View { .. } => self.log_cert_topic.clone(),
+                    | crate::log_wire::LogGossip::View { .. }
+                    | crate::log_wire::LogGossip::ShareRequest { .. } => {
+                        self.log_cert_topic.clone()
+                    }
                 };
                 let data = match serde_json::to_vec(g) {
                     Ok(d) if d.len() <= crate::log_wire::MAX_GOSSIP_LEN => d,

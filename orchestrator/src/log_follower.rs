@@ -166,6 +166,11 @@ pub struct Follower {
     cert_gap: Option<(u64, Instant)>,
     /// 10d-1d O-b: this node's own batch that the cluster replaced (seq, term). Sticky.
     orphaned: Option<(u64, u64)>,
+    /// 10d-1d F4: this node's published APPLIED share per seq (within the window), and when it was last
+    /// re-sent on a member's request.
+    own_shares: BTreeMap<u64, (Outgoing, Option<Instant>)>,
+    /// 10d-1d F4: the counter of this node's share requests.
+    share_requests: u64,
     raised: HashSet<Alarm>,
     alarms: Vec<Alarm>,
     halted: Option<i64>,
@@ -186,6 +191,8 @@ impl Follower {
             final_seq: None,
             cert_gap: None,
             orphaned: None,
+            own_shares: BTreeMap::new(),
+            share_requests: 0,
             raised: HashSet::new(),
             alarms: Vec::new(),
             halted: None,
@@ -274,6 +281,10 @@ impl Follower {
                 };
                 let Some(cert) = self.find_cert(enclave, net, n, term, &rec.chain_hash).await
                 else {
+                    // no member serves one: ask them to re-send their shares, so one can form here
+                    self.share_requests = self.share_requests.saturating_add(1);
+                    net.publish(Outgoing::share_request(n, self.share_requests))
+                        .await;
                     break;
                 };
                 match self.store.put_cert(n, &cert) {
@@ -409,8 +420,21 @@ impl Follower {
         Step::Halted(code)
     }
 
+    /// 10d-1d F4: a member asked for the APPLIED shares at `seq`. This node's own, if it signed one and
+    /// did not re-send it within the last sweep period (a member cannot make it flood the network).
+    pub fn share_to_resend(&mut self, seq: u64, now: Instant) -> Option<Outgoing> {
+        let period = self.cfg.cert_sweep;
+        let (msg, last) = self.own_shares.get_mut(&seq)?;
+        if last.is_some_and(|t| now.saturating_duration_since(t) < period) {
+            return None;
+        }
+        *last = Some(now);
+        Some(msg.clone())
+    }
+
     fn prune(&mut self) {
         let floor = self.anchor().saturating_sub(self.cfg.window);
+        self.own_shares.retain(|&q, _| q > floor);
         self.announced.retain(|&q, _| q > floor);
         self.pending_certs.retain(|&q, _| q > floor);
         self.raised.retain(|a| match a {
@@ -442,8 +466,9 @@ impl Follower {
                     self.announced.insert(a.seq, (a, m.author));
                 }
             }
-            // View reports are compared by the loop (log_view), election messages go to the election.
-            Parsed::View(_) | Parsed::Election(_) => {}
+            // View reports are compared by the loop (log_view), election messages go to the election,
+            // share requests are answered by the loop (it publishes).
+            Parsed::View(_) | Parsed::Election(_) | Parsed::ShareRequest(_) => {}
             Parsed::Applied(s) => {
                 if !self.in_window(s.seq) {
                     return;
@@ -608,6 +633,7 @@ impl Follower {
                 durable.term(),
             ) {
                 (Ok(msg), Ok((pubkey, der)), Some(term)) => {
+                    self.own_shares.insert(seq, (msg.clone(), None));
                     net.publish(msg).await;
                     self.collect(
                         enclave,
@@ -997,7 +1023,8 @@ mod tests {
             let seq = match out.gossip() {
                 LogGossip::Announce { seq, .. }
                 | LogGossip::Applied { seq, .. }
-                | LogGossip::View { seq, .. } => *seq,
+                | LogGossip::View { seq, .. }
+                | LogGossip::ShareRequest { seq, .. } => *seq,
                 _ => return,
             };
             let on_disk = self.dir.join(format!("{seq:020}.rec")).exists();
@@ -1930,5 +1957,89 @@ mod tests {
                 "{why}"
             );
         }
+    }
+
+    fn share_requests(net: &FakeNet) -> Vec<u64> {
+        net.published
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|(g, _)| match g {
+                LogGossip::ShareRequest { seq, .. } => Some(*seq),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// 10d-1d F4: no member serves a certificate for 2 (every share for it was dropped): this node asks
+    /// for the shares again, and the re-sent ones make it final.
+    #[tokio::test]
+    async fn a_seq_no_member_has_a_certificate_for_is_asked_for_and_the_re_sent_shares_certify_it()
+    {
+        let mut s = store_setup(2, &[1]);
+        let (a, b) = (s.peers[0], s.peers[1]);
+        let net = FakeNet::new(dir(&s));
+        let e = FakeEnclave::ok();
+        e.good.lock().unwrap().extend([
+            bundle(&[0xa1], 2),
+            bundle(&[0xb1], 2),
+            bundle(&[0xa1, 0xb1], 2),
+            bundle(&[0xb1, 0xa1], 2),
+        ]);
+        let t0 = Instant::now();
+        s.f.sweep_certs(&e, &net, t0).await;
+        s.f.sweep_certs(&e, &net, t0 + Duration::from_secs(4)).await;
+        assert!(
+            share_requests(&net).is_empty(),
+            "not before the sweep period"
+        );
+        s.f.sweep_certs(&e, &net, t0 + Duration::from_secs(5)).await;
+        assert_eq!(share_requests(&net), vec![2], "asked once, for the gap");
+        for (author, k) in [(a, 0xa1), (b, 0xb1)] {
+            s.f.on_inbound(
+                &e,
+                LogInbound {
+                    author,
+                    msg: Parsed::Applied(share(2, k)),
+                },
+            )
+            .await;
+        }
+        assert_eq!(s.f.final_seq(), Some(2));
+    }
+
+    /// 10d-1d F4, the other side: this node re-sends the share it signed, at most once per sweep period,
+    /// and has nothing to send for a seq it did not sign.
+    #[tokio::test]
+    async fn an_own_share_is_re_sent_on_request_at_most_once_per_period() {
+        let mut s = setup(FollowerCfg::default());
+        let net = FakeNet::new(dir(&s)).serve(FetchKind::Record, 1, s.peers[0], file(1));
+        let e = FakeEnclave::ok();
+        let t0 = Instant::now();
+        assert_eq!(s.f.step(&e, &net, t0).await, Step::Applied { seq: 1 });
+        let signed = net
+            .published
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(g, _)| matches!(g, LogGossip::Applied { seq: 1, .. }))
+            .expect("the share was published")
+            .0
+            .clone();
+        let again = s.f.share_to_resend(1, t0).expect("re-sent");
+        assert_eq!(again.gossip(), &signed, "the same share, byte for byte");
+        assert!(
+            s.f.share_to_resend(1, t0 + Duration::from_secs(4))
+                .is_none(),
+            "not twice within a period"
+        );
+        assert!(s
+            .f
+            .share_to_resend(1, t0 + Duration::from_secs(5))
+            .is_some());
+        assert!(
+            s.f.share_to_resend(2, t0).is_none(),
+            "nothing it did not sign"
+        );
     }
 }

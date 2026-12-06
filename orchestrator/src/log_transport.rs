@@ -115,6 +115,11 @@ impl Outgoing {
     pub fn view(v: &crate::log_wire::ViewReport) -> Self {
         Self(crate::log_wire::view(v))
     }
+    /// A request for the members' APPLIED shares at `seq` (10d-1d F4; it announces and signs nothing),
+    /// numbered `n` by its sender.
+    pub fn share_request(seq: u64, n: u64) -> Self {
+        Self(crate::log_wire::LogGossip::ShareRequest { seq, n })
+    }
     /// An election message (10d-1b), numbered by its sender.
     pub fn election(m: &crate::log_election::Msg, n: u64) -> Self {
         Self(crate::log_wire::election(m, n))

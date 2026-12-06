@@ -81,6 +81,12 @@ pub enum LogGossip {
         to: String,
         n: u64,
     },
+    /// 10d-1d F4: "no member serves a certificate for `seq`; re-send your APPLIED share for it". `n` is a
+    /// per-sender counter (gossipsub drops a repeat identical to one it has seen).
+    ShareRequest {
+        seq: u64,
+        n: u64,
+    },
 }
 
 fn hex32(s: &str, what: &str) -> Result<[u8; 32]> {
@@ -123,6 +129,8 @@ pub enum Parsed {
     Applied(Share),
     View(ViewReport),
     Election(crate::log_election::Msg),
+    /// 10d-1d F4: a member asks for APPLIED shares at this seq.
+    ShareRequest(u64),
 }
 
 /// Parse one gossip message strictly (size first, unknown fields refused, every field checked).
@@ -218,6 +226,7 @@ pub fn parse_gossip(data: &[u8]) -> Result<Parsed> {
                 to: peer(&to)?,
             }))
         }
+        LogGossip::ShareRequest { seq, n: _ } => Ok(Parsed::ShareRequest(seq)),
     }
 }
 
@@ -1050,5 +1059,14 @@ mod tests {
         assert_eq!(f.add(share(u64::MAX, 9, 7), 10), ShareOutcome::OutOfWindow);
         assert_eq!(f.add(share(11, 2, 7), 10), ShareOutcome::Pending);
         assert!(matches!(f.add(share(11, 3, 7), 10), ShareOutcome::Ready(_)));
+    }
+
+    #[test]
+    fn a_share_request_round_trips_and_its_fields_are_strict() {
+        let g = LogGossip::ShareRequest { seq: 42, n: 3 };
+        let b = serde_json::to_vec(&g).unwrap();
+        assert_eq!(parse_gossip(&b).unwrap(), Parsed::ShareRequest(42));
+        assert!(parse_gossip(br#"{"type":"share_request","seq":1,"n":1,"x":0}"#).is_err());
+        assert!(parse_gossip(br#"{"type":"share_request","seq":-1,"n":1}"#).is_err());
     }
 }
