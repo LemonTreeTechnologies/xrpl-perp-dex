@@ -642,6 +642,14 @@ impl Follower {
     }
 
     /// The peers in backoff now (status, tests).
+    /// A message from `p` arrived (gossip, authenticated author): it is reachable again, so its fetch
+    /// backoff ends now rather than after the backoff period. Without this a member that healed from a
+    /// partition stayed skipped for up to `peer_backoff_max`, and an orphan check right after the heal
+    /// found no member to ask.
+    pub fn heard_from(&mut self, p: PeerId) {
+        self.unreachable.remove(&p);
+    }
+
     pub fn unreachable_peers(&self) -> Vec<PeerId> {
         let now = Instant::now();
         self.unreachable
@@ -2375,5 +2383,28 @@ mod tests {
         // the second failure doubles the backoff
         let (_, d) = s.f.unreachable[&a];
         assert_eq!(d, Duration::from_millis(600));
+    }
+
+    #[tokio::test]
+    async fn a_peer_heard_from_leaves_backoff_at_once() {
+        let mut s = setup(FollowerCfg {
+            idle_probe: Duration::ZERO,
+            peer_backoff: Duration::from_secs(60),
+            ..FollowerCfg::default()
+        });
+        let a = s.peers[0];
+        let net = FakeNet::new(dir(&s)).down(a);
+        let e = FakeEnclave::new(Box::new(|_, _| Ok(vec![])));
+        let now = Instant::now();
+        s.f.step(&e, &net, now).await;
+        assert_eq!(s.f.unreachable_peers(), vec![a]);
+        s.f.heard_from(a);
+        assert!(s.f.unreachable_peers().is_empty());
+        s.f.step(&e, &net, now).await;
+        assert_eq!(
+            net.fetches_to(a),
+            2,
+            "asked again without waiting out the backoff"
+        );
     }
 }

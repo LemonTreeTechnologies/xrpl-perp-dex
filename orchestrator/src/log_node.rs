@@ -965,7 +965,11 @@ pub async fn run_follower(
         // the election task sees halts, sync and amnesia as they change
         el.push(link.as_ref(), &f);
         tokio::select! {
-            m = inbound.recv() => { let _stall = StallGuard::new("inbound"); match m {
+            m = inbound.recv() => { let _stall = StallGuard::new("inbound");
+                if let Some(x) = &m {
+                    f.heard_from(x.author);
+                }
+                match m {
                 // the transport routes election messages to the election task; one arriving here
                 // (no election task) is dropped
                 Some(LogInbound { msg: Parsed::Election(_), .. }) => {}
