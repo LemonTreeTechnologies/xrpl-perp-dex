@@ -1254,6 +1254,14 @@ struct PerpBehaviour {
 
 // ── P2P Node ────────────────────────────────────────────────────
 
+/// The `/p2p/<id>` component of a dial address, if it names one.
+fn peer_id_of(a: &Multiaddr) -> Option<PeerId> {
+    a.iter().find_map(|p| match p {
+        libp2p::multiaddr::Protocol::P2p(id) => Some(id),
+        _ => None,
+    })
+}
+
 pub struct P2PNode {
     swarm: Swarm<PerpBehaviour>,
     orders_topic: gossipsub::IdentTopic,
@@ -1360,6 +1368,10 @@ pub struct P2PNode {
     /// requests. If `Some`, incoming requests from peers outside the set
     /// are dropped. If `None`, all peers are accepted (dev/test only).
     member_peers: Option<HashSet<PeerId>>,
+    /// Peers dialled at start (`--p2p-peers`) with their peer id. A dial made before the peer listens, or a
+    /// connection that later drops, is retried on the 5 s housekeeping tick while it is not connected:
+    /// libp2p does not redial on its own, and a member left unconnected starves quorum rounds (rejoin).
+    redial: Vec<(PeerId, Multiaddr)>,
     /// Replicated log transport, off until [`P2PNode::enable_log_transport`]: the store directory
     /// served to member peers, where inbound log messages go, what to publish/fetch, and the fetches
     /// in flight.
@@ -1625,6 +1637,7 @@ impl P2PNode {
             reserves_baseline_config: None,
             escrow_xrpl_address: None,
             member_peers: None,
+            redial: Vec::new(),
             log_store_dir: None,
             log_inbound_tx: None,
             log_election_tx: None,
@@ -2432,8 +2445,28 @@ impl P2PNode {
     /// Connect to a peer (bootstrap).
     pub fn dial(&mut self, addr: &str) -> Result<()> {
         let multiaddr: Multiaddr = addr.parse().context("invalid peer address")?;
+        if let Some(id) = peer_id_of(&multiaddr) {
+            if !self.redial.iter().any(|(p, _)| *p == id) {
+                self.redial.push((id, multiaddr.clone()));
+            }
+        }
         self.swarm.dial(multiaddr)?;
         Ok(())
+    }
+
+    /// Redial every start-time peer that is not connected (see `redial`).
+    fn redial_disconnected(&mut self) {
+        let due: Vec<Multiaddr> = self
+            .redial
+            .iter()
+            .filter(|(id, _)| !self.swarm.is_connected(id))
+            .map(|(_, a)| a.clone())
+            .collect();
+        for a in due {
+            if let Err(e) = self.swarm.dial(a.clone()) {
+                tracing::debug!(addr = %a, "redial: {e}");
+            }
+        }
     }
 
     /// Publish an order batch (sequencer only).
@@ -4721,6 +4754,7 @@ impl P2PNode {
                     self.pending_membership_apply.retain(|_, tx| !tx.is_closed());
                     // #131 AC-BASE-2″ P2-c SPV-baseline-apply collectors: same GC.
                     self.pending_spv_baseline_apply.retain(|_, tx| !tx.is_closed());
+                    self.redial_disconnected();
                 }
 
                 // Replicated log: publish a header/share, or start a bounded fetch from a member.
@@ -7584,6 +7618,53 @@ mod tests {
             peer_id,
             task,
         }
+    }
+
+    /// A start-time dial that fires before the peer listens is retried: the peer comes up a second later,
+    /// never dials back, and the two still connect (E2E 10d-1d, 2026-12-06: three orchestrators started in
+    /// the same millisecond, one was left unconnected for good and every rejoin round fell short).
+    #[tokio::test]
+    async fn a_dial_before_the_peer_listens_is_retried() {
+        let kp = Keypair::generate_ed25519();
+        let later_id = PeerId::from(kp.public());
+        let later_addr = format!("/ip4/127.0.0.1/tcp/{}", free_tcp_port());
+        let early = spawn_test_node(
+            "rRedialTestNamespace1",
+            Some(&format!("{later_addr}/p2p/{later_id}")),
+        )
+        .await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(
+            early.peers.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "nothing listens yet"
+        );
+        let (batch_tx, _batch_rx) = mpsc::channel(16);
+        let (election_in_tx, _election_in) = mpsc::channel(64);
+        let peers = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let mut later = P2PNode::new(
+            &later_addr,
+            "rRedialTestNamespace1",
+            kp,
+            batch_tx,
+            election_in_tx,
+            peers.clone(),
+        )
+        .await
+        .expect("node starts");
+        let t = tokio::spawn(async move { later.run().await });
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        while early.peers.load(std::sync::atomic::Ordering::SeqCst) == 0
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(
+            early.peers.load(std::sync::atomic::Ordering::SeqCst) >= 1,
+            "the early node redials its start-time peer once it listens"
+        );
+        t.abort();
+        early.task.abort();
     }
 
     /// Publish heartbeats from `a` for `secs`, return whether `b` received any.
