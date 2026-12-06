@@ -38,6 +38,11 @@ pub trait Enclave: Send + Sync {
     async fn view(&self) -> Result<crate::log_client::View, LogError>;
     /// Apply one batch: this node's APPLIED share (empty when it signs none) and post-batch view.
     async fn apply(&self, input: &ApplyInput<'_>) -> Result<Applied, LogError>;
+    /// 10d-1d: whether a batch is being built in the enclave (begin..commit). A fake that does not
+    /// model the builder answers false.
+    async fn builder_open(&self) -> Result<bool, LogError> {
+        Ok(false)
+    }
     async fn check_applied(
         &self,
         seq: u64,
@@ -95,6 +100,11 @@ pub enum Alarm {
     Fenced,
     /// D11.3 rejoin: the members' reports prove a fork (the enclave fenced itself).
     RejoinFork,
+    /// 10d-1d R5': the enclave's batch builder stayed open across two loop ticks with no batch of
+    /// this process in flight: a producer died (or a commit failed) between begin and commit. The
+    /// enclave refuses begin and apply until it restarts, and reads are refused. Recovery: restart the
+    /// enclave service (it reloads its last seal and rejoins), not only the orchestrator.
+    BatchLeftOpen { seq: u64 },
     /// 10d-1d O-b: this node's stored batch `seq` (its term `term`) never got a certificate, and the
     /// cluster certified a different batch at `seq`. The batch is orphaned: its orders are not in the
     /// cluster's history, and this node halts (it is recovered by operator action).
@@ -469,6 +479,7 @@ impl Follower {
             Alarm::Halted { .. } => true,
             Alarm::Fenced | Alarm::RejoinFork | Alarm::RejoinStuck { .. } => true,
             Alarm::Orphaned { .. } => true,
+            Alarm::BatchLeftOpen { .. } => true,
         });
     }
 

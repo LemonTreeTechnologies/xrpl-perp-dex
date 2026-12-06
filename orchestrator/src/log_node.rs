@@ -162,6 +162,9 @@ impl Enclave for EnclaveAdapter {
             .apply(input, &self.account_id, &self.session_key)
             .await
     }
+    async fn builder_open(&self) -> Result<bool, LogError> {
+        Ok(self.client.read_head().await?.builder_open)
+    }
     async fn check_applied(
         &self,
         seq: u64,
@@ -925,6 +928,7 @@ pub async fn run_follower(
     mut p: LoopParts<'_>,
 ) {
     let mut ticker = tokio::time::interval(p.tick);
+    let mut left_open = LeftOpen::default();
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     // S0: a node whose enclave is fenced at start takes no part; repair is an operator action.
     if let Ok(h) = p.enclave.head().await {
@@ -1010,6 +1014,14 @@ pub async fn run_follower(
                     }
                     p.health.record(&mut f, None, None, views.hold());
                 }
+                // R5': a builder nobody is building in (the producer died between begin and commit)
+                if let Ok(open) = p.enclave.builder_open().await {
+                    let seq = f.store().last_seq().unwrap_or(0);
+                    if let Some(a) = left_open.observe(open, seq) {
+                        f.alarm(a);
+                        p.health.record(&mut f, None, None, views.hold());
+                    }
+                }
                 // F4: certificates the transport dropped are fetched from the peers
                 if f.halted().is_none() && f.sweep_certs(p.enclave, p.net, Instant::now()).await > 0 {
                     p.health.record(&mut f, None, None, views.hold());
@@ -1069,6 +1081,31 @@ pub async fn run_follower(
                 }
             }
         }
+    }
+}
+
+/// 10d-1d: the loop runs the producer to completion inside one branch, so at a tick no batch of this
+/// process is open. A builder seen open at two ticks in a row was left open; one tick is not enough
+/// (the enclave may be answering a begin that raced the tick on another connection).
+#[derive(Debug, Default)]
+struct LeftOpen {
+    ticks: u32,
+    raised: bool,
+}
+
+impl LeftOpen {
+    /// One tick's observation; the alarm to raise, once per episode.
+    fn observe(&mut self, open: bool, seq: u64) -> Option<Alarm> {
+        if !open {
+            *self = LeftOpen::default();
+            return None;
+        }
+        self.ticks = self.ticks.saturating_add(1);
+        if self.ticks >= 2 && !self.raised {
+            self.raised = true;
+            return Some(Alarm::BatchLeftOpen { seq });
+        }
+        None
     }
 }
 
@@ -3101,5 +3138,21 @@ mod producer_loop_tests {
         };
         let r = rig(pf, false, None);
         assert_eq!(ask(&r, place()).await, Reply::NotLeader);
+    }
+
+    #[test]
+    fn a_builder_open_at_two_ticks_running_is_alarmed_once_per_episode() {
+        let mut l = LeftOpen::default();
+        assert_eq!(l.observe(false, 4), None);
+        assert_eq!(l.observe(true, 4), None, "one tick may race a begin");
+        assert_eq!(l.observe(true, 4), Some(Alarm::BatchLeftOpen { seq: 4 }));
+        assert_eq!(l.observe(true, 4), None, "once");
+        assert_eq!(l.observe(false, 4), None, "closed: the episode ends");
+        assert_eq!(l.observe(true, 5), None);
+        assert_eq!(
+            l.observe(true, 5),
+            Some(Alarm::BatchLeftOpen { seq: 5 }),
+            "a new episode"
+        );
     }
 }
