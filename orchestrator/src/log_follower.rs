@@ -109,6 +109,10 @@ pub enum Alarm {
     /// cluster certified a different batch at `seq`. The batch is orphaned: its orders are not in the
     /// cluster's history, and this node halts (it is recovered by operator action).
     Orphaned { seq: u64, term: u64 },
+    /// O-c: this node took the cluster's certified state at `seq` from `peer` (its store restarted there).
+    Reinstalled { seq: u64, peer: PeerId },
+    /// O-c: a state transfer could not complete; the node stays halted and tries again.
+    XferFailed { why: String },
     /// D11.3 rejoin: `rounds` consecutive rounds without a quorum of reports (this node stays amnesic:
     /// it applies, but it cannot lead, sign or certify).
     RejoinStuck { rounds: u32 },
@@ -475,6 +479,42 @@ impl Follower {
         &self.store
     }
 
+    /// O-c: this node's enclave installed the certified state at `r.seq`. The store restarts at that
+    /// record and certificate, and every per-seq memory of the old state goes with it; the halt is
+    /// lifted (the enclave is at a certified head). Alarms raised so far stay in the history.
+    pub fn reinstalled(
+        &mut self,
+        r: &LogRecord,
+        cert: &Cert,
+        peer: PeerId,
+    ) -> anyhow::Result<std::path::PathBuf> {
+        let aside = self.store.replace_all(r, cert)?;
+        self.collector = CertCollector::new(self.cfg.quorum_shares, self.cfg.window);
+        self.announced.clear();
+        self.pending_certs.clear();
+        self.stale_since = None;
+        self.final_seq = None;
+        self.cert_gap = None;
+        self.orphaned = None;
+        self.odd_uncertified = None;
+        self.own_shares.clear();
+        self.max_announced = None;
+        self.unreachable.clear();
+        self.last_probe = None;
+        self.halted = None;
+        self.raised.clear();
+        self.raise(Alarm::Reinstalled { seq: r.seq, peer });
+        Ok(aside)
+    }
+
+    /// O-c: the halts a state transfer repairs: the node's batch was orphaned or its view is in the
+    /// minority (DIVERGED), or its enclave fenced itself (FENCED, a fork found at rejoin). Not a
+    /// wedged producer or a builder left open: those need the enclave restarted.
+    pub fn halt_is_repairable(&self) -> bool {
+        use crate::log_client::rc;
+        matches!(self.halted, Some(c) if c == rc::DIVERGED || c == rc::FENCED || c == rc::ERR_FENCED || c == rc::REJOIN_FORK)
+    }
+
     fn halt(&mut self, seq: u64, code: i64) -> Step {
         self.halted = Some(code);
         self.raise(Alarm::Halted { seq, code });
@@ -517,6 +557,7 @@ impl Follower {
             Alarm::Fenced | Alarm::RejoinFork | Alarm::RejoinStuck { .. } => true,
             Alarm::Orphaned { .. } => true,
             Alarm::BatchLeftOpen { .. } => true,
+            Alarm::Reinstalled { .. } | Alarm::XferFailed { .. } => true,
         });
     }
 

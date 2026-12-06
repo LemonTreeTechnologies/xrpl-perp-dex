@@ -1175,6 +1175,11 @@ const LOG_FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 const LOG_FETCH_MAX_STREAMS: usize = 16;
 /// D11.3 head reports in flight (inbound waiting on the enclave, per direction): a rejoin needs n − 1.
 const LOG_HEAD_REPORT_MAX_STREAMS: usize = 8;
+/// O-c state transfer: one request may take this long (an export runs the receiver's quote through QvE
+/// and encodes the view; a chunk is up to 1 MiB).
+const LOG_XFER_TIMEOUT: Duration = Duration::from_secs(60);
+/// O-c transfer requests in flight per direction (the sender's enclave holds ONE export at a time).
+const LOG_XFER_MAX_STREAMS: usize = 4;
 
 /// Every topic suffix this node subscribes to. One list, so a new topic can't be added without
 /// going through the namespace (the isolation test iterates it).
@@ -1244,6 +1249,7 @@ struct PerpBehaviour {
     identify: identify::Behaviour,
     log_fetch: request_response::Behaviour<crate::log_transport::LogFetchCodec>,
     log_head_report: request_response::Behaviour<crate::log_transport::HeadReportCodec>,
+    log_xfer: request_response::Behaviour<crate::log_xfer::XferCodec>,
 }
 
 // ── P2P Node ────────────────────────────────────────────────────
@@ -1382,6 +1388,17 @@ pub struct P2PNode {
     head_report_next: u64,
     head_report_done_tx: mpsc::Sender<(u64, crate::log_transport::HeadReportResponse)>,
     head_report_done_rx: Option<mpsc::Receiver<(u64, crate::log_transport::HeadReportResponse)>>,
+    /// O-c state transfer, the same shape as head reports: requests this node sent, and the task that
+    /// serves members' requests from this node's enclave (off until [`P2PNode::enable_xfer_serve`]).
+    log_xfers: HashMap<
+        request_response::OutboundRequestId,
+        tokio::sync::oneshot::Sender<anyhow::Result<crate::log_xfer::XferResponse>>,
+    >,
+    xfer_ask_tx: Option<mpsc::Sender<crate::log_xfer::XferAsk>>,
+    xfer_pending: HashMap<u64, request_response::ResponseChannel<crate::log_xfer::XferResponse>>,
+    xfer_next: u64,
+    xfer_done_tx: mpsc::Sender<(u64, crate::log_xfer::XferResponse)>,
+    xfer_done_rx: Option<mpsc::Receiver<(u64, crate::log_xfer::XferResponse)>>,
     log_topic: gossipsub::IdentTopic,
     log_cert_topic: gossipsub::IdentTopic,
     /// This cluster's identify protocol ([`cluster_identify_protocol`]). A peer that identifies
@@ -1464,6 +1481,8 @@ impl P2PNode {
         let log_fetch_protocol = crate::log_transport::fetch_protocol(cluster_ns)?;
         let head_report_protocol = crate::log_transport::head_report_protocol(cluster_ns)?;
         let (head_report_done_tx, head_report_done_rx) = mpsc::channel(LOG_HEAD_REPORT_MAX_STREAMS);
+        let xfer_protocol = crate::log_xfer::protocol(cluster_ns)?;
+        let (xfer_done_tx, xfer_done_rx) = mpsc::channel(LOG_XFER_MAX_STREAMS);
         let swarm = SwarmBuilder::with_existing_identity(keypair)
             .with_tokio()
             .with_tcp(
@@ -1524,11 +1543,21 @@ impl P2PNode {
                         .with_max_concurrent_streams(LOG_HEAD_REPORT_MAX_STREAMS),
                 );
 
+                // O-c state transfer: bounded requests and responses (the codec), members only.
+                let log_xfer = request_response::Behaviour::with_codec(
+                    crate::log_xfer::XferCodec,
+                    [(xfer_protocol, request_response::ProtocolSupport::Full)],
+                    request_response::Config::default()
+                        .with_request_timeout(LOG_XFER_TIMEOUT)
+                        .with_max_concurrent_streams(LOG_XFER_MAX_STREAMS),
+                );
+
                 PerpBehaviour {
                     gossipsub,
                     identify,
                     log_fetch,
                     log_head_report,
+                    log_xfer,
                 }
             })?
             .with_swarm_config(|c| c.with_idle_connection_timeout(Duration::from_secs(60)))
@@ -1608,6 +1637,12 @@ impl P2PNode {
             head_report_next: 0,
             head_report_done_tx,
             head_report_done_rx: Some(head_report_done_rx),
+            log_xfers: HashMap::new(),
+            xfer_ask_tx: None,
+            xfer_pending: HashMap::new(),
+            xfer_next: 0,
+            xfer_done_tx,
+            xfer_done_rx: Some(xfer_done_rx),
             log_topic,
             log_cert_topic,
             recent_signing_requests: HashMap::new(),
@@ -2003,6 +2038,102 @@ impl P2PNode {
         Ok(())
     }
 
+    /// O-c: serve member peers' state-transfer requests through `asks` (a task that asks this node's
+    /// enclave). Without it, requests are refused.
+    pub fn enable_xfer_serve(
+        &mut self,
+        asks: mpsc::Sender<crate::log_xfer::XferAsk>,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            self.member_peers.is_some(),
+            "state transfer needs --member-peers"
+        );
+        self.xfer_ask_tx = Some(asks);
+        Ok(())
+    }
+
+    fn on_xfer_event(
+        &mut self,
+        ev: request_response::Event<crate::log_xfer::XferReq, crate::log_xfer::XferResponse>,
+    ) {
+        use request_response::{Event, Message};
+        match ev {
+            Event::Message {
+                peer,
+                message:
+                    Message::Request {
+                        request, channel, ..
+                    },
+                ..
+            } => {
+                let member = self
+                    .member_peers
+                    .as_ref()
+                    .is_some_and(|m| m.contains(&peer));
+                let Some(tx) = self.xfer_ask_tx.clone().filter(|_| member) else {
+                    warn!(peer = %peer, "state transfer request refused (not served here or not a member)");
+                    return;
+                };
+                if self.xfer_pending.len() >= LOG_XFER_MAX_STREAMS {
+                    warn!(peer = %peer, "state transfer request refused (too many in flight)");
+                    return;
+                }
+                let id = self.xfer_next;
+                self.xfer_next = self.xfer_next.wrapping_add(1);
+                self.xfer_pending.insert(id, channel);
+                let (reply, rx) = tokio::sync::oneshot::channel();
+                let done = self.xfer_done_tx.clone();
+                if tx
+                    .try_send(crate::log_xfer::XferAsk {
+                        req: request,
+                        reply,
+                    })
+                    .is_err()
+                {
+                    self.xfer_pending.remove(&id);
+                    warn!(peer = %peer, "state transfer request refused (the enclave task is busy or gone)");
+                    return;
+                }
+                tokio::spawn(async move {
+                    let r = tokio::time::timeout(LOG_XFER_TIMEOUT, rx)
+                        .await
+                        .ok()
+                        .and_then(|r| r.ok())
+                        .flatten();
+                    let _ = done.send((id, r)).await;
+                });
+            }
+            Event::Message {
+                message:
+                    Message::Response {
+                        request_id,
+                        response,
+                    },
+                ..
+            } => {
+                if let Some(tx) = self.log_xfers.remove(&request_id) {
+                    let _ = tx.send(Ok(response));
+                }
+            }
+            Event::OutboundFailure {
+                peer,
+                request_id,
+                error,
+                ..
+            } => {
+                if let Some(tx) = self.log_xfers.remove(&request_id) {
+                    let _ = tx.send(Err(anyhow::anyhow!(
+                        "state transfer request to {peer} failed: {error}"
+                    )));
+                }
+            }
+            Event::InboundFailure { peer, error, .. } => {
+                debug!(peer = %peer, "state transfer inbound: {error}")
+            }
+            Event::ResponseSent { .. } => {}
+        }
+    }
+
     fn on_head_report_event(
         &mut self,
         ev: request_response::Event<
@@ -2201,6 +2332,18 @@ impl P2PNode {
                     .log_head_report
                     .send_request(&peer, challenge);
                 self.log_head_reports.insert(id, reply);
+            }
+            LogOutbound::Xfer { req, peer, reply } => {
+                if !self
+                    .member_peers
+                    .as_ref()
+                    .is_some_and(|m| m.contains(&peer))
+                {
+                    let _ = reply.send(Err(anyhow::anyhow!("{peer} is not a member peer")));
+                    return;
+                }
+                let id = self.swarm.behaviour_mut().log_xfer.send_request(&peer, req);
+                self.log_xfers.insert(id, reply);
             }
         }
     }
@@ -3982,6 +4125,7 @@ impl P2PNode {
         let mut dkg_step_rx = self.dkg_step_publish_rx.take();
         let mut log_outbound_rx = self.log_outbound_rx.take();
         let mut head_report_done_rx = self.head_report_done_rx.take();
+        let mut xfer_done_rx = self.xfer_done_rx.take();
 
         let orders_topic_hash = self.orders_topic.hash();
         let election_topic_hash = self.election_topic.hash();
@@ -4597,6 +4741,18 @@ impl P2PNode {
                 } => {
                     if let Some(ch) = self.head_report_pending.remove(&id) {
                         let _ = self.swarm.behaviour_mut().log_head_report.send_response(ch, report);
+                    }
+                }
+
+                // O-c: this node's enclave answered a member's state-transfer request.
+                Some((id, resp)) = async {
+                    match &mut xfer_done_rx {
+                        Some(rx) => rx.recv().await,
+                        None => std::future::pending::<Option<(u64, crate::log_xfer::XferResponse)>>().await,
+                    }
+                } => {
+                    if let Some(ch) = self.xfer_pending.remove(&id) {
+                        let _ = self.swarm.behaviour_mut().log_xfer.send_response(ch, resp);
                     }
                 }
 
@@ -5501,6 +5657,9 @@ impl P2PNode {
                 }
                 SwarmEvent::Behaviour(PerpBehaviourEvent::LogHeadReport(ev)) => {
                     self.on_head_report_event(ev);
+                }
+                SwarmEvent::Behaviour(PerpBehaviourEvent::LogXfer(ev)) => {
+                    self.on_xfer_event(ev);
                 }
                 SwarmEvent::Behaviour(PerpBehaviourEvent::Identify(identify::Event::Received {
                     peer_id,

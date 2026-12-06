@@ -52,6 +52,22 @@ pub mod rc {
     pub const GENESIS_BAD: i64 = -164;
     /// Inc 11 genesis: the state's price-publisher dials differ from the descriptor's.
     pub const GENESIS_DIALS: i64 = -165;
+    /// O-c state transfer (perp_log_xfer.h).
+    pub const XFER_NO_CHALLENGE: i64 = -440;
+    pub const XFER_ADMIT: i64 = -441;
+    pub const XFER_BINDING: i64 = -442;
+    pub const XFER_CERT: i64 = -443;
+    pub const XFER_ENCODE: i64 = -444;
+    pub const XFER_NO_TRANSFER: i64 = -445;
+    pub const XFER_ALLOC: i64 = -447;
+    pub const XFER_HEADER: i64 = -448;
+    /// The sender's signer list or allowlist differs from the receiver's (the sets do not travel yet).
+    pub const XFER_SETS: i64 = -450;
+    /// The install would not move this node forward (below its head or fence seq, or at its own seq on
+    /// a healthy node): wait for the cluster to certify a later head.
+    pub const XFER_BACKWARD: i64 = -451;
+    pub const XFER_AEAD: i64 = -452;
+    pub const XFER_ECDH: i64 = -453;
     /// The ecall did not run (enclave not initialised, SGX status, malformed account on the host side).
     pub const NOT_RUN: i64 = -1000;
     /// HOST code, never an enclave's: 10d-1c Q-P5, this node's producer left a batch open in its
@@ -284,6 +300,33 @@ fn hex32(v: &Value, key: &str) -> Result<[u8; 32]> {
     let b = hex::decode(s).with_context(|| format!("{key} is not hex"))?;
     b.try_into()
         .map_err(|_| anyhow::anyhow!("{key} is not 32 bytes"))
+}
+
+/// `perp_log_xfer.h` PERP_LOG_XFER_HEADER_LEN.
+pub const XFER_HEADER_LEN: usize = 254;
+
+/// The receiver's attestation of its transfer key, as the sender's enclave admits it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum XferEvidence {
+    /// A DCAP quote; the sender's host runs QvE over it (cross-machine).
+    Quote(Vec<u8>),
+    /// An LA report addressed to the sender's enclave (same platform).
+    LaReport(Vec<u8>),
+}
+
+#[derive(Debug, Clone)]
+pub struct XferOpened {
+    pub eph_pub: Vec<u8>,
+    /// One member signature entry over the binding (wrap it in a bundle to send).
+    pub binding_sig: Vec<u8>,
+    pub evidence: XferEvidence,
+}
+
+#[derive(Debug, Clone)]
+pub struct XferExported {
+    pub header: Vec<u8>,
+    /// One member signature entry over the header digest.
+    pub header_sig: Vec<u8>,
 }
 
 fn hexv(v: &Value, key: &str) -> Result<Vec<u8>> {
@@ -650,6 +693,138 @@ impl LogClient {
     pub async fn rejoin_challenge(&self) -> Result<[u8; 32], LogError> {
         let v = self.post("/perp/log/rejoin_challenge", json!({})).await?;
         Self::shape(v, |v| hex32(v, "challenge"))
+    }
+
+    // ── #225 10d-1d O-c: the state transfer (the host carries bytes; the enclaves decide) ──
+
+    /// Sender: a fresh single-use challenge (the next one replaces it; the export consumes it).
+    pub async fn xfer_challenge(&self) -> Result<[u8; 32], LogError> {
+        let v = self.post("/perp/log/xfer/challenge", json!({})).await?;
+        Self::shape(v, |v| hex32(v, "challenge"))
+    }
+
+    /// Sender: this enclave's report target info (512 bytes), for a receiver on the SAME platform to
+    /// address an LA report to it.
+    pub async fn target_info(&self) -> Result<Vec<u8>, LogError> {
+        let v = self.post("/path-a/target-info", json!({})).await?;
+        Self::shape(v, |v| {
+            let t = hexv(v, "target_info_hex")?;
+            anyhow::ensure!(t.len() == 512, "target info of {} bytes", t.len());
+            Ok(t)
+        })
+    }
+
+    /// Receiver: open a transfer over the sender's `challenge`. With the sender's `target_info` the
+    /// evidence is an LA report (same platform); without it, a DCAP quote (cross-machine).
+    pub async fn xfer_open(
+        &self,
+        challenge: &[u8; 32],
+        target_info: Option<&[u8]>,
+        account_id: &str,
+        session_key: &[u8; 32],
+    ) -> Result<XferOpened, LogError> {
+        let mut body = json!({"challenge": hex::encode(challenge), "account_id": account_id,
+                              "session_key": hex::encode(session_key)});
+        if let Some(t) = target_info {
+            body["target_info"] = json!(hex::encode(t));
+        }
+        let v = self.post("/perp/log/xfer/open", body).await?;
+        Self::shape(v, |v| {
+            let eph = hexv(v, "eph_pub")?;
+            anyhow::ensure!(eph.len() == 33, "eph pub of {} bytes", eph.len());
+            let evidence = if v.get("quote").is_some() {
+                XferEvidence::Quote(hexv(v, "quote")?)
+            } else {
+                let r = hexv(v, "report")?;
+                anyhow::ensure!(r.len() == 432, "report of {} bytes", r.len());
+                XferEvidence::LaReport(r)
+            };
+            Ok(XferOpened {
+                eph_pub: eph,
+                binding_sig: hexv(v, "sig")?,
+                evidence,
+            })
+        })
+    }
+
+    /// Sender: admit the receiver's evidence and encode + key this node's certified view for it.
+    pub async fn xfer_export(
+        &self,
+        receiver_eph_pub: &[u8],
+        binding_bundle: &[u8],
+        evidence: &XferEvidence,
+        cert_bundle: &[u8],
+        account_id: &str,
+        session_key: &[u8; 32],
+    ) -> Result<XferExported, LogError> {
+        let mut body = json!({"receiver_eph_pub": hex::encode(receiver_eph_pub),
+                              "binding_sig": hex::encode(binding_bundle), "cert_bundle": hex::encode(cert_bundle),
+                              "account_id": account_id, "session_key": hex::encode(session_key)});
+        match evidence {
+            XferEvidence::LaReport(r) => body["la_report"] = json!(hex::encode(r)),
+            XferEvidence::Quote(q) => body["quote"] = json!(hex::encode(q)),
+        }
+        let v = self.post("/perp/log/xfer/export", body).await?;
+        Self::shape(v, |v| {
+            let header = hexv(v, "header")?;
+            anyhow::ensure!(
+                header.len() == XFER_HEADER_LEN,
+                "header of {} bytes",
+                header.len()
+            );
+            Ok(XferExported {
+                header,
+                header_sig: hexv(v, "header_sig")?,
+            })
+        })
+    }
+
+    /// Sender: sealed chunk `index` of the open export.
+    pub async fn xfer_chunk(
+        &self,
+        transfer_id: &[u8; 32],
+        index: u32,
+    ) -> Result<(Vec<u8>, [u8; 16]), LogError> {
+        let v = self
+            .post(
+                "/perp/log/xfer/chunk",
+                json!({"transfer_id": hex::encode(transfer_id), "index": index}),
+            )
+            .await?;
+        Self::shape(v, |v| {
+            let tag: [u8; 16] = hexv(v, "tag")?
+                .try_into()
+                .map_err(|_| anyhow::anyhow!("tag is not 16 bytes"))?;
+            Ok((hexv(v, "ct")?, tag))
+        })
+    }
+
+    /// Receiver: stage chunk `index` under the open transfer.
+    pub async fn xfer_put(
+        &self,
+        header: &[u8],
+        header_bundle: &[u8],
+        index: u32,
+        ct: &[u8],
+        tag: &[u8; 16],
+    ) -> Result<(), LogError> {
+        self.post(
+            "/perp/log/xfer/put",
+            json!({"header": hex::encode(header), "header_sig": hex::encode(header_bundle), "index": index,
+                   "ct": hex::encode(ct), "tag": hex::encode(tag)}),
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Receiver: install the staged view under a quorum certificate (sealed before it answers).
+    pub async fn xfer_install(&self, cert_bundle: &[u8]) -> Result<(), LogError> {
+        self.post(
+            "/perp/log/xfer/install",
+            json!({"cert_bundle": hex::encode(cert_bundle)}),
+        )
+        .await?;
+        Ok(())
     }
 
     /// D11.3: this node's enclave-signed head report over a PEER's challenge (a member signature).

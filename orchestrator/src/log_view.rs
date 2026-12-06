@@ -46,6 +46,14 @@ pub struct ViewBook {
 }
 
 impl ViewBook {
+    /// O-c: forget every report (this node's state was replaced by an install; what it reported before
+    /// is not its view any more, and the peers' reports were compared against that).
+    pub fn clear(&mut self) {
+        self.by_seq.clear();
+        self.decided.clear();
+        self.named.clear();
+    }
+
     /// `members`: every member, this node included.
     pub fn new(me: PeerId, members: Vec<PeerId>, window: u64) -> Self {
         Self {

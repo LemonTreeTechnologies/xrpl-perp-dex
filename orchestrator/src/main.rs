@@ -33,6 +33,7 @@ mod log_sync; // the XRPL sync gate: server_state, peers, validated-ledger age v
 mod log_transport; // replicated-log fetch protocol (bounded) and log channel types
 mod log_view; // C1: member view reports compared after each seq; odd member, split, leader hold
 mod log_wire; // replicated-log transport framing, fetch checks, certificate assembly
+mod log_xfer; // O-c: state transfer between members (wire, codec, sender serve, receiver recover)
 mod membership_admin;
 mod membership_apply;
 mod membership_canonical;
@@ -827,6 +828,11 @@ struct RunArgs {
     /// the log follower. An enclave in log mode refuses to run without all three.
     #[arg(long)]
     log_store_dir: Option<PathBuf>,
+
+    /// O-c state transfer: the members share this machine (the SIM cluster), so the receiver attests its
+    /// transfer key with an LA report to the sender instead of a DCAP quote.
+    #[arg(long)]
+    log_xfer_same_platform: bool,
 
     /// Persistent libp2p identity key path. Auto-generated on first run so
     /// the operator's peer_id is stable across restarts (required for any
@@ -3033,6 +3039,29 @@ async fn main() -> Result<()> {
                     session_key,
                 };
                 tokio::spawn(log_node::serve_head_reports(reporter, ask_rx));
+                // O-c: serve the other members' state-transfer requests from this enclave (never while
+                // this node is the producing leader).
+                let (xfer_tx, xfer_rx) = tokio::sync::mpsc::channel(4);
+                p2p_node.enable_xfer_serve(xfer_tx)?;
+                {
+                    let sender = log_node::EnclaveAdapter {
+                        client: log_client::LogClient::new(&cli.enclave_url)?,
+                        account_id: account_id.clone(),
+                        session_key,
+                    };
+                    let leadership = election_link.leadership.clone();
+                    let store_dir = dir.clone();
+                    tokio::spawn(async move {
+                        log_xfer::serve(
+                            &sender,
+                            store_dir,
+                            move || leadership.borrow().producing,
+                            xfer_rx,
+                        )
+                        .await
+                    });
+                }
+                let same_platform = cli.log_xfer_same_platform;
                 let peers = log_node::other_members(&members, &p2p_node.peer_id);
                 let follower = log_follower::Follower::new(
                     log_follower::FollowerCfg::default(),
@@ -3100,6 +3129,13 @@ async fn main() -> Result<()> {
                             wall_ripple_secs,
                             manifests: Some(&manifests),
                             e1_refresh: Duration::from_secs(60),
+                        }),
+                        xfer: Some(log_node::XferParts {
+                            enclave: &enclave,
+                            net: &net,
+                            same_platform,
+                            backoff: Duration::from_secs(30),
+                            retry: Duration::from_secs(5),
                         }),
                     };
                     let gate = log_sync::SyncGate::new(log_sync::SyncCfg::default());

@@ -145,6 +145,12 @@ pub enum LogOutbound {
         peer: libp2p::PeerId,
         reply: oneshot::Sender<anyhow::Result<FetchResponse>>,
     },
+    /// O-c: one state-transfer request to one member peer.
+    Xfer {
+        req: crate::log_xfer::XferReq,
+        peer: libp2p::PeerId,
+        reply: oneshot::Sender<anyhow::Result<crate::log_xfer::XferResponse>>,
+    },
     /// D11.3 rejoin: ask one member peer for its enclave-signed head report over `challenge`.
     HeadReport {
         challenge: [u8; HEAD_REPORT_CHALLENGE_LEN],

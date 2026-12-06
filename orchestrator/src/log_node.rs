@@ -309,6 +309,102 @@ impl crate::log_rejoin::RejoinNet for NetAdapter {
     }
 }
 
+// ── O-c: the state transfer, through this node's enclave and the p2p node ──
+
+#[async_trait]
+impl crate::log_xfer::XferEnclave for EnclaveAdapter {
+    async fn head(&self) -> Result<Head, LogError> {
+        self.client.head().await
+    }
+    async fn xfer_challenge(&self) -> Result<[u8; 32], LogError> {
+        self.client.xfer_challenge().await
+    }
+    async fn target_info(&self) -> Result<Vec<u8>, LogError> {
+        self.client.target_info().await
+    }
+    async fn xfer_export(
+        &self,
+        eph_pub: &[u8],
+        binding: &[u8],
+        evidence: &crate::log_client::XferEvidence,
+        cert_bundle: &[u8],
+    ) -> Result<crate::log_client::XferExported, LogError> {
+        self.client
+            .xfer_export(
+                eph_pub,
+                binding,
+                evidence,
+                cert_bundle,
+                &self.account_id,
+                &self.session_key,
+            )
+            .await
+    }
+    async fn xfer_chunk(
+        &self,
+        transfer_id: &[u8; 32],
+        index: u32,
+    ) -> Result<(Vec<u8>, [u8; 16]), LogError> {
+        self.client.xfer_chunk(transfer_id, index).await
+    }
+    async fn xfer_open(
+        &self,
+        challenge: &[u8; 32],
+        target_info: Option<&[u8]>,
+    ) -> Result<crate::log_client::XferOpened, LogError> {
+        self.client
+            .xfer_open(challenge, target_info, &self.account_id, &self.session_key)
+            .await
+    }
+    async fn xfer_put(
+        &self,
+        header: &[u8],
+        header_bundle: &[u8],
+        index: u32,
+        ct: &[u8],
+        tag: &[u8; 16],
+    ) -> Result<(), LogError> {
+        self.client
+            .xfer_put(header, header_bundle, index, ct, tag)
+            .await
+    }
+    async fn xfer_install(&self, cert_bundle: &[u8]) -> Result<(), LogError> {
+        self.client.xfer_install(cert_bundle).await
+    }
+}
+
+#[async_trait]
+impl crate::log_xfer::XferNet for NetAdapter {
+    async fn xfer(
+        &self,
+        peer: PeerId,
+        req: crate::log_xfer::XferReq,
+    ) -> anyhow::Result<crate::log_xfer::XferResponse> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(LogOutbound::Xfer { req, peer, reply })
+            .await
+            .map_err(|_| anyhow::anyhow!("p2p log channel closed"))?;
+        // a transfer request may run QvE or carry a 1 MiB chunk: the transport's own timeout bounds it
+        match tokio::time::timeout(Duration::from_secs(90), rx).await {
+            Ok(Ok(r)) => r,
+            Ok(Err(_)) => bail!("state transfer request dropped"),
+            Err(_) => bail!("state transfer request timed out"),
+        }
+    }
+}
+
+/// O-c: what the loop needs to repair a repairable halt by a state transfer.
+pub struct XferParts<'a> {
+    pub enclave: &'a dyn crate::log_xfer::XferEnclave,
+    pub net: &'a dyn crate::log_xfer::XferNet,
+    /// The members share this machine (the SIM cluster): LA evidence instead of a DCAP quote.
+    pub same_platform: bool,
+    /// After a failed transfer, wait this long before the next (a "not ahead" answer waits `retry`).
+    pub backoff: Duration,
+    pub retry: Duration,
+}
+
 // ── Health ─────────────────────────────────────────────────────────────
 
 /// Alarms kept for the status endpoint.
@@ -524,6 +620,8 @@ pub struct LoopParts<'a> {
     pub election: Option<ElectionLink>,
     /// 10d-1c: the producer (needs the election): it builds batches while this node is the leader.
     pub producer: Option<ProducerParts<'a>>,
+    /// O-c: repair a repairable halt by taking the certified state from a member (off without it).
+    pub xfer: Option<XferParts<'a>>,
 }
 
 /// The quote blob a batch is begun with, and the pin it fixes.
@@ -961,6 +1059,11 @@ pub async fn run_follower(
     let mut xrpl_check: Option<
         std::pin::Pin<Box<dyn std::future::Future<Output = Result<ServerInfo>> + Send + '_>>,
     > = None;
+    // O-c: a state transfer runs IN FLIGHT too (it moves megabytes and may run QvE); an installed one
+    // whose record is not stored yet is kept until it is.
+    let mut xfer_run: Option<XferRun<'_>> = None;
+    let mut xfer_installed: Option<crate::log_xfer::Installed> = None;
+    let mut xfer_next = Instant::now();
     loop {
         // the election task sees halts, sync and amnesia as they change
         el.push(link.as_ref(), &f);
@@ -1035,6 +1138,48 @@ pub async fn run_follower(
                 if xrpl_check.is_none() {
                     xrpl_check = Some(p.xrpl.server_info());
                 }
+                // O-c: an installed transfer's record, then a new transfer for a repairable halt
+                if let Some(i) = xfer_installed.take() {
+                    match store_installed(&mut f, p.net, &p.peers, &i).await {
+                        Ok(()) => {
+                            views.clear();
+                            rejoiner = crate::log_rejoin::Rejoiner::new(Instant::now());
+                        }
+                        Err(e) => {
+                            f.alarm(Alarm::XferFailed { why: format!("storing the installed record: {e:#}") });
+                            xfer_installed = Some(i);
+                        }
+                    }
+                    p.health.record(&mut f, None, None, views.hold());
+                } else if let Some(x) = p.xfer.as_ref() {
+                    if xfer_run.is_none() && f.halt_is_repairable() && Instant::now() >= xfer_next {
+                        let leader = link.as_ref().and_then(|l| l.leadership.borrow().leader);
+                        let mut peers = p.peers.clone();
+                        peers.sort_by_key(|q| Some(*q) == leader); // the producing leader never serves: ask it last
+                        let (e, n, sp) = (x.enclave, x.net, x.same_platform);
+                        tracing::info!(halt = ?f.halted(), "state transfer: taking the certified state from a member");
+                        xfer_run = Some(Box::pin(async move { crate::log_xfer::recover(e, n, &peers, sp).await }));
+                    }
+                }
+            }
+            r = async { xfer_run.as_mut().expect("guarded").await }, if xfer_run.is_some() => {
+                xfer_run = None;
+                let _stall = StallGuard::new("xfer");
+                let x = p.xfer.as_ref().expect("a transfer runs only with its parts");
+                match r {
+                    Ok(i) => {
+                        xfer_next = Instant::now() + x.retry;
+                        xfer_installed = Some(i);
+                    }
+                    Err(crate::log_xfer::XferFail::NotAhead) => {
+                        xfer_next = Instant::now() + x.retry;
+                    }
+                    Err(crate::log_xfer::XferFail::Failed(why)) => {
+                        xfer_next = Instant::now() + x.backoff;
+                        f.alarm(Alarm::XferFailed { why });
+                    }
+                }
+                p.health.record(&mut f, None, None, views.hold());
             }
             _ = prod_tick.tick(), if prod.is_some() => {
                 let (Some(pp), Some(l)) = (prod.as_mut(), link.as_ref()) else { continue };
@@ -1089,6 +1234,46 @@ pub async fn run_follower(
             }
         }
     }
+}
+
+/// O-c: a state transfer in flight.
+type XferRun<'a> = std::pin::Pin<
+    Box<
+        dyn std::future::Future<
+                Output = Result<crate::log_xfer::Installed, crate::log_xfer::XferFail>,
+            > + Send
+            + 'a,
+    >,
+>;
+
+/// O-c: store the installed head's record (from the member that sent the state, else any member; it must
+/// be the record at that seq with that chain hash) and restart the follower there.
+async fn store_installed(
+    f: &mut Follower,
+    net: &dyn Net,
+    peers: &[PeerId],
+    i: &crate::log_xfer::Installed,
+) -> Result<()> {
+    let mut order = vec![i.peer];
+    order.extend(peers.iter().copied().filter(|q| *q != i.peer));
+    for q in order {
+        let Ok(Some(body)) = net.fetch(FetchKind::Record, i.seq, q).await else {
+            continue;
+        };
+        let Ok(r) = crate::log_store::decode_record(&body) else {
+            continue;
+        };
+        if r.seq != i.seq || r.chain_hash != i.chain_hash {
+            continue;
+        }
+        let aside = f.reinstalled(&r, &i.cert, i.peer)?;
+        tracing::info!(seq = i.seq, aside = %aside.display(), "state transfer: the store restarts at the installed head");
+        return Ok(());
+    }
+    bail!(
+        "no member served the record at seq {} with the installed chain hash",
+        i.seq
+    )
 }
 
 /// 10d-1d: the loop runs the producer to completion inside one branch, so at a tick no batch of this
@@ -1884,6 +2069,7 @@ mod tests {
             peers: other_members(&members, &me),
             election,
             producer: None,
+            xfer: None,
         };
         let run = run_follower(
             f,
@@ -1942,6 +2128,200 @@ mod tests {
                 digest: [d; 32],
             }),
         }
+    }
+
+    /// O-c in the loop: a node halted DIVERGED takes the certified state from a member (through the real
+    /// recover flow over fakes), stores the installed head's record from the peers, and leaves the halt.
+    /// A first transfer that fails leaves it halted with an XferFailed alarm until the next attempt.
+    #[tokio::test]
+    async fn a_diverged_node_repairs_itself_by_a_state_transfer() {
+        use crate::log_client::{XferEvidence, XferExported, XferOpened};
+        use crate::log_xfer::{XferEnclave, XferNet, XferReq, XferResponse};
+        struct Xe<'a> {
+            e: &'a OneApply,
+            installs: Mutex<u32>,
+        }
+        fn entry() -> Vec<u8> {
+            let mut v = vec![2u8; 33];
+            v.push(8);
+            v.extend_from_slice(&[0x30; 8]);
+            v
+        }
+        #[async_trait]
+        impl XferEnclave for Xe<'_> {
+            async fn head(&self) -> Result<Head, LogError> {
+                self.e.head().await
+            }
+            async fn xfer_challenge(&self) -> Result<[u8; 32], LogError> {
+                unreachable!("this node only receives")
+            }
+            async fn target_info(&self) -> Result<Vec<u8>, LogError> {
+                unreachable!()
+            }
+            async fn xfer_export(
+                &self,
+                _: &[u8],
+                _: &[u8],
+                _: &XferEvidence,
+                _: &[u8],
+            ) -> Result<XferExported, LogError> {
+                unreachable!()
+            }
+            async fn xfer_chunk(
+                &self,
+                _: &[u8; 32],
+                _: u32,
+            ) -> Result<(Vec<u8>, [u8; 16]), LogError> {
+                unreachable!()
+            }
+            async fn xfer_open(
+                &self,
+                _: &[u8; 32],
+                ti: Option<&[u8]>,
+            ) -> Result<XferOpened, LogError> {
+                assert!(ti.is_none(), "cross-machine parts: a quote");
+                Ok(XferOpened {
+                    eph_pub: vec![3u8; 33],
+                    binding_sig: entry(),
+                    evidence: XferEvidence::Quote(vec![4u8; 100]),
+                })
+            }
+            async fn xfer_put(
+                &self,
+                _: &[u8],
+                _: &[u8],
+                _: u32,
+                _: &[u8],
+                _: &[u8; 16],
+            ) -> Result<(), LogError> {
+                Ok(())
+            }
+            async fn xfer_install(&self, _: &[u8]) -> Result<(), LogError> {
+                let mut n = self.installs.lock().unwrap();
+                *n += 1;
+                if *n <= 2 {
+                    // the first attempt fails at both members: the node stays halted and tries again
+                    return Err(LogError::Enclave(crate::log_client::LogOutcome::Refused(
+                        rc::XFER_CERT,
+                    )));
+                }
+                *self.e.seq.lock().unwrap() = 3; // the enclave is at the installed head
+                Ok(())
+            }
+        }
+        struct Xn;
+        #[async_trait]
+        impl XferNet for Xn {
+            async fn xfer(&self, _: PeerId, req: XferReq) -> anyhow::Result<XferResponse> {
+                let mut h = vec![0u8; crate::log_client::XFER_HEADER_LEN];
+                h[32..40].copy_from_slice(&3u64.to_be_bytes());
+                h[48..80].copy_from_slice(&[3u8; 32]);
+                h[80..112].copy_from_slice(&[3u8; 32]);
+                h[112..116].copy_from_slice(&1u32.to_be_bytes());
+                Ok(Some(match req {
+                    XferReq::Hello => crate::log_xfer::encode_hello(&crate::log_xfer::Hello {
+                        challenge: [1u8; 32],
+                        target_info: vec![0u8; 512],
+                        head_seq: 3,
+                    })?,
+                    XferReq::Export { .. } => {
+                        crate::log_xfer::encode_exported(&crate::log_xfer::Exported {
+                            header: h,
+                            header_sig: entry(),
+                            cert: crate::log_store::Cert {
+                                view: [3u8; 32],
+                                bundle: vec![5u8; 80],
+                            },
+                        })?
+                    }
+                    XferReq::Chunk { .. } => crate::log_xfer::encode_chunk(&[1u8; 10], &[0u8; 16])?,
+                }))
+            }
+        }
+
+        let me = PeerId::random();
+        let members = vec![me, PeerId::random(), PeerId::random()];
+        let d = tempfile::tempdir().unwrap();
+        let store_dir = d.path().join("store"); // the moved-aside store lands beside it, inside the tempdir
+        let f = Follower::new(
+            FollowerCfg::default(),
+            other_members(&members, &me),
+            LogStore::open(&store_dir).unwrap(),
+        );
+        let health = std::sync::Arc::new(LogHealth::new("follow"));
+        let (_tx, rx) = mpsc::channel(16);
+        let e = OneApply {
+            code: rc::DIVERGED,
+            seq: Mutex::new(0),
+        };
+        let xe = Xe {
+            e: &e,
+            installs: Mutex::new(0),
+        };
+        let net = Serves::default();
+        let x: FixedXrpl = synced().into();
+        let rj = NoRejoin::default();
+        let parts = LoopParts {
+            enclave: &e,
+            net: &net,
+            xrpl: &x,
+            health: &health,
+            me,
+            tick: Duration::from_millis(5),
+            rejoin_enclave: &rj,
+            rejoin_net: &net,
+            peers: other_members(&members, &me),
+            election: None,
+            producer: None,
+            xfer: Some(XferParts {
+                enclave: &xe,
+                net: &Xn,
+                same_platform: false,
+                backoff: Duration::from_millis(20),
+                retry: Duration::from_millis(20),
+            }),
+        };
+        let run = run_follower(
+            f,
+            ViewBook::new(me, members, 16),
+            SyncGate::new(Default::default()),
+            rx,
+            parts,
+        );
+        tokio::pin!(run);
+        let deadline = tokio::time::sleep(Duration::from_secs(5));
+        tokio::pin!(deadline);
+        let mut saw_halt = false;
+        let s = loop {
+            tokio::select! {
+                _ = &mut run => panic!("the loop ended"),
+                _ = &mut deadline => panic!("never repaired: {:?}", health.snapshot()),
+                _ = tokio::time::sleep(Duration::from_millis(5)) => {
+                    let s = health.snapshot();
+                    saw_halt |= s.halted == Some(rc::DIVERGED);
+                    if s.recent_alarms.iter().any(|a| a.starts_with("Reinstalled")) && s.halted.is_none() {
+                        break s;
+                    }
+                }
+            }
+        };
+        assert!(saw_halt, "it was halted DIVERGED first");
+        assert!(
+            s.recent_alarms.iter().any(|a| a.starts_with("XferFailed")),
+            "{:?}",
+            s.recent_alarms
+        );
+        assert_eq!((s.stored_seq, s.enclave_seq), (Some(3), 3));
+        assert_eq!(*xe.installs.lock().unwrap(), 3);
+        let aside: Vec<_> = std::fs::read_dir(d.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".replaced-at-3-"))
+            .collect();
+        assert_eq!(aside.len(), 1, "the old store was moved aside, not deleted");
+        let st = LogStore::open(&store_dir).unwrap();
+        assert_eq!((st.first_seq(), st.last_seq()), (Some(3), Some(3)));
+        assert!(st.get_cert(3).unwrap().is_some());
     }
 
     #[tokio::test]
@@ -2706,6 +3086,7 @@ mod producer_loop_tests {
                     manifests: e1_refresh.map(|_| &M as &dyn ManifestSource),
                     e1_refresh: e1_refresh.unwrap_or(Duration::from_secs(60)),
                 }),
+                xfer: None,
             };
             run_follower(
                 f,
