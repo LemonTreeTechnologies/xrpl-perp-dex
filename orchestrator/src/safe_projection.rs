@@ -64,6 +64,8 @@ pub struct MemberIdentity {
     pub account_id: [u8; 20],
     /// How the Safe names them.
     pub evm_address: [u8; 20],
+    /// The key both names derive from (33-byte compressed secp256k1).
+    pub compressed_pubkey: [u8; 33],
 }
 
 fn decompress(pubkey33: &[u8]) -> Result<Vec<u8>> {
@@ -117,10 +119,13 @@ pub fn identity_from_pubkey(
         );
     }
 
+    let mut compressed_pubkey = [0u8; 33];
+    compressed_pubkey.copy_from_slice(&pk);
     Ok(MemberIdentity {
         name: name.to_string(),
         account_id,
         evm_address,
+        compressed_pubkey,
     })
 }
 
@@ -486,6 +491,9 @@ pub struct DerivedStep {
     pub calldata: Vec<u8>,
     pub safe_tx_hash: [u8; 32],
     pub plan_len: usize,
+    /// The sealed members' compressed keys, in sealed order: the enclave's Safe signing route
+    /// takes them with the step and checks them against its own sealed set.
+    pub member_pubs: Vec<[u8; 33]>,
 }
 
 /// Derive convergence step `step_index` from this node's own enclave and its own read of
@@ -514,6 +522,7 @@ pub async fn derive_step(
         .collect::<Result<_>>()?;
     let known = own_known_members()?;
     let target = project_owner_set(&sealed, &known)?;
+    let member_pubs = sealed_member_pubs(&sealed, &known)?;
 
     let (current, current_threshold) = crate::commitment::read_safe_owners(rpc_url, safe).await?;
     let plan = plan_reconciliation(&current, current_threshold, &target, target_threshold)?;
@@ -555,7 +564,28 @@ pub async fn derive_step(
         calldata,
         safe_tx_hash,
         plan_len: plan.len(),
+        member_pubs,
     })
+}
+
+/// The sealed members' keys, in sealed order. Refuses a member with no known key, like
+/// `project_owner_set`.
+pub fn sealed_member_pubs(
+    sealed_members: &[[u8; 20]],
+    known: &[MemberIdentity],
+) -> Result<Vec<[u8; 33]>> {
+    sealed_members
+        .iter()
+        .map(|m| {
+            known
+                .iter()
+                .find(|k| &k.account_id == m)
+                .map(|k| k.compressed_pubkey)
+                .with_context(|| {
+                    format!("sealed member {} has no known public key", hex::encode(m))
+                })
+        })
+        .collect()
 }
 
 /// The authority epoch this node has sealed.
@@ -665,6 +695,9 @@ pub struct DeriveStepResponse {
     pub calldata: String,
     pub safe_tx_hash: String,
     pub plan_len: usize,
+    /// Hex compressed keys to pass as `member_pubs` with the step to the enclave's
+    /// `/v1/perp/safe-tx-sign`.
+    pub member_pubs: Vec<String>,
 }
 
 /// `POST /admin/safe/derive-step`
@@ -694,6 +727,7 @@ pub async fn handle_derive_step(
         calldata: format!("0x{}", hex::encode(&d.calldata)),
         safe_tx_hash: format!("0x{}", hex::encode(d.safe_tx_hash)),
         plan_len: d.plan_len,
+        member_pubs: d.member_pubs.iter().map(hex::encode).collect(),
     }))
 }
 
@@ -768,6 +802,27 @@ mod tests {
         let pk = hex::decode(&comp).unwrap();
         let want: [u8; 20] = Ripemd160::digest(Sha256::digest(&pk)).into();
         assert_eq!(id.account_id, want);
+    }
+
+    #[test]
+    fn member_pubs_are_the_sealed_members_keys_in_sealed_order() {
+        let key = |b: u8| {
+            let sk = k256::SecretKey::from_slice(&[b; 32]).unwrap();
+            let comp = hex::encode(sk.public_key().to_sec1_bytes());
+            let unc = sk.public_key().to_encoded_point(false);
+            let d = Keccak256::digest(&unc.as_bytes()[1..]);
+            identity_from_pubkey("m", &comp, &format!("0x{}", hex::encode(&d[12..]))).unwrap()
+        };
+        let (x, y, z) = (key(0x11), key(0x22), key(0x33));
+        // known in another order, with a non-member extra
+        let known = vec![z.clone(), x.clone(), y.clone()];
+        let pubs = sealed_member_pubs(&[y.account_id, x.account_id], &known).unwrap();
+        assert_eq!(pubs, vec![y.compressed_pubkey, x.compressed_pubkey]);
+        let err = sealed_member_pubs(&[[9; 20]], &known).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("no known public key"),
+            "{err:#}"
+        );
     }
 
     #[test]
