@@ -147,6 +147,14 @@ pub struct FollowerCfg {
     /// 10d-1d F4: a stored batch still without a certificate after this long is asked for one from the
     /// peers. A share the transport dropped then delays "final"; it never loses it.
     pub cert_sweep: Duration,
+    /// A peer whose fetch failed (timed out, dropped) is skipped by every fetch for this long, doubling
+    /// on each further failure up to `peer_backoff_max`; its first answer clears it. The loop is one
+    /// task: one unreachable member must not cost every round a full transport timeout.
+    pub peer_backoff: Duration,
+    pub peer_backoff_max: Duration,
+    /// With no announcement of the next seq, the peers are still asked for it this often (an
+    /// announcement can be lost), never by the producing leader (its head is the tip).
+    pub idle_probe: Duration,
 }
 
 impl Default for FollowerCfg {
@@ -157,6 +165,9 @@ impl Default for FollowerCfg {
             window: 256,
             quorum_shares: 2,
             cert_sweep: Duration::from_secs(5),
+            peer_backoff: Duration::from_secs(30),
+            peer_backoff_max: Duration::from_secs(300),
+            idle_probe: Duration::from_secs(5),
         }
     }
 }
@@ -183,6 +194,12 @@ pub struct Follower {
     share_requests: u64,
     /// 10d-1d R3: the highest seq a member announced (within the window).
     max_announced: Option<u64>,
+    /// Peers skipped by fetches until the instant, and the backoff that got them there.
+    unreachable: std::collections::HashMap<PeerId, (Instant, Duration)>,
+    /// When `step` last asked for an unannounced next seq.
+    last_probe: Option<Instant>,
+    /// This node is the producing leader (set by the loop before each follow round).
+    leading: bool,
     raised: HashSet<Alarm>,
     alarms: Vec<Alarm>,
     halted: Option<i64>,
@@ -206,6 +223,9 @@ impl Follower {
             own_shares: BTreeMap::new(),
             share_requests: 0,
             max_announced: None,
+            unreachable: std::collections::HashMap::new(),
+            last_probe: None,
+            leading: false,
             raised: HashSet::new(),
             alarms: Vec::new(),
             halted: None,
@@ -392,9 +412,9 @@ impl Follower {
         let Some(own_term) = crate::log_store::batch_term(&own.batch) else {
             return;
         };
-        let mut plan = FetchPlan::new(None, &self.members, self.cfg.max_fetch_attempts);
+        let mut plan = self.plan(None);
         while let Some(p) = plan.next_peer() {
-            let Ok(Some(body)) = net.fetch(FetchKind::Record, seq, p).await else {
+            let Some(body) = self.fetch(net, FetchKind::Record, seq, p).await else {
                 continue;
             };
             let Ok(theirs) = decode_record(&body) else {
@@ -406,7 +426,7 @@ impl Follower {
             let Some(term) = crate::log_store::batch_term(&theirs.batch) else {
                 continue;
             };
-            let Ok(Some(file)) = net.fetch(FetchKind::Cert, seq, p).await else {
+            let Some(file) = self.fetch(net, FetchKind::Cert, seq, p).await else {
                 continue;
             };
             let Ok(cert) = decode_cert(&file, seq) else {
@@ -551,6 +571,69 @@ impl Follower {
         }
     }
 
+    /// The loop says whether this node is the producing leader (it then never probes for an
+    /// unannounced next seq).
+    pub fn set_leading(&mut self, leading: bool) {
+        self.leading = leading;
+    }
+
+    fn reachable(&self, p: &PeerId, now: Instant) -> bool {
+        self.unreachable
+            .get(p)
+            .is_none_or(|(until, _)| now >= *until)
+    }
+
+    /// A fetch plan over the peers not in backoff: `announcer` first.
+    fn plan(&self, announcer: Option<PeerId>) -> FetchPlan<PeerId> {
+        let now = Instant::now();
+        let peers: Vec<PeerId> = self
+            .members
+            .iter()
+            .filter(|p| self.reachable(p, now))
+            .copied()
+            .collect();
+        FetchPlan::new(
+            announcer.filter(|p| self.reachable(p, now)),
+            &peers,
+            self.cfg.max_fetch_attempts,
+        )
+    }
+
+    /// One fetch, with the peer's backoff kept: a failure (timeout, dropped) puts it in backoff, any
+    /// answer (a body or "none") clears it.
+    async fn fetch(
+        &mut self,
+        net: &dyn Net,
+        kind: FetchKind,
+        seq: u64,
+        p: PeerId,
+    ) -> Option<Vec<u8>> {
+        match net.fetch(kind, seq, p).await {
+            Ok(body) => {
+                self.unreachable.remove(&p);
+                body
+            }
+            Err(_) => {
+                let next = match self.unreachable.get(&p) {
+                    Some((_, d)) => d.saturating_mul(2).min(self.cfg.peer_backoff_max),
+                    None => self.cfg.peer_backoff,
+                };
+                self.unreachable.insert(p, (Instant::now() + next, next));
+                None
+            }
+        }
+    }
+
+    /// The peers in backoff now (status, tests).
+    pub fn unreachable_peers(&self) -> Vec<PeerId> {
+        let now = Instant::now();
+        self.unreachable
+            .iter()
+            .filter(|(_, (u, _))| now < *u)
+            .map(|(p, _)| *p)
+            .collect()
+    }
+
     fn announcer(&self, seq: u64) -> Option<PeerId> {
         self.announced.get(&seq).map(|(_, p)| *p)
     }
@@ -582,13 +665,9 @@ impl Follower {
         if let Some(c) = self.pending_certs.get(&seq) {
             return Some(c.clone());
         }
-        let mut plan = FetchPlan::new(
-            self.announcer(seq),
-            &self.members,
-            self.cfg.max_fetch_attempts,
-        );
+        let mut plan = self.plan(self.announcer(seq));
         while let Some(p) = plan.next_peer() {
-            let Ok(Some(file)) = net.fetch(FetchKind::Cert, seq, p).await else {
+            let Some(file) = self.fetch(net, FetchKind::Cert, seq, p).await else {
                 continue;
             };
             let Ok(cert) = decode_cert(&file, seq) else {
@@ -608,9 +687,9 @@ impl Follower {
     /// The head moved past the store (a crash between apply and store): fetch the head's record from a
     /// peer and store it, so the store stays contiguous and this node can serve it.
     async fn repair_tail(&mut self, net: &dyn Net, head: &Head) -> bool {
-        let mut plan = FetchPlan::new(None, &self.members, self.cfg.max_fetch_attempts);
+        let mut plan = self.plan(None);
         while let Some(p) = plan.next_peer() {
-            let Ok(Some(body)) = net.fetch(FetchKind::Record, head.seq, p).await else {
+            let Some(body) = self.fetch(net, FetchKind::Record, head.seq, p).await else {
                 continue;
             };
             let Ok(r) = decode_record(&body) else {
@@ -725,17 +804,26 @@ impl Follower {
             return Step::Wait("seq exhausted");
         };
 
-        let mut plan = FetchPlan::new(
-            self.announcer(n),
-            &self.members,
-            self.cfg.max_fetch_attempts,
-        );
+        // Ask for n only if a member announced it; else at most every `idle_probe` (an announcement
+        // can be lost), and never on the producing leader. Asking every round costs a full transport
+        // timeout per round when a member is down, and the loop is one task (the producer waits).
+        if self.max_announced.is_none_or(|m| m < n) {
+            if self.leading
+                || self
+                    .last_probe
+                    .is_some_and(|t| now.saturating_duration_since(t) < self.cfg.idle_probe)
+            {
+                return Step::Idle;
+            }
+            self.last_probe = Some(now);
+        }
+        let mut plan = self.plan(self.announcer(n));
         let mut any_copy = false;
         let mut only_bad_sig = true;
         let mut last_code = 0i64;
         let mut cert: Option<Cert> = self.pending_certs.get(&n).cloned();
         while let Some(p) = plan.next_peer() {
-            let Ok(Some(body)) = net.fetch(FetchKind::Record, n, p).await else {
+            let Some(body) = self.fetch(net, FetchKind::Record, n, p).await else {
                 continue;
             };
             any_copy = true;
@@ -760,7 +848,11 @@ impl Follower {
                 }
             }
             match outcome {
-                Ok(applied) => return self.finish_applied(enclave, net, rec, applied).await,
+                Ok(applied) => {
+                    // catching up: the next seq is asked for at once, announced or not
+                    self.last_probe = None;
+                    return self.finish_applied(enclave, net, rec, applied).await;
+                }
                 Err(LogError::Enclave(o)) => match o {
                     LogOutcome::Ok | LogOutcome::AlreadyApplied => {
                         return Step::Wait("the head moved")
@@ -1010,6 +1102,8 @@ mod tests {
         fetches: Mutex<Vec<(FetchKind, u64, PeerId)>>,
         published: Mutex<Vec<(LogGossip, bool)>>,
         dir: PathBuf,
+        /// Peers whose every fetch fails (a transport timeout).
+        down: HashSet<PeerId>,
     }
 
     impl FakeNet {
@@ -1019,7 +1113,20 @@ mod tests {
                 fetches: Mutex::new(vec![]),
                 published: Mutex::new(vec![]),
                 dir: dir.into(),
+                down: HashSet::new(),
             }
+        }
+        fn down(mut self, p: PeerId) -> Self {
+            self.down.insert(p);
+            self
+        }
+        fn fetches_to(&self, p: PeerId) -> usize {
+            self.fetches
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(_, _, q)| *q == p)
+                .count()
         }
         fn serve(mut self, kind: FetchKind, seq: u64, p: PeerId, body: Vec<u8>) -> Self {
             self.serves.insert((kind, seq, p), body);
@@ -1045,6 +1152,9 @@ mod tests {
             peer: PeerId,
         ) -> anyhow::Result<Option<Vec<u8>>> {
             self.fetches.lock().unwrap().push((kind, seq, peer));
+            if self.down.contains(&peer) {
+                anyhow::bail!("fetch timed out");
+            }
             Ok(self.serves.get(&(kind, seq, peer)).cloned())
         }
         async fn publish(&self, out: Outgoing) {
@@ -1211,7 +1321,11 @@ mod tests {
 
     #[tokio::test]
     async fn bad_sig_from_every_peer_is_bounded_and_raises_the_non_member_alarm_once() {
-        let mut s = setup(FollowerCfg::default());
+        // probing every step (no announcement in this test): the probe gate has its own tests
+        let mut s = setup(FollowerCfg {
+            idle_probe: Duration::ZERO,
+            ..FollowerCfg::default()
+        });
         let (a, b) = (s.peers[0], s.peers[1]);
         let net = FakeNet::new(dir(&s))
             .serve(FetchKind::Record, 1, a, file(1))
@@ -1282,6 +1396,7 @@ mod tests {
     async fn stale_without_a_certificate_waits_and_alarms_only_after_the_bound() {
         let cfg = FollowerCfg {
             stale_alarm_after: Duration::from_secs(30),
+            idle_probe: Duration::ZERO,
             ..FollowerCfg::default()
         };
         let mut s = setup(cfg);
@@ -2097,5 +2212,79 @@ mod tests {
             Some(3),
             "9 is outside the window, 2 is lower"
         );
+    }
+
+    /// The node loop is one task: a step must not ask the peers for an unannounced seq every round.
+    #[tokio::test]
+    async fn an_unannounced_next_seq_is_probed_at_most_every_idle_probe_and_never_by_the_leader() {
+        let mut s = setup(FollowerCfg::default());
+        let a = s.peers[0];
+        let net = FakeNet::new(dir(&s));
+        let e = FakeEnclave::new(Box::new(|_, _| Ok(vec![])));
+        let t0 = Instant::now();
+        assert_eq!(s.f.step(&e, &net, t0).await, Step::Idle);
+        let first = net.fetches_to(a);
+        assert_eq!(first, 1, "the first step probes");
+        assert_eq!(
+            s.f.step(&e, &net, t0 + Duration::from_secs(1)).await,
+            Step::Idle
+        );
+        assert_eq!(net.fetches_to(a), first, "within idle_probe: no fetch");
+        assert_eq!(
+            s.f.step(&e, &net, t0 + Duration::from_secs(5)).await,
+            Step::Idle
+        );
+        assert_eq!(
+            net.fetches_to(a),
+            first + 1,
+            "after idle_probe: probed again"
+        );
+        s.f.set_leading(true);
+        assert_eq!(
+            s.f.step(&e, &net, t0 + Duration::from_secs(60)).await,
+            Step::Idle
+        );
+        assert_eq!(
+            net.fetches_to(a),
+            first + 1,
+            "the producing leader never probes"
+        );
+        // an announcement of the next seq is fetched at once, leader or not
+        s.f.on_inbound(
+            &e,
+            LogInbound {
+                author: a,
+                msg: announce(1),
+            },
+        )
+        .await;
+        s.f.step(&e, &net, t0 + Duration::from_secs(61)).await;
+        assert_eq!(net.fetches_to(a), first + 2, "announced: fetched");
+    }
+
+    #[tokio::test]
+    async fn a_peer_that_timed_out_is_skipped_until_its_backoff_ends() {
+        let mut s = setup(FollowerCfg {
+            idle_probe: Duration::ZERO,
+            peer_backoff: Duration::from_millis(300),
+            ..FollowerCfg::default()
+        });
+        let (a, b) = (s.peers[0], s.peers[1]);
+        let net = FakeNet::new(dir(&s)).down(a);
+        let e = FakeEnclave::new(Box::new(|_, _| Ok(vec![])));
+        let now = Instant::now();
+        s.f.step(&e, &net, now).await;
+        assert_eq!((net.fetches_to(a), net.fetches_to(b)), (1, 1));
+        assert_eq!(s.f.unreachable_peers(), vec![a]);
+        s.f.step(&e, &net, now).await;
+        s.f.step(&e, &net, now).await;
+        assert_eq!(net.fetches_to(a), 1, "in backoff: not asked");
+        assert_eq!(net.fetches_to(b), 3, "the reachable peer still is");
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        s.f.step(&e, &net, now).await;
+        assert_eq!(net.fetches_to(a), 2, "backoff over: asked again");
+        // the second failure doubles the backoff
+        let (_, d) = s.f.unreachable[&a];
+        assert_eq!(d, Duration::from_millis(600));
     }
 }

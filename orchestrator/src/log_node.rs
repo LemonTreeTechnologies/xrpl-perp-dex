@@ -1057,6 +1057,7 @@ pub async fn run_follower(
                     p.health.record(&mut f, Some(&w), None, views.hold());
                     continue;
                 }
+                f.set_leading(link.as_ref().is_some_and(|l| l.leadership.borrow().producing));
                 loop {
                     let step = f.step(p.enclave, p.net, Instant::now()).await;
                     if let Step::Applied { seq } = step {
