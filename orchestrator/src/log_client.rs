@@ -213,6 +213,15 @@ pub const BOOK_USER_ID_LEN: usize = 36;
 /// One book record: order_id 8 | user_id 36 | side kind tif reduce_only 4 | target 4 | 4 × i64.
 pub const BOOK_REC_LEN: usize = 8 + BOOK_USER_ID_LEN + 4 + 4 + 32;
 
+/// An account id safe to put in a query string as is.
+pub fn plain_account_id(user: &str) -> bool {
+    !user.is_empty()
+        && user.len() <= BOOK_USER_ID_LEN
+        && user
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
 /// Decode a page of book records. Strict: the length must be exactly `n` whole records, and a user id
 /// must be printable ASCII up to its first NUL, with only zeros after it.
 pub fn decode_book_page(page: &[u8], n: u32) -> Result<Vec<BookOrder>> {
@@ -478,11 +487,7 @@ impl LogClient {
         user: &str,
         position_id: u32,
     ) -> Result<Option<i64>, LogError> {
-        if user.is_empty()
-            || !user
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-        {
+        if !plain_account_id(user) {
             return Err(LogError::Http {
                 status: 400,
                 body: "user id is not a plain account id".into(),
@@ -505,6 +510,24 @@ impl LogClient {
             }
             Ok(None)
         })
+    }
+
+    /// 10d-1d R1: `user`'s balance and positions from the enclave (`/perp/balance` `data`), or `None`
+    /// when the enclave has none for it (the route answers 500 without a code for an unknown account).
+    pub async fn balance(&self, user: &str) -> Result<Option<Value>, LogError> {
+        if !plain_account_id(user) {
+            return Err(LogError::Http {
+                status: 400,
+                body: "user id is not a plain account id".into(),
+            });
+        }
+        match self.get(&format!("/perp/balance?user_id={user}")).await {
+            Ok(v) => Self::shape(v, |v| {
+                v.get("data").cloned().context("missing data").map(Some)
+            }),
+            Err(LogError::Http { status: 500, .. }) => Ok(None),
+            Err(e) => Err(e),
+        }
     }
 
     pub async fn book(&self, offset: u32, limit: u32) -> Result<BookPage, LogError> {
@@ -1141,5 +1164,41 @@ mod tests {
     #[test]
     fn non_loopback_url_is_refused() {
         assert!(LogClient::new("https://10.0.0.5:9088/v1").is_err());
+    }
+
+    /// 10d-1d R1: the enclave's balance answer, an unknown account (500 without a code), and an id that
+    /// is never put into the query.
+    #[tokio::test]
+    async fn balance_reads_data_and_an_unknown_account_is_none() {
+        let app = Router::new().route(
+            "/v1/perp/balance",
+            get(
+                |axum::extract::Query(q): axum::extract::Query<
+                    std::collections::HashMap<String, String>,
+                >| async move {
+                    if q.get("user_id").map(String::as_str) == Some("rAlice") {
+                        (
+                            axum::http::StatusCode::OK,
+                            Json(json!({"status":"success","data":{"margin":"1.00000000"}})),
+                        )
+                    } else {
+                        (
+                            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                            Json(json!({"status":"error","message":"Failed to get balance"})),
+                        )
+                    }
+                },
+            ),
+        );
+        let c = LogClient::new(&serve(app).await).unwrap();
+        assert_eq!(
+            c.balance("rAlice").await.unwrap(),
+            Some(json!({"margin":"1.00000000"}))
+        );
+        assert_eq!(c.balance("rNobody").await.unwrap(), None);
+        assert!(matches!(
+            c.balance("rA&x=1").await,
+            Err(LogError::Http { status: 400, .. })
+        ));
     }
 }

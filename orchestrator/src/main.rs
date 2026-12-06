@@ -3009,6 +3009,8 @@ async fn main() -> Result<()> {
                         wall_ripple_secs,
                         reply_timeout: Duration::from_secs(15),
                         store_dir: dir.clone(),
+                        reads: Arc::new(log_client.clone()),
+                        health: log_health.clone(),
                     })
                     .is_err()
                 {

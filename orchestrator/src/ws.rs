@@ -213,7 +213,12 @@ pub async fn ws_handler(
     // Reject the upgrade on validators so nginx routes the WS to the
     // sequencer (cluster read-consistency, task #113 — mirrors the read
     // guard in api::require_sequencer_read).
-    if !state.is_sequencer.load(Ordering::Relaxed) {
+    // In replicated-log mode every member serves /ws: the legacy engine is off, so the stream carries
+    // only public data and the `log` channel, which is about the answering node itself (10d-1d F3).
+    if !serves_ws(
+        &state.log_health,
+        state.is_sequencer.load(Ordering::Relaxed),
+    ) {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             "this node is not the sequencer",
@@ -221,6 +226,11 @@ pub async fn ws_handler(
             .into_response();
     }
     upgrade(ws, state.log_health.clone(), state.ws_tx.subscribe())
+}
+
+/// Whether this node takes a /ws upgrade: in replicated-log mode any member, otherwise the sequencer.
+fn serves_ws(health: &crate::log_node::LogHealth, is_sequencer: bool) -> bool {
+    health.log_mode() || is_sequencer
 }
 
 /// The stream carries trading data (book, trades, fills, order updates), so it is gated like the trading
@@ -353,6 +363,15 @@ mod tests {
 
     fn set(channels: &[&str]) -> HashSet<String> {
         channels.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn in_log_mode_every_member_serves_ws_otherwise_only_the_sequencer() {
+        use crate::log_node::LogHealth;
+        assert!(serves_ws(&LogHealth::new("follow"), false));
+        assert!(!serves_ws(&LogHealth::new("legacy"), false));
+        assert!(!serves_ws(&LogHealth::new("starting"), false));
+        assert!(serves_ws(&LogHealth::new("legacy"), true));
     }
 
     #[test]

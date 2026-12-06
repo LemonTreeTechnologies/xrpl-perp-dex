@@ -62,10 +62,32 @@ Subscribe with `{"action":"subscribe","channels":["log"]}` on `/ws`. The answeri
 `/ws` has no authentication: anyone can subscribe to any channel. So in this mode the per-account
 `user:<address>` channels are **not served**: they would show one account's activity to anyone.
 
+## Reads
+
+Served by a member that is **not** the current leader, from its own enclave:
+
+| Route | `data` |
+|---|---|
+| `GET /v1/account/balance?user_id=A` | the account's balance and positions, as the enclave reports them (`404` if the enclave has no such account) |
+| `GET /v1/orders?user_id=A` | `{"orders":[…]}`: the account's live orders (`order_id`, `side`, `kind`, `tif`, `reduce_only`, `target_position_id`, `limit`, `size`, `filled`, `leverage`) |
+| `GET /v1/markets/{m}/orderbook?levels=N` | `{"bids":[[price,size]…],"asks":[…]}`: remaining size per price, best first, `N` levels per side (default 20, at most 100) |
+
+Every answer is `{"status":"success","data":…,"seq":S,"final_seq":F}`: `S` is the batch the enclave
+had applied when it was read, `F` the answering node's `final_seq`. If `S` > `F`, what you read
+includes batches that are not final yet.
+
+`503` when the node is the leader (a read there could see a batch being built), when it has stopped,
+or when it is more than 2 batches behind the highest batch it has seen announced: ask another member.
+`400` for a missing or malformed `user_id`, or a parameter given twice.
+
+These reads need no login: **anyone who knows an account id can read its balance, positions and
+orders**.
+
 ## Other routes
 
-In this mode, the other trading routes (`/v1/account/*`, `/v1/positions/*`, `/v1/markets/{m}/*`,
-`/v1/withdraw`, `/v1/deposit-binding`, `GET/DELETE /v1/orders`) answer `503`.
+In this mode, the other trading routes (`POST /v1/positions/*`, `/v1/account/trades`,
+`/v1/account/funding`, `/v1/markets/{m}/ticker|trades|funding`, `/v1/withdraw`,
+`/v1/deposit-binding`, `DELETE /v1/orders`) answer `503`.
 `/v1/system/status` keeps working.
 
 ## The order body

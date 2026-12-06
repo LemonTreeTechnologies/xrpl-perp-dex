@@ -171,6 +171,8 @@ pub struct Follower {
     own_shares: BTreeMap<u64, (Outgoing, Option<Instant>)>,
     /// 10d-1d F4: the counter of this node's share requests.
     share_requests: u64,
+    /// 10d-1d R3: the highest seq a member announced (within the window).
+    max_announced: Option<u64>,
     raised: HashSet<Alarm>,
     alarms: Vec<Alarm>,
     halted: Option<i64>,
@@ -193,6 +195,7 @@ impl Follower {
             orphaned: None,
             own_shares: BTreeMap::new(),
             share_requests: 0,
+            max_announced: None,
             raised: HashSet::new(),
             alarms: Vec::new(),
             halted: None,
@@ -345,6 +348,12 @@ impl Follower {
         self.halted
     }
 
+    /// 10d-1d R3: the highest seq the cluster is known to have: a member's announcement (within the
+    /// window) or this node's own store.
+    pub fn max_seen_seq(&self) -> Option<u64> {
+        self.max_announced.max(self.store.last_seq())
+    }
+
     /// 10d-1d O-b: the seq and term of this node's batch the cluster replaced, once detected.
     pub fn orphaned(&self) -> Option<(u64, u64)> {
         self.orphaned
@@ -467,6 +476,9 @@ impl Follower {
     pub async fn on_inbound(&mut self, enclave: &dyn Enclave, m: LogInbound) {
         match m.msg {
             Parsed::Announce(a) => {
+                if self.in_window(a.seq) && Some(a.seq) > self.max_announced {
+                    self.max_announced = Some(a.seq);
+                }
                 if self.in_window(a.seq) && a.seq > self.anchor() {
                     self.announced.insert(a.seq, (a, m.author));
                 }
@@ -2045,6 +2057,34 @@ mod tests {
         assert!(
             s.f.share_to_resend(2, t0).is_none(),
             "nothing it did not sign"
+        );
+    }
+
+    /// 10d-1d R3: the highest seq a member announced, within the window; this node's own store counts.
+    #[tokio::test]
+    async fn max_seen_seq_is_the_highest_announcement_in_the_window() {
+        let cfg = FollowerCfg {
+            window: 8,
+            ..FollowerCfg::default()
+        };
+        let mut s = setup(cfg);
+        let a = s.peers[0];
+        let e = FakeEnclave::ok();
+        assert_eq!(s.f.max_seen_seq(), None);
+        for q in [3, 9, 2] {
+            s.f.on_inbound(
+                &e,
+                LogInbound {
+                    author: a,
+                    msg: announce(q),
+                },
+            )
+            .await;
+        }
+        assert_eq!(
+            s.f.max_seen_seq(),
+            Some(3),
+            "9 is outside the window, 2 is lower"
         );
     }
 }

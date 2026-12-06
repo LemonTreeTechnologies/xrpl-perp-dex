@@ -336,6 +336,9 @@ pub struct LogStatus {
     pub last_step: String,
     /// The leader must hold its next commit: member views disagree with no majority (C1).
     pub view_hold: bool,
+    /// 10d-1d R3: the highest seq the cluster is known to have (a member's announcement or this
+    /// node's store); reads lag it by at most K.
+    pub max_seen_seq: Option<u64>,
     /// The last seq every member reported the same view for.
     pub view_agreed_seq: Option<u64>,
     /// This node's XRPL sync gate.
@@ -455,6 +458,7 @@ impl LogHealth {
             }
             s.stored_seq = f.store().last_seq();
             s.final_seq = f.final_seq();
+            s.max_seen_seq = f.max_seen_seq();
             s.orphaned_seq = f.orphaned().map(|(q, _)| q);
             s.orphaned_term = f.orphaned().map(|(_, t)| t);
             s.halted = f.halted();

@@ -11,6 +11,10 @@
 //!   - answers 503 on every other trading route (D7: the legacy order paths are unreachable; reads come
 //!     in 10d-1d);
 //!   - serves `GET /v1/log/batch/{seq}` from this node's store (10d-1d F2: is a batch final here);
+//!   - serves the reads (10d-1d R1-R3) from this node's enclave: `GET /v1/markets/{m}/orderbook`,
+//!     `GET /v1/orders?user_id=`, `GET /v1/account/balance?user_id=`, each with the enclave seq it was
+//!     read at and this node's final seq; 503 on a halted node, on the producing leader (a read there
+//!     could see a batch still being built), and on a node more than `READ_MAX_LAG` batches behind;
 //!   - lets everything else through (status, markets list, attestation, ...).
 //!
 //! Before the log is set up (legacy mode) it lets everything through.
@@ -26,6 +30,7 @@ use serde::Deserialize;
 use serde_json::json;
 use tokio::sync::{mpsc, oneshot, watch};
 
+use crate::log_client::{BookOrder, LogError};
 use crate::log_entry::{Cancel, OrderAuth, Place};
 use crate::log_node::Leadership;
 use crate::log_producer::{Pending, Reply, Req};
@@ -40,7 +45,37 @@ pub struct LogApi {
     pub reply_timeout: Duration,
     /// This node's log store directory (F2 answers from the files in it).
     pub store_dir: std::path::PathBuf,
+    /// R1: the enclave the reads are served from.
+    pub reads: Arc<dyn LogReads>,
+    /// R2/R3: this node's log status (halted, final seq, the highest seq seen).
+    pub health: Arc<crate::log_node::LogHealth>,
 }
+
+/// 10d-1d R1: what the reads take from this node's enclave.
+#[async_trait::async_trait]
+pub trait LogReads: Send + Sync {
+    async fn head_seq(&self) -> Result<u64, LogError>;
+    async fn book(&self) -> Result<Vec<BookOrder>, LogError>;
+    /// `None`: the enclave has no account by that id.
+    async fn balance(&self, user: &str) -> Result<Option<serde_json::Value>, LogError>;
+}
+
+#[async_trait::async_trait]
+impl LogReads for crate::log_client::LogClient {
+    async fn head_seq(&self) -> Result<u64, LogError> {
+        Ok(self.head().await?.seq)
+    }
+    async fn book(&self) -> Result<Vec<BookOrder>, LogError> {
+        Ok(self.book_all().await?.orders)
+    }
+    async fn balance(&self, user: &str) -> Result<Option<serde_json::Value>, LogError> {
+        crate::log_client::LogClient::balance(self, user).await
+    }
+}
+
+/// R3 (K): a non-leader serves reads only while its enclave is at most this many batches behind the
+/// highest seq it has seen a member announce.
+pub const READ_MAX_LAG: u64 = 2;
 
 pub type LogApiCell = Arc<OnceLock<LogApi>>;
 
@@ -83,6 +118,19 @@ pub async fn log_mode_gate(
     if method == Method::GET {
         if let Some(seq) = path.strip_prefix("/v1/log/batch/") {
             return batch_state(&api.store_dir, seq);
+        }
+        let query = request.uri().query().unwrap_or("").to_string();
+        let read = if path == "/v1/account/balance" {
+            Some(Read::Balance)
+        } else if path == "/v1/orders" {
+            Some(Read::Orders)
+        } else if path.starts_with("/v1/markets/") && path.ends_with("/orderbook") {
+            Some(Read::Depth)
+        } else {
+            None
+        };
+        if let Some(r) = read {
+            return serve_read(api, r, &query).await;
         }
     }
     if !is_trading_path(&path) {
@@ -163,6 +211,173 @@ async fn submit(api: &LogApi, req: Req) -> Response {
             json!({"status": "error", "message": "no answer from the producer; the order may or may not be in the log"}),
         ),
     }
+}
+
+#[derive(Clone, Copy)]
+enum Read {
+    Balance,
+    Orders,
+    Depth,
+}
+
+fn unavailable(msg: &str) -> Response {
+    answer(
+        StatusCode::SERVICE_UNAVAILABLE,
+        json!({"status": "error", "message": msg}),
+    )
+}
+
+/// The value of `key` in the query string; a key given twice is an error (which one would count?).
+fn query_param<'a>(query: &'a str, key: &str) -> Result<Option<&'a str>, String> {
+    let mut vals = query
+        .split('&')
+        .filter_map(|kv| kv.split_once('='))
+        .filter(|(k, _)| *k == key)
+        .map(|(_, v)| v);
+    let first = vals.next();
+    if vals.next().is_some() {
+        return Err(format!("{key} is given more than once"));
+    }
+    Ok(first)
+}
+
+/// 10d-1d R1-R3: one read from this node's enclave, at the enclave seq it reports. The head is read
+/// before and after; a batch applied in between makes the read retry once, then 503 (the answer must
+/// name the one seq it was read at).
+async fn serve_read(api: &LogApi, r: Read, query: &str) -> Response {
+    // R2: a halted node's state is not the cluster's
+    if api.health.refuses_trading() {
+        return unavailable(
+            "this node's replicated state is not the cluster's (halted); use another node",
+        );
+    }
+    // R5 (until the enclave refuses reads inside an open batch): the producing leader does not serve
+    if api.leadership.borrow().producing {
+        return unavailable("reads are not served on the log leader; ask another member");
+    }
+    let user = match r {
+        Read::Balance | Read::Orders => match query_param(query, "user_id") {
+            Err(m) => return bad(m),
+            Ok(Some(u)) if crate::log_client::plain_account_id(u) => Some(u.to_string()),
+            _ => return bad("user_id: a plain account id is required"),
+        },
+        Read::Depth => None,
+    };
+    let levels = match query_param(query, "levels") {
+        Err(m) => return bad(m),
+        Ok(None) => 20,
+        Ok(Some(v)) => match v.parse::<usize>() {
+            Ok(n) => n.min(100),
+            Err(_) => return bad("levels must be an unsigned integer"),
+        },
+    };
+    for _ in 0..2 {
+        let Ok(before) = api.reads.head_seq().await else {
+            return unavailable("the enclave did not answer");
+        };
+        // R3: not too far behind what the members have announced
+        let seen = api.health.snapshot().max_seen_seq.unwrap_or(0);
+        if before.saturating_add(READ_MAX_LAG) < seen {
+            return unavailable("this node is behind the cluster; ask another member");
+        }
+        let data = match r {
+            Read::Balance => match api.reads.balance(user.as_deref().unwrap_or("")).await {
+                Ok(Some(v)) => Ok(v),
+                Ok(None) => Err(answer(
+                    StatusCode::NOT_FOUND,
+                    json!({"status": "error", "message": "no account by this id"}),
+                )),
+                Err(_) => Err(unavailable("the enclave did not answer")),
+            },
+            Read::Orders | Read::Depth => match api.reads.book().await {
+                Ok(book) => match r {
+                    Read::Orders => Ok(orders_json(&book, user.as_deref().unwrap_or(""))),
+                    _ => depth_json(&book, levels).map_err(|m| unavailable(&m)),
+                },
+                Err(_) => Err(unavailable("the enclave did not answer")),
+            },
+        };
+        let Ok(after) = api.reads.head_seq().await else {
+            return unavailable("the enclave did not answer");
+        };
+        if after != before {
+            continue;
+        }
+        return match data {
+            Ok(v) => answer(
+                StatusCode::OK,
+                json!({
+                    "status": "success",
+                    "data": v,
+                    "seq": before,
+                    "final_seq": api.health.snapshot().final_seq,
+                }),
+            ),
+            Err(resp) => resp,
+        };
+    }
+    unavailable("the log moved during the read; retry")
+}
+
+fn fp8_str(v: i64) -> String {
+    let sign = if v < 0 { "-" } else { "" };
+    let a = v.unsigned_abs();
+    format!("{sign}{}.{:08}", a / 100_000_000, a % 100_000_000)
+}
+
+/// R1: one account's live orders from the enclave book.
+fn orders_json(book: &[BookOrder], user: &str) -> serde_json::Value {
+    let rows: Vec<_> = book
+        .iter()
+        .filter(|o| o.user_id == user)
+        .map(|o| {
+            json!({
+                "order_id": o.order_id,
+                "side": o.side,
+                "kind": o.kind,
+                "tif": o.tif,
+                "reduce_only": o.reduce_only,
+                "target_position_id": o.target_position_id,
+                "limit": fp8_str(o.limit),
+                "size": fp8_str(o.size),
+                "filled": fp8_str(o.filled),
+                "leverage": fp8_str(o.leverage),
+            })
+        })
+        .collect();
+    json!({ "orders": rows })
+}
+
+/// R1: book depth, price levels of the remaining size: bids (side 1, long) high to low, asks (side 2,
+/// short) low to high, `levels` per side.
+fn depth_json(book: &[BookOrder], levels: usize) -> Result<serde_json::Value, String> {
+    use std::collections::BTreeMap;
+    let mut bids: BTreeMap<i64, i64> = BTreeMap::new();
+    let mut asks: BTreeMap<i64, i64> = BTreeMap::new();
+    for o in book {
+        let rest = o
+            .size
+            .checked_sub(o.filled)
+            .filter(|r| *r >= 0)
+            .ok_or_else(|| format!("order {} has filled above its size", o.order_id))?;
+        if rest == 0 {
+            continue;
+        }
+        let side = match o.side {
+            1 => &mut bids,
+            2 => &mut asks,
+            s => return Err(format!("order {} has side {s}", o.order_id)),
+        };
+        let lvl = side.entry(o.limit).or_insert(0);
+        *lvl = lvl
+            .checked_add(rest)
+            .ok_or_else(|| format!("level {} overflows", o.limit))?;
+    }
+    let row = |(p, s): (&i64, &i64)| [fp8_str(*p), fp8_str(*s)];
+    Ok(json!({
+        "bids": bids.iter().rev().take(levels).map(row).collect::<Vec<_>>(),
+        "asks": asks.iter().take(levels).map(row).collect::<Vec<_>>(),
+    }))
 }
 
 /// 10d-1d F2: what this node holds at `seq`. "final": the record and a certificate (verified in the
@@ -384,6 +599,8 @@ mod tests {
                 wall_ripple_secs: || NOW,
                 reply_timeout: Duration::from_secs(2),
                 store_dir: store_dir.into(),
+                reads: Arc::new(FakeReads::default()),
+                health: Arc::new(crate::log_node::LogHealth::new("follow")),
             });
         }
         let seen = Arc::new(std::sync::Mutex::new(vec![]));
@@ -618,5 +835,178 @@ mod tests {
         let v: serde_json::Value =
             serde_json::from_str(&call(&r, "GET", "/v1/log/batch/2", json!({})).await.1).unwrap();
         assert_eq!(v["state"], "stored");
+    }
+
+    /// R1: the enclave as the reads see it. `heads` are the successive head seqs (the last repeats).
+    #[derive(Default)]
+    struct FakeReads {
+        heads: std::sync::Mutex<std::collections::VecDeque<u64>>,
+        book: Vec<BookOrder>,
+        balances: std::collections::HashMap<String, serde_json::Value>,
+    }
+
+    #[async_trait::async_trait]
+    impl LogReads for FakeReads {
+        async fn head_seq(&self) -> Result<u64, LogError> {
+            let mut h = self.heads.lock().unwrap();
+            let v = *h.front().unwrap_or(&0);
+            if h.len() > 1 {
+                h.pop_front();
+            }
+            Ok(v)
+        }
+        async fn book(&self) -> Result<Vec<BookOrder>, LogError> {
+            Ok(self.book.clone())
+        }
+        async fn balance(&self, user: &str) -> Result<Option<serde_json::Value>, LogError> {
+            Ok(self.balances.get(user).cloned())
+        }
+    }
+
+    fn bo(order_id: u64, user: &str, side: u8, limit: i64, size: i64, filled: i64) -> BookOrder {
+        BookOrder {
+            order_id,
+            user_id: user.into(),
+            side,
+            kind: 1,
+            tif: 1,
+            reduce_only: 0,
+            target_position_id: 0,
+            limit,
+            size,
+            filled,
+            leverage: 5_0000_0000,
+        }
+    }
+
+    const E8: i64 = 1_0000_0000;
+
+    /// A follower (or the leader) whose enclave is at `heads`, having seen `max_seen` announced.
+    fn read_app(
+        producing: bool,
+        heads: &[u64],
+        max_seen: Option<u64>,
+    ) -> (Router, Arc<crate::log_node::LogHealth>) {
+        let cell: LogApiCell = Arc::new(OnceLock::new());
+        let (tx, _rx) = mpsc::channel::<Pending>(8);
+        let (lt, lr) = watch::channel(Leadership {
+            term: 1,
+            producing,
+            leader: None,
+        });
+        std::mem::forget(lt);
+        let health = Arc::new(crate::log_node::LogHealth::new("follow"));
+        health.update(|s| {
+            s.max_seen_seq = max_seen;
+            s.final_seq = Some(3);
+        });
+        let reads = FakeReads {
+            heads: std::sync::Mutex::new(heads.iter().copied().collect()),
+            book: vec![
+                bo(1, "rAlice", 1, 2 * E8, 10 * E8, 4 * E8),
+                bo(2, "rBob", 1, 2 * E8, 3 * E8, 0),
+                bo(3, "rBob", 1, 3 * E8, E8, 0),
+                bo(4, "rAlice", 2, 5 * E8, 2 * E8, 0),
+                bo(5, "rBob", 2, 4 * E8, E8, E8),
+            ],
+            balances: [("rAlice".to_string(), json!({"margin": "7.00000000"}))].into(),
+        };
+        let _ = cell.set(LogApi {
+            queue: tx,
+            leadership: lr,
+            wall_ripple_secs: || NOW,
+            reply_timeout: Duration::from_secs(2),
+            store_dir: "/nonexistent/log-store".into(),
+            reads: Arc::new(reads),
+            health: health.clone(),
+        });
+        let r = Router::new()
+            .route("/v1/account/balance", get(|| async { "legacy" }))
+            .layer(axum::middleware::from_fn_with_state(cell, log_mode_gate));
+        (r, health)
+    }
+
+    async fn get_json(r: &Router, uri: &str) -> (StatusCode, serde_json::Value) {
+        let (st, b) = call(r, "GET", uri, json!({})).await;
+        (st, serde_json::from_str(&b).unwrap_or(json!(b)))
+    }
+
+    #[tokio::test]
+    async fn a_follower_reads_from_its_enclave_and_names_the_seq_and_its_final_seq() {
+        let (r, _) = read_app(false, &[5], Some(6));
+        let (st, v) = get_json(&r, "/v1/account/balance?user_id=rAlice").await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        assert_eq!(
+            v,
+            json!({"status": "success", "data": {"margin": "7.00000000"}, "seq": 5, "final_seq": 3})
+        );
+        let (st, _) = get_json(&r, "/v1/account/balance?user_id=rNobody").await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+        for bad_id in ["", "r%20x", "rAlice&user_id=rBob", &"r".repeat(37)] {
+            let (st, _) = get_json(&r, &format!("/v1/account/balance?user_id={bad_id}")).await;
+            assert_eq!(st, StatusCode::BAD_REQUEST, "{bad_id:?}");
+        }
+        let (st, v) = get_json(&r, "/v1/orders?user_id=rAlice").await;
+        assert_eq!(st, StatusCode::OK);
+        let ids: Vec<u64> = v["data"]["orders"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|o| o["order_id"].as_u64().unwrap())
+            .collect();
+        assert_eq!(ids, vec![1, 4], "only this account's orders");
+        assert_eq!(v["data"]["orders"][0]["filled"], "4.00000000");
+        assert_eq!(v["seq"], 5);
+    }
+
+    #[tokio::test]
+    async fn depth_sums_the_remaining_size_per_price_best_first() {
+        let (r, _) = read_app(false, &[5], None);
+        let (st, v) = get_json(&r, "/v1/markets/XRP-RLUSD-PERP/orderbook").await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        assert_eq!(
+            v["data"],
+            json!({
+                // 2.0: 10-4 + 3 = 9; 3.0: 1; best bid first
+                "bids": [["3.00000000", "1.00000000"], ["2.00000000", "9.00000000"]],
+                // the fully filled ask at 4.0 is gone
+                "asks": [["5.00000000", "2.00000000"]],
+            })
+        );
+        let (_, v) = get_json(&r, "/v1/markets/XRP-RLUSD-PERP/orderbook?levels=1").await;
+        assert_eq!(v["data"]["bids"], json!([["3.00000000", "1.00000000"]]));
+    }
+
+    #[tokio::test]
+    async fn reads_are_refused_on_the_leader_a_halted_node_and_a_lagging_one() {
+        let (r, _) = read_app(true, &[5], None);
+        let (st, v) = get_json(&r, "/v1/account/balance?user_id=rAlice").await;
+        assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "leader: {v}");
+
+        let (r, h) = read_app(false, &[5], None);
+        h.update(|s| s.halted = Some(crate::log_client::rc::DIVERGED));
+        let (st, _) = get_json(&r, "/v1/orders?user_id=rAlice").await;
+        assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "halted");
+
+        // K = 2: 5 serves while the cluster is seen at 7, not at 8
+        let (r, _) = read_app(false, &[5], Some(7));
+        let (st, _) = get_json(&r, "/v1/account/balance?user_id=rAlice").await;
+        assert_eq!(st, StatusCode::OK, "two behind");
+        let (r, _) = read_app(false, &[5], Some(8));
+        let (st, v) = get_json(&r, "/v1/account/balance?user_id=rAlice").await;
+        assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "three behind: {v}");
+    }
+
+    #[tokio::test]
+    async fn a_read_the_log_moved_under_is_retried_once_then_refused() {
+        // 5 → 6 during the first read, 6 = 6 on the retry: answered at 6
+        let (r, _) = read_app(false, &[5, 6, 6, 6], None);
+        let (st, v) = get_json(&r, "/v1/account/balance?user_id=rAlice").await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        assert_eq!(v["seq"], 6);
+        // it moves under both reads
+        let (r, _) = read_app(false, &[5, 6, 7, 8], None);
+        let (st, _) = get_json(&r, "/v1/account/balance?user_id=rAlice").await;
+        assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
     }
 }
