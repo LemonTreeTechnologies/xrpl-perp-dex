@@ -1153,6 +1153,19 @@ const BOOTSTRAP_TOPIC: &str = "path-a/bootstrap";
 const DKG_STEP_TOPIC: &str = "cluster/dkg-step";
 /// Replicated log: record announcements (headers only; bodies move by request-response).
 const LOG_TOPIC: &str = "log";
+
+/// The gossipsub message id: the data's hash, and on the log topics also its source (see the call site).
+fn gossipsub_message_id(
+    message: &gossipsub::Message,
+    author_bound: &[gossipsub::TopicHash],
+) -> gossipsub::MessageId {
+    let mut hasher = DefaultHasher::new();
+    if author_bound.contains(&message.topic) {
+        message.source.hash(&mut hasher);
+    }
+    message.data.hash(&mut hasher);
+    gossipsub::MessageId::from(hasher.finish().to_string())
+}
 /// Replicated log: APPLIED signature shares.
 const LOG_CERT_TOPIC: &str = "log-cert";
 
@@ -1460,11 +1473,17 @@ impl P2PNode {
             )?
             .with_behaviour(|key| {
                 // Gossipsub config
-                let message_id_fn = |message: &gossipsub::Message| {
-                    let mut hasher = DefaultHasher::new();
-                    message.data.hash(&mut hasher);
-                    gossipsub::MessageId::from(hasher.finish().to_string())
-                };
+                // Content-addressed ids dedupe a relayed message by its bytes. On the log topics the
+                // AUTHOR is part of what a message means: two members that report the same view at a
+                // seq send identical bytes, and a content id dropped the second as a duplicate of the
+                // first, so the C1 ViewBook never saw a majority and the leader held forever. Log-topic
+                // ids therefore hash (source, data); a message is still deduped per author.
+                let log_topics = [
+                    gossipsub::IdentTopic::new(cluster_topic(cluster_ns, LOG_TOPIC)).hash(),
+                    gossipsub::IdentTopic::new(cluster_topic(cluster_ns, LOG_CERT_TOPIC)).hash(),
+                ];
+                let message_id_fn =
+                    move |message: &gossipsub::Message| gossipsub_message_id(message, &log_topics);
 
                 let gossipsub_config = gossipsub::ConfigBuilder::default()
                     .heartbeat_interval(Duration::from_secs(5))
@@ -5536,6 +5555,35 @@ impl P2PNode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn identical_log_reports_from_two_members_get_two_ids_other_topics_dedupe_by_content() {
+        let log = gossipsub::IdentTopic::new(cluster_topic("ns", LOG_TOPIC)).hash();
+        let orders = gossipsub::IdentTopic::new(cluster_topic("ns", ORDERS_TOPIC)).hash();
+        let bound = [log.clone()];
+        let (a, b) = (PeerId::random(), PeerId::random());
+        let msg = |src: PeerId, topic: &gossipsub::TopicHash| gossipsub::Message {
+            source: Some(src),
+            data: b"the same view report".to_vec(),
+            sequence_number: Some(1),
+            topic: topic.clone(),
+        };
+        assert_ne!(
+            gossipsub_message_id(&msg(a, &log), &bound),
+            gossipsub_message_id(&msg(b, &log), &bound),
+            "two members' identical view reports are two messages"
+        );
+        assert_eq!(
+            gossipsub_message_id(&msg(a, &log), &bound),
+            gossipsub_message_id(&msg(a, &log), &bound),
+            "one author's report relayed twice is one message"
+        );
+        assert_eq!(
+            gossipsub_message_id(&msg(a, &orders), &bound),
+            gossipsub_message_id(&msg(b, &orders), &bound),
+            "other topics keep content dedupe"
+        );
+    }
 
     #[test]
     fn a_member_message_needs_a_member_author_and_a_member_relay() {
