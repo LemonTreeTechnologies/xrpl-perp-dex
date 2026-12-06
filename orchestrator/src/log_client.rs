@@ -40,6 +40,8 @@ pub mod rc {
     /// D11.3: two reports at the same seq and term with different chain hashes, or this node holds
     /// another batch at the target (it fences).
     pub const REJOIN_FORK: i64 = -158;
+    /// Two signer sets at one roster epoch: among the reports, or this node's set against the target.
+    pub const REJOIN_SET_FORK: i64 = -170;
     /// D11.3: this enclave restarted and has not rejoined (it may not lead, sign or certify).
     pub const AMNESIC: i64 = -159;
     /// D11.3: this node's head is ahead of its sealed state.
@@ -104,9 +106,12 @@ impl LogOutcome {
             rc::GAP | rc::NOT_YET | rc::STALE | rc::BAD_BLOB | rc::BAD_SIG => {
                 LogOutcome::Transient(code)
             }
-            rc::DIVERGED | rc::FENCED | rc::PROLOGUE_FAILED | rc::ERR_FENCED | rc::REJOIN_FORK => {
-                LogOutcome::Halted(code)
-            }
+            rc::DIVERGED
+            | rc::FENCED
+            | rc::PROLOGUE_FAILED
+            | rc::ERR_FENCED
+            | rc::REJOIN_FORK
+            | rc::REJOIN_SET_FORK => LogOutcome::Halted(code),
             rc::OFF => LogOutcome::Off,
             rc::NOT_RUN => LogOutcome::NotRun,
             other => LogOutcome::Refused(other),
@@ -965,7 +970,7 @@ mod tests {
         for c in [-60, -61, -67, -68, -70] {
             assert_eq!(LogOutcome::from_rc(c), LogOutcome::Transient(c), "code {c}");
         }
-        for c in [-62, -69, -71, -128, -158] {
+        for c in [-62, -69, -71, -128, -158, -170] {
             assert_eq!(LogOutcome::from_rc(c), LogOutcome::Halted(c), "code {c}");
         }
         assert_eq!(LogOutcome::from_rc(-134), LogOutcome::Off);
@@ -1139,7 +1144,7 @@ mod tests {
                     assert_eq!(b["challenge"], "07".repeat(32));
                     assert_eq!(b["account_id"], "rMe");
                     assert_eq!(b["session_key"], "11".repeat(32));
-                    let n = if b["challenge"] == "07".repeat(32) { 162 } else { 0 };
+                    let n = if b["challenge"] == "07".repeat(32) { 194 } else { 0 };
                     Json(json!({"status":"success","report":"ab".repeat(n)}))
                 }),
             )
@@ -1179,7 +1184,7 @@ mod tests {
         assert_eq!(ch, [7; 32]);
         assert_eq!(
             c.head_report(&ch, "rMe", &[0x11; 32]).await.unwrap(),
-            vec![0xab; 162]
+            vec![0xab; 194]
         );
         c.rejoin(&[], "rMe", &[0x11; 32]).await.unwrap();
         assert!(matches!(

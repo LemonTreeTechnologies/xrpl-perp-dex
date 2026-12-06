@@ -1132,7 +1132,10 @@ pub async fn run_follower(
                     let r = crate::log_rejoin::round(p.rejoin_enclave, p.rejoin_net, &p.peers).await;
                     el.not_amnesic = r == crate::log_rejoin::Round::NotAmnesic;
                     match rejoiner.on_round(&r, Instant::now()) {
-                        crate::log_rejoin::Event::Halt(c) if c == crate::log_client::rc::REJOIN_FORK => {
+                        crate::log_rejoin::Event::Halt(c)
+                            if c == crate::log_client::rc::REJOIN_FORK
+                                || c == crate::log_client::rc::REJOIN_SET_FORK =>
+                        {
                             f.halt_with(Alarm::RejoinFork, c)
                         }
                         crate::log_rejoin::Event::Halt(c) => f.halt_with(Alarm::Fenced, c),
