@@ -911,10 +911,11 @@ struct RunArgs {
     #[arg(long)]
     dkg_admin_listen: Option<String>,
 
-    /// Phase 2.2-C — loopback admin listener for `SignerListSet`
-    /// governance (membership change per
-    /// `docs/multi-operator-architecture.md` §8). Accepts
-    /// `POST /admin/signerlist-update`. Same loopback-only constraint
+    /// Phase 2.2-C/D — loopback admin listener for `SignerListSet`
+    /// governance. Accepts `POST /admin/signerlist-bootstrap-rotate` (the
+    /// one-time post-genesis rotation). Membership changes go through the
+    /// β flow (seal epoch → project → confirm); the earlier
+    /// `/admin/signerlist-update` route was removed. Same loopback-only constraint
     /// as `--admin-listen`. Only the operator initiating the change
     /// needs this; the others participate via the same libp2p signing
     /// relay that already serves withdrawals.
