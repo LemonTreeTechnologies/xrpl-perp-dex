@@ -370,14 +370,31 @@ impl LogStatus {
 }
 
 #[derive(Debug, Default)]
-pub struct LogHealth(Mutex<LogStatus>);
+pub struct LogHealth(
+    Mutex<LogStatus>,
+    /// 10d-1d F3: where the log's public events go (the WS `log` channel), once wired.
+    std::sync::OnceLock<tokio::sync::broadcast::Sender<crate::ws::WsEvent>>,
+);
 
 impl LogHealth {
     pub fn new(mode: &'static str) -> Self {
-        Self(Mutex::new(LogStatus {
-            mode,
-            ..LogStatus::default()
-        }))
+        Self(
+            Mutex::new(LogStatus {
+                mode,
+                ..LogStatus::default()
+            }),
+            std::sync::OnceLock::new(),
+        )
+    }
+
+    /// 10d-1d F3: send `final` and `orphaned` events here (the WS broadcast).
+    pub fn publish_events_to(&self, tx: tokio::sync::broadcast::Sender<crate::ws::WsEvent>) {
+        let _ = self.1.set(tx);
+    }
+
+    /// Whether this node runs the replicated log (no per-user WS channel then).
+    pub fn log_mode(&self) -> bool {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).mode == "follow"
     }
 
     pub fn snapshot(&self) -> LogStatus {
@@ -422,7 +439,16 @@ impl LogHealth {
     /// Record the follower's state, the step just taken (if any), the head, and drain its alarms.
     fn record(&self, f: &mut Follower, step: Option<&Step>, head: Option<&Head>, hold: bool) {
         let alarms = f.take_alarms();
+        let mut events = Vec::new();
         self.update(|s| {
+            // F3: one `final` per advance, carrying the new top; `orphaned` once
+            let fin = f.final_seq();
+            if fin.is_some() && fin > s.final_seq {
+                events.extend(fin.map(|seq| crate::ws::WsEvent::LogFinal { seq }));
+            }
+            if let (None, Some((seq, term))) = (s.orphaned_seq, f.orphaned()) {
+                events.push(crate::ws::WsEvent::LogOrphaned { seq, term });
+            }
             if let Some(h) = head {
                 s.on = h.on;
                 s.enclave_seq = h.seq;
@@ -445,6 +471,11 @@ impl LogHealth {
                 s.recent_alarms.push(format!("{a:?}"));
             }
         });
+        if let Some(tx) = self.1.get() {
+            for e in events {
+                let _ = tx.send(e);
+            }
+        }
     }
 }
 
@@ -2605,6 +2636,7 @@ mod producer_loop_tests {
     #[tokio::test]
     async fn the_next_batch_waits_for_the_last_ones_certificate_then_goes() {
         // O-a: the other members' APPLIED shares do not arrive (cut off, or dropped)
+        let (ev_tx, mut ev_rx) = tokio::sync::broadcast::channel(64);
         let r = rig_opts(
             leak(PF {
                 clock: NOW,
@@ -2615,6 +2647,7 @@ mod producer_loop_tests {
             None,
             false,
         );
+        r.health.publish_events_to(ev_tx);
         assert!(
             matches!(
                 ask(&r, place()).await,
@@ -2657,6 +2690,12 @@ mod producer_loop_tests {
         tokio::time::sleep(Duration::from_millis(200)).await; // the status is refreshed on the next tick
         let st = r.health.snapshot();
         assert_eq!(st.final_seq, Some(1), "1 is final, 2 is stored");
+        // F3: exactly one `final` event, for the advance to 1, however often the status was recorded
+        let mut evs = vec![];
+        while let Ok(e) = ev_rx.try_recv() {
+            evs.push(serde_json::to_string(&e).unwrap());
+        }
+        assert_eq!(evs, vec![r#"{"type":"final","seq":1}"#.to_string()]);
         assert_eq!(
             st.producer_waits_cert,
             Some(2),
@@ -2714,6 +2753,28 @@ mod producer_loop_tests {
             "re-sent once, however often it is asked within a period"
         );
         assert_eq!(got[0], got[1], "the same share");
+    }
+
+    #[test]
+    fn an_orphan_is_announced_once() {
+        let d = tempfile::tempdir().unwrap();
+        let mut f = Follower::new(
+            crate::log_follower::FollowerCfg::default(),
+            vec![],
+            crate::log_store::LogStore::open(d.path()).unwrap(),
+        );
+        let h = LogHealth::new("follow");
+        let (tx, mut rx) = tokio::sync::broadcast::channel(8);
+        h.publish_events_to(tx);
+        h.record(&mut f, None, None, false);
+        assert!(rx.try_recv().is_err(), "nothing to say yet");
+        f.set_orphaned((3, 7));
+        h.record(&mut f, None, None, false);
+        h.record(&mut f, None, None, false);
+        let e = serde_json::to_string(&rx.try_recv().unwrap()).unwrap();
+        assert_eq!(e, r#"{"type":"orphaned","seq":3,"term":7}"#);
+        assert!(rx.try_recv().is_err(), "once");
+        assert_eq!(h.snapshot().orphaned_seq, Some(3));
     }
 
     async fn ask(r: &Rig, req: Req) -> Reply {

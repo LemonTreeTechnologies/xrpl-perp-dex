@@ -350,6 +350,11 @@ impl Follower {
         self.orphaned
     }
 
+    #[cfg(test)]
+    pub fn set_orphaned(&mut self, o: (u64, u64)) {
+        self.orphaned = Some(o);
+    }
+
     /// 10d-1d O-b, called when the enclave refused `next` as DIVERGED: is this node's last stored batch
     /// (`next` - 1) an orphan? Only if it has no certificate here AND a peer serves a different batch at
     /// that seq whose certificate the enclave verifies at quorum: two members applied the cluster's batch,

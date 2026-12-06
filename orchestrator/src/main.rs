@@ -2052,6 +2052,8 @@ async fn main() -> Result<()> {
     let peer_count = Arc::new(std::sync::atomic::AtomicU32::new(0));
 
     let log_health = Arc::new(log_node::LogHealth::new("starting"));
+    // 10d-1d F3: the log's `final` / `orphaned` events go out on the WS `log` channel
+    log_health.publish_events_to(ws_tx.clone());
     let log_api_cell: log_api::LogApiCell = Arc::new(std::sync::OnceLock::new());
     let maintenance_mode = Arc::new(std::sync::atomic::AtomicBool::new(matches!(
         std::env::var("PERP_MAINTENANCE").ok().as_deref(),
