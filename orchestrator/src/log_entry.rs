@@ -25,12 +25,25 @@ pub const EVICT_LEN: usize = 8;
 pub const MANIFESTS_LEN: usize = 32;
 /// E1: at most this many manifests per blob (`XRPL_ANCHORED_MASTER_COUNT`).
 pub const MAX_MANIFESTS: usize = 6;
+/// E2: epoch u64 | prev_hash 32 | pinned u64 | num u32 | den u32 | blob_hash 32 (perp_log.h:47).
+pub const UNL_POLICY_LEN: usize = 88;
+/// E3: probe_tx_hash 32 | blob_hash 32 (perp_log.h:48).
+pub const BINDING_LEN: usize = 64;
+/// E4: blob_hash 32, the SPV proof (perp_log.h:49).
+pub const DEPOSIT_LEN: usize = 32;
+/// E3's side blob: the signed body is 1..=8192 bytes (perp_log.cpp parse_binding_blob).
+pub const BIND_BODY_MAX: usize = 8192;
+/// E3's side blob: the signature field is exactly 64 bytes (PERP_LOG_BIND_DATA_LEN, perp_log.h).
+pub const BIND_SIG_LEN: usize = 64;
 
 pub const TYPE_PLACE: u8 = 1;
 pub const TYPE_CANCEL: u8 = 2;
 pub const TYPE_FILL: u8 = 3;
 pub const TYPE_EVICT: u8 = 11;
 pub const TYPE_MANIFESTS: u8 = 4;
+pub const TYPE_UNL_POLICY: u8 = 5;
+pub const TYPE_DEPOSIT_BINDING: u8 = 6;
+pub const TYPE_DEPOSIT: u8 = 7;
 
 /// The owner's authority over one order, as the client produced it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -191,6 +204,82 @@ pub fn frame_side_blobs(blobs: &[Vec<u8>]) -> Result<Vec<u8>> {
     Ok(v)
 }
 
+/// E2: the policy step an UNL_POLICY entry proposes (`PerpLogUnlPolicy`, perp_log_trust.h).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnlPolicy {
+    pub epoch: u64,
+    pub prev_hash: [u8; 32],
+    pub pinned_ledger_seq: u64,
+    pub quorum_num: u32,
+    pub quorum_den: u32,
+}
+
+/// E2: the UNL_POLICY entry for `p`, naming its auth blob (`unl_e2::frame_auth`) by SHA-256.
+pub fn encode_unl_policy(p: &UnlPolicy, blob: &[u8]) -> Vec<u8> {
+    use sha2::Digest;
+    let mut v = header(TYPE_UNL_POLICY, UNL_POLICY_LEN);
+    v.extend_from_slice(&p.epoch.to_be_bytes());
+    v.extend_from_slice(&p.prev_hash);
+    v.extend_from_slice(&p.pinned_ledger_seq.to_be_bytes());
+    v.extend_from_slice(&p.quorum_num.to_be_bytes());
+    v.extend_from_slice(&p.quorum_den.to_be_bytes());
+    v.extend_from_slice(&sha2::Sha256::digest(blob));
+    v
+}
+
+/// E4: the DEPOSIT entry for an SPV proof (the XDEP transport, the same bytes the direct ecall takes).
+pub fn encode_deposit(proof: &[u8]) -> Vec<u8> {
+    use sha2::Digest;
+    let mut v = header(TYPE_DEPOSIT, DEPOSIT_LEN);
+    v.extend_from_slice(&sha2::Sha256::digest(proof));
+    v
+}
+
+/// E3: the user's signed binding request, as the enclave reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Binding {
+    pub probe_tx_hash: [u8; 32],
+    pub signed_body: Vec<u8>,
+    pub signature: Vec<u8>,
+    pub signer_pubkey: [u8; 33],
+    pub user_id: String,
+    pub sender_addr: String,
+    pub dest_tag: u32,
+}
+
+/// E3's side blob: `[u16 BE body_len (1..8192) | signed_body | signature 64 | signer_pubkey 33 |
+/// user_id 36 | sender_addr 36 | dest_tag u32 BE]`, nothing after (perp_log.h, PERP_LOG_BIND_DATA_LEN).
+pub fn binding_blob(b: &Binding) -> Result<Vec<u8>> {
+    let n = b.signed_body.len();
+    ensure!(
+        (1..=BIND_BODY_MAX).contains(&n),
+        "signed body length {n} not in 1..={BIND_BODY_MAX}"
+    );
+    ensure!(
+        b.signature.len() == BIND_SIG_LEN,
+        "the binding signature field is exactly {BIND_SIG_LEN} bytes, got {}",
+        b.signature.len()
+    );
+    let mut v = Vec::with_capacity(2 + n + BIND_SIG_LEN + 33 + 2 * USER_ID_SIZE + 4);
+    v.extend_from_slice(&(n as u16).to_be_bytes()); // n <= 8192, checked above
+    v.extend_from_slice(&b.signed_body);
+    v.extend_from_slice(&b.signature);
+    v.extend_from_slice(&b.signer_pubkey);
+    put_uid(&mut v, &b.user_id)?;
+    put_uid(&mut v, &b.sender_addr)?;
+    v.extend_from_slice(&b.dest_tag.to_be_bytes());
+    Ok(v)
+}
+
+/// E3: the DEPOSIT_BINDING entry for `blob` (the probe's tx hash rides in the entry).
+pub fn encode_binding(probe_tx_hash: &[u8; 32], blob: &[u8]) -> Vec<u8> {
+    use sha2::Digest;
+    let mut v = header(TYPE_DEPOSIT_BINDING, BINDING_LEN);
+    v.extend_from_slice(probe_tx_hash);
+    v.extend_from_slice(&sha2::Sha256::digest(blob));
+    v
+}
+
 pub fn encode_evict(order_id: u64) -> Vec<u8> {
     let mut v = header(TYPE_EVICT, EVICT_LEN);
     v.extend_from_slice(&order_id.to_be_bytes());
@@ -286,6 +375,110 @@ mod tests {
             hex::encode_upper(encode_evict(0x8877665544332211)),
             EVICT_VEC
         );
+    }
+
+    // SHA-256("abc") (FIPS 180-2, appendix B.1): the blob hash the vectors below carry.
+    const SHA_ABC: &str = "BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD";
+
+    /// E2, laid out by hand from the enclave's encoder, NOT from `encode_unl_policy`:
+    /// perp_log.cpp:84 header (type u8 | len u32, put_u32 BE: perp_log.cpp:14), then perp_log.cpp:109-113
+    /// put_u64(epoch) @0, prev @8, put_u64(pinned) @40, put_u32(num) @48, put_u32(den) @52, blob_hash @56;
+    /// put_u64 is big-endian (perp_log.cpp:13). Length 88: perp_log.h:47.
+    #[test]
+    fn unl_policy_matches_the_enclave_layout() {
+        let expected = [
+            "05", "00000058",                         // PERP_LOG_UNL_POLICY 5, length 88
+            "0102030405060708",                       // epoch
+            "A0A1A2A3A4A5A6A7A8A9AAABACADAEAFB0B1B2B3B4B5B6B7B8B9BABBBCBDBEBF", // prev_hash
+            "0000000001596A73",                       // pinned_ledger_seq 22637171
+            "00000005", "00000006",                   // quorum 5/6
+            SHA_ABC,                                  // blob_hash
+        ]
+        .concat();
+        let p = UnlPolicy {
+            epoch: 0x0102030405060708,
+            prev_hash: core::array::from_fn(|i| 0xA0 + i as u8),
+            pinned_ledger_seq: 22_637_171,
+            quorum_num: 5,
+            quorum_den: 6,
+        };
+        assert_eq!(hex::encode_upper(encode_unl_policy(&p, b"abc")), expected);
+        assert_eq!(expected.len() / 2, ENTRY_HDR_LEN + 88);
+    }
+
+    /// E4: perp_log.cpp:118-119 memcpy(blob_hash) @0; length 32: perp_log.h:49.
+    #[test]
+    fn deposit_matches_the_enclave_layout() {
+        let expected = ["07", "00000020", SHA_ABC].concat();
+        assert_eq!(hex::encode_upper(encode_deposit(b"abc")), expected);
+    }
+
+    /// E3: perp_log.cpp:115-116 probe_tx_hash @0, blob_hash @32; length 64: perp_log.h:48.
+    #[test]
+    fn binding_entry_matches_the_enclave_layout() {
+        let probe: [u8; 32] = core::array::from_fn(|i| i as u8);
+        let expected = [
+            "06",
+            "00000040",
+            "000102030405060708090A0B0C0D0E0F101112131415161718191A1B1C1D1E1F",
+            SHA_ABC,
+        ]
+        .concat();
+        assert_eq!(hex::encode_upper(encode_binding(&probe, b"abc")), expected);
+    }
+
+    /// E3's blob, by hand from perp_log.h (the E3 comment) and parse_binding_blob (perp_log.cpp):
+    /// body_len = blob[0]<<8 | blob[1]; sig @2+n (64); pubkey @+64 (33); user_id @+97 (36);
+    /// sender @+133 (36); dest_tag get_u32 (BE) @+169; total 2 + n + 173.
+    #[test]
+    fn binding_blob_matches_the_enclave_parser() {
+        let b = Binding {
+            probe_tx_hash: [0; 32],
+            signed_body: b"{}".to_vec(),
+            signature: vec![0x11; 64],
+            signer_pubkey: [0x02; 33],
+            user_id: "rU".into(),
+            sender_addr: "rS".into(),
+            dest_tag: 0x0A0B0C0D,
+        };
+        let mut expected = String::from("0002");
+        expected += "7B7D";
+        expected += &"11".repeat(64);
+        expected += &"02".repeat(33);
+        expected += &format!("7255{}", "00".repeat(34));
+        expected += &format!("7253{}", "00".repeat(34));
+        expected += "0A0B0C0D";
+        let got = binding_blob(&b).unwrap();
+        assert_eq!(hex::encode_upper(&got), expected);
+        assert_eq!(got.len(), 2 + 2 + 64 + 33 + 36 + 36 + 4);
+    }
+
+    #[test]
+    fn a_binding_the_enclave_would_refuse_is_not_framed() {
+        let ok = Binding {
+            probe_tx_hash: [0; 32],
+            signed_body: vec![1; BIND_BODY_MAX],
+            signature: vec![0x11; 64],
+            signer_pubkey: [0x02; 33],
+            user_id: "rU".into(),
+            sender_addr: "rS".into(),
+            dest_tag: 1,
+        };
+        assert!(binding_blob(&ok).is_ok(), "8192 is the largest body");
+        let mut b = ok.clone();
+        b.signed_body = vec![1; BIND_BODY_MAX + 1];
+        assert!(binding_blob(&b).is_err(), "body over 8192");
+        b.signed_body.clear();
+        assert!(binding_blob(&b).is_err(), "empty body");
+        let mut b = ok.clone();
+        b.signature = vec![0x30; 71];
+        assert!(binding_blob(&b).is_err(), "a 71-byte DER does not fit the 64-byte field");
+        let mut b = ok.clone();
+        b.user_id = "r".repeat(36);
+        assert!(binding_blob(&b).is_err(), "user id with no NUL");
+        let mut b = ok;
+        b.sender_addr = String::new();
+        assert!(binding_blob(&b).is_err(), "empty sender");
     }
 
     #[test]
