@@ -21,8 +21,8 @@ mod http_helpers;
 mod leader_gate; // O-H3 — validator leader-gate provenance decision (extracted + unit-tested)
 mod log_api; // 10d-1c: the order API in log mode (owner-signed orders to the producer; legacy unreachable)
 mod log_client; // client for the enclave's replicated-log routes
-mod log_election; // 10d-1b: Raft-style host terms for the log leader (liveness only; the enclave fences by term)
 mod log_deposit; // E4: SPV deposit proofs pooled for the replicated log's producer
+mod log_election; // 10d-1b: Raft-style host terms for the log leader (liveness only; the enclave fences by term)
 mod log_entry; // canonical encoding of the trading entries (PLACE/CANCEL with inline owner authority, FILL)
 mod log_follower; // applies the replicated log in seq order; persists before APPLIED; alarms and halts
 mod log_genesis; // inc 11 / 10d-1 S2: the genesis descriptor, its owner signature, and seeding one node
@@ -2954,6 +2954,10 @@ async fn main() -> Result<()> {
     // #225 E4: in log mode the deposit scanner pools its proofs here and the producing leader carries
     // them into the log; None (legacy mode) keeps the direct deposit ecall.
     let mut log_deposit_pool: Option<log_deposit::SharedPool> = None;
+    // The validations buffer, made here so the log producer's E2 (the XCLK proof of S) reads the same
+    // buffer the collectors below fill (they run only when a driver that needs them is on).
+    let validation_buffer =
+        std::sync::Arc::new(std::sync::Mutex::new(deposit_spv::ValidationBuffer::new()));
     // The replicated log: decided BEFORE any peer is dialled. An enclave in log mode with this node
     // missing member peers, the log store or a local signer is a refusal to start (election and signing
     // are open to any peer without member peers).
@@ -3119,6 +3123,34 @@ async fn main() -> Result<()> {
                     }
                     None => None,
                 };
+                // #225 E2: the anchor-only re-anchor. The member quorum is gathered through the #131 §6
+                // collector on the log domain (needs the signing relay: a local signer); the proof of S
+                // comes from the validations buffer.
+                let e2_collector = _unl_policy_tx
+                    .clone()
+                    .map(|tx| log_node::LogPolicyCollector {
+                        collector: unl_policy::LibP2PUnlPolicyCollector::new(tx),
+                        members: members.len(),
+                    });
+                if e2_collector.is_none() {
+                    warn!("replicated log: no signing relay on this node; it will not produce E2 re-anchors");
+                }
+                let e2_min_signers = members.len() / 2 + 1;
+                let e2_proofs = log_node::BufferedXclk {
+                    http: reqwest::Client::builder()
+                        .timeout(Duration::from_secs(10))
+                        .build()
+                        .context("building the XCLK client")?,
+                    urls: attested_clock::split_urls(
+                        "XRPL_RPC_URL",
+                        &[
+                            "https://s.altnet.rippletest.net:51234",
+                            "https://clio.altnet.rippletest.net:51234",
+                            "https://testnet.xrpl-labs.com",
+                        ],
+                    ),
+                    buffer: validation_buffer.clone(),
+                };
                 let manifests = log_node::VlManifests {
                     http: reqwest::Client::builder()
                         .timeout(Duration::from_secs(10))
@@ -3159,6 +3191,13 @@ async fn main() -> Result<()> {
                             manifests: Some(&manifests),
                             e1_refresh: Duration::from_secs(60),
                             deposits: Some(deposit_pool),
+                            e2: e2_collector.as_ref().map(|q| log_node::E2Parts {
+                                trust: &log_node::NoTrustRead,
+                                proofs: &e2_proofs,
+                                quorum: q,
+                                min_signers: e2_min_signers,
+                                every: Duration::from_secs(600),
+                            }),
                         }),
                         xfer: Some(log_node::XferParts {
                             enclave: &enclave,
@@ -3705,8 +3744,7 @@ async fn main() -> Result<()> {
             }
         }
         assert!(!ws_urls.is_empty(), "one of the configs is present");
-        let buffer =
-            std::sync::Arc::new(std::sync::Mutex::new(deposit_spv::ValidationBuffer::new()));
+        let buffer = validation_buffer.clone();
         info!(
             sources = ws_urls.len(),
             "validations collector: one per endpoint"
@@ -3720,11 +3758,7 @@ async fn main() -> Result<()> {
                 Some(pool) => deposit_spv::DepositSink::Log(pool),
                 None => deposit_spv::DepositSink::Enclave(perp.clone()),
             };
-            tokio::spawn(deposit_spv::run_deposit_scanner(
-                dcfg,
-                sink,
-                buffer.clone(),
-            ));
+            tokio::spawn(deposit_spv::run_deposit_scanner(dcfg, sink, buffer.clone()));
             info!("deposit-spv ENABLED — scanner PER-NODE (each node SPV-verifies + credits its own enclave; E 2026-10-14)");
         }
         if let (Some(rcfg), Some(journal)) = (reconcile_cfg, withdrawal_journal.clone()) {

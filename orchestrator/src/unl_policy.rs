@@ -380,12 +380,56 @@ impl LibP2PUnlPolicyCollector {
         quorum_num: u32,
         quorum_den: u32,
     ) -> Result<(Vec<u8>, Vec<Vec<u8>>)> {
+        self.collect_in(
+            false,
+            None,
+            proposed_epoch,
+            prev_unl_hash,
+            pinned_ledger_seq,
+            quorum_num,
+            quorum_den,
+        )
+        .await
+    }
+
+    /// #225 E2: the same collection on the LOG domain (`PERP_UNL_LOG_POLICY_v1`, each member's
+    /// `/v1/perp/log/sign_unl_policy`), for the leader's ONE UNL_POLICY entry. It stops as soon as
+    /// `members` distinct members answered (the leader holds its batches meanwhile), else at the timeout.
+    pub async fn collect_log(
+        &self,
+        p: &crate::log_entry::UnlPolicy,
+        members: usize,
+    ) -> Result<(Vec<u8>, Vec<Vec<u8>>)> {
+        self.collect_in(
+            true,
+            Some(members),
+            p.epoch,
+            p.prev_hash,
+            p.pinned_ledger_seq,
+            p.quorum_num,
+            p.quorum_den,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn collect_in(
+        &self,
+        log_domain: bool,
+        stop_at: Option<usize>,
+        proposed_epoch: u64,
+        prev_unl_hash: [u8; 32],
+        pinned_ledger_seq: u64,
+        quorum_num: u32,
+        quorum_den: u32,
+    ) -> Result<(Vec<u8>, Vec<Vec<u8>>)> {
         use uuid::Uuid;
         let request_id = format!("unl-policy-{}", Uuid::new_v4());
         let (responses_tx, mut responses_rx) = tokio::sync::mpsc::channel(32);
         self.relay_tx
             .send(crate::p2p::UnlPolicyRelay {
                 request_id,
+                log_domain,
                 proposed_epoch,
                 prev_unl_hash,
                 pinned_ledger_seq,
@@ -399,6 +443,9 @@ impl LibP2PUnlPolicyCollector {
         let mut entries: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
         let deadline = tokio::time::Instant::now() + self.timeout;
         loop {
+            if stop_at.is_some_and(|n| entries.len() >= n) {
+                break;
+            }
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() {
                 break;

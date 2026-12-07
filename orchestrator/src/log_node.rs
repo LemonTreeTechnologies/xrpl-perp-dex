@@ -735,6 +735,83 @@ pub struct ProducerParts<'a> {
     pub e1_refresh: Duration,
     /// #225 E4: SPV deposit proofs the scanner pooled, carried into the log as DEPOSIT entries.
     pub deposits: Option<crate::log_deposit::SharedPool>,
+    /// #225 E2: the anchor-only UNL_POLICY re-anchor (off without it).
+    pub e2: Option<E2Parts<'a>>,
+}
+
+/// E2: the log's trust section, as this node's enclave holds it.
+#[async_trait]
+pub trait LogTrustSource: Send + Sync {
+    async fn section(&self) -> Result<crate::unl_e2::Section>;
+}
+
+/// E2: an XCLK proof of the newest validated ledger whose validations this node holds, and its S.
+#[async_trait]
+pub trait XclkSource: Send + Sync {
+    async fn latest(&self) -> Result<(Vec<u8>, u64)>;
+}
+
+/// E2: the members' quorum bundle over ONE policy (the log-domain signature of each member's enclave),
+/// and how many distinct members are in it.
+#[async_trait]
+pub trait PolicyQuorum: Send + Sync {
+    async fn collect(&self, p: &crate::log_entry::UnlPolicy) -> Result<(Vec<u8>, usize)>;
+}
+
+/// The existing #131 §6 collector, on the log domain: every member's own enclave signs, the leader
+/// only gathers (it stops once every member answered).
+pub struct LogPolicyCollector {
+    pub collector: crate::unl_policy::LibP2PUnlPolicyCollector,
+    pub members: usize,
+}
+
+#[async_trait]
+impl PolicyQuorum for LogPolicyCollector {
+    async fn collect(&self, p: &crate::log_entry::UnlPolicy) -> Result<(Vec<u8>, usize)> {
+        let (bundle, keys) = self.collector.collect_log(p, self.members).await?;
+        Ok((bundle, keys.len()))
+    }
+}
+
+/// The XCLK proof from this node's validation buffer (the clock driver's builder).
+pub struct BufferedXclk {
+    pub http: reqwest::Client,
+    pub urls: Vec<String>,
+    pub buffer: std::sync::Arc<std::sync::Mutex<crate::deposit_spv::ValidationBuffer>>,
+}
+
+#[async_trait]
+impl XclkSource for BufferedXclk {
+    async fn latest(&self) -> Result<(Vec<u8>, u64)> {
+        crate::attested_clock::latest_xclk(&self.http, &self.urls, &self.buffer).await
+    }
+}
+
+/// The enclave at this commit exposes no read of the log's trust section (epoch, digest, pin, dials,
+/// proven ledger): `/v1/admin/unl/status` reads this node's own sealed record, not the log's. Without
+/// that read the next policy's prev_hash cannot be formed, so the E2 producer reports the gap every
+/// cycle instead of guessing (fail closed).
+pub struct NoTrustRead;
+
+#[async_trait]
+impl LogTrustSource for NoTrustRead {
+    async fn section(&self) -> Result<crate::unl_e2::Section> {
+        anyhow::bail!(
+            "the enclave exposes no read of the log trust section (epoch, digest, pin, dials, \
+             proven ledger); the E2 re-anchor cannot be formed"
+        )
+    }
+}
+
+/// What the E2 producer runs against.
+pub struct E2Parts<'a> {
+    pub trust: &'a dyn LogTrustSource,
+    pub proofs: &'a dyn XclkSource,
+    pub quorum: &'a dyn PolicyQuorum,
+    /// at least this many distinct member signatures, else nothing is proposed (fail closed)
+    pub min_signers: usize,
+    /// how often the section is checked (and a failed attempt retried)
+    pub every: Duration,
 }
 
 /// `PERP_LOG_MAX_BLOBS` (perp_log.h): at most this many side blobs per record.
@@ -747,6 +824,8 @@ enum LeadKind {
     Manifests([u8; 32]),
     /// E4, by its tx id
     Deposit([u8; 32]),
+    /// E2, the anchor-only re-anchor
+    UnlPolicy,
     /// E8/E9 (type, blob)
     Gov(u8, Vec<u8>),
 }
@@ -775,6 +854,73 @@ struct ProdState {
     held_logged: Option<u64>,
     /// #225 G5: set-change proposals (E8/E9) held for whichever member leads (every member holds them)
     proposals: crate::log_propose::Book,
+    /// E2: when the trust section is checked next, and a framed entry waiting for a batch without E1
+    e2_next: Option<Instant>,
+    e2_ready: Option<(Vec<u8>, Vec<u8>)>,
+}
+
+/// E2: the UNL_POLICY lead entry, when a re-anchor is due. Checked every `every`; a failure at any step
+/// (no section, no proof, quorum not reached, a pre-check) proposes nothing and is retried next cycle.
+/// The batches wait while the members sign (the collector stops once all of them answered): a member's
+/// enclave refuses to sign while ITS builder is open, and the leader is a member.
+async fn e2_lead(e2: &E2Parts<'_>, ps: &mut ProdState) -> Option<(Vec<u8>, Vec<u8>)> {
+    if let Some(r) = ps.e2_ready.as_ref() {
+        return Some(r.clone());
+    }
+    let now = Instant::now();
+    if ps.e2_next.is_some_and(|t| now < t) {
+        return None;
+    }
+    ps.e2_next = Some(now + e2.every);
+    let sec = match e2.trust.section().await {
+        Ok(s) => s,
+        Err(e) => {
+            tracing::warn!("log producer E2: {e:#}; retry next cycle");
+            return None;
+        }
+    };
+    let (proof, s) = match e2.proofs.latest().await {
+        Ok(x) => x,
+        Err(e) => {
+            tracing::warn!("log producer E2: no XCLK proof ({e:#}); retry next cycle");
+            return None;
+        }
+    };
+    if !crate::unl_e2::due(&sec, s) {
+        return None;
+    }
+    let p = match crate::unl_e2::anchor_only_policy(&sec, s) {
+        Ok(p) => p,
+        Err(e) => {
+            tracing::warn!("log producer E2: {e:#}");
+            return None;
+        }
+    };
+    let bundle = match e2.quorum.collect(&p).await {
+        Ok((b, n)) if n >= e2.min_signers => b,
+        Ok((_, n)) => {
+            tracing::warn!(
+                signers = n,
+                needed = e2.min_signers,
+                "log producer E2: the member quorum was not reached; retry next cycle"
+            );
+            return None;
+        }
+        Err(e) => {
+            tracing::warn!("log producer E2: no member signatures ({e:#}); retry next cycle");
+            return None;
+        }
+    };
+    match crate::unl_e2::anchor_only_entry(&sec, &p, &bundle, &proof) {
+        Ok(x) => {
+            ps.e2_ready = Some(x.clone());
+            Some(x)
+        }
+        Err(e) => {
+            tracing::warn!("log producer E2: {e:#}; retry next cycle");
+            None
+        }
+    }
 }
 
 fn sha(b: &[u8]) -> [u8; 32] {
@@ -1495,8 +1641,18 @@ async fn produce_tick(
     // #225 G5: the held set-change proposals go last; an E8 closes its batch, so that batch takes no orders
     let (gov, has_e8) = ps.proposals.for_batch(Instant::now());
     let mut leads: Vec<(LeadKind, Vec<u8>, Vec<u8>)> = Vec::new();
+    // E2 is formed over the section as it stands; an E1 in the same batch would change the section's
+    // digest under it, so a ready E2 waits for a batch without one
+    let carry_e1 = e1.is_some();
     if let Some((e, b)) = e1 {
         leads.push((LeadKind::Manifests(sha(&b)), e, b));
+    }
+    if !carry_e1 {
+        if let Some(e2) = pp.e2.as_ref() {
+            if let Some((e, b)) = e2_lead(e2, ps).await {
+                leads.push((LeadKind::UnlPolicy, e, b));
+            }
+        }
     }
     // E4: the pooled deposit proofs, oldest ledger first, in the side-blob slots E1 and the
     // proposals leave free (every lead entry has a blob)
@@ -1562,6 +1718,19 @@ async fn produce_tick(
                             ),
                         }
                         ps.proposals.settle(b);
+                    }
+                    LeadKind::UnlPolicy => {
+                        ps.e2_ready = None;
+                        match r {
+                            Ok(()) => tracing::info!(
+                                seq = head.seq,
+                                "log producer E2: the trust section is re-anchored"
+                            ),
+                            Err(c) => tracing::warn!(
+                                code = c,
+                                "log producer E2: refused; retry next cycle"
+                            ),
+                        }
                     }
                     LeadKind::Manifests(h) => match r {
                         Ok(()) => {
@@ -2878,6 +3047,8 @@ mod producer_loop_tests {
         /// entries (12/13), in order (None = accept)
         adds: Mutex<Vec<(u32, u8)>>,
         gov_answers: Mutex<std::collections::VecDeque<Option<i64>>>,
+        /// E2: every UNL_POLICY add as (begin, entry, blob)
+        e2_adds: Mutex<Vec<(u32, Vec<u8>, Vec<u8>)>>,
         /// E4: every DEPOSIT add as (begin, blob), and the answers to give, in order (None = accept)
         dep_adds: Mutex<Vec<(u32, Vec<u8>)>>,
         dep_answers: Mutex<std::collections::VecDeque<Option<i64>>>,
@@ -2915,8 +3086,18 @@ mod producer_loop_tests {
                     return Err(e(c));
                 }
             }
+            if entry[0] == crate::log_entry::TYPE_UNL_POLICY {
+                self.e2_adds
+                    .lock()
+                    .unwrap()
+                    .push((began, entry.to_vec(), blob.to_vec()));
+            }
             if entry[0] == crate::log_entry::TYPE_DEPOSIT {
-                assert_eq!(entry, crate::log_entry::encode_deposit(blob), "the entry names its blob");
+                assert_eq!(
+                    entry,
+                    crate::log_entry::encode_deposit(blob),
+                    "the entry names its blob"
+                );
                 self.dep_adds.lock().unwrap().push((began, blob.to_vec()));
                 if let Some(Some(c)) = self.dep_answers.lock().unwrap().pop_front() {
                     return Err(e(c));
@@ -3161,6 +3342,74 @@ mod producer_loop_tests {
         e1_refresh: Option<Duration>,
         peers_certify: bool,
     ) -> Rig {
+        rig_full(pf, producing, store_from, e1_refresh, peers_certify, None)
+    }
+
+    /// E2's fakes: the trust section (None = unreadable), S, the signers the quorum reaches, and what
+    /// was asked of them.
+    struct E2F {
+        section: Mutex<Option<crate::unl_e2::Section>>,
+        s: u64,
+        signers: Mutex<usize>,
+        collected: Mutex<Vec<crate::log_entry::UnlPolicy>>,
+        every: Duration,
+    }
+
+    fn e2f(s: u64, signers: usize, every: Duration) -> &'static E2F {
+        Box::leak(Box::new(E2F {
+            section: Mutex::new(Some(crate::unl_e2::Section {
+                unl_epoch: 1,
+                digest: [0xDD; 32],
+                pinned_ledger_seq: 1_000,
+                quorum_num: 5,
+                quorum_den: 6,
+                proven_ledger: 1_000,
+            })),
+            s,
+            signers: Mutex::new(signers),
+            collected: Mutex::new(vec![]),
+            every,
+        }))
+    }
+
+    fn xclk_of(s: u64) -> Vec<u8> {
+        let mut h = [0u8; crate::spv_proof::HEADER_LEN];
+        h[..4].copy_from_slice(&(s as u32).to_be_bytes());
+        crate::spv_proof::build_xclk_blob(&h, &[]).unwrap()
+    }
+
+    #[async_trait]
+    impl LogTrustSource for E2F {
+        async fn section(&self) -> Result<crate::unl_e2::Section> {
+            self.section
+                .lock()
+                .unwrap()
+                .clone()
+                .ok_or_else(|| anyhow::anyhow!("no read"))
+        }
+    }
+    #[async_trait]
+    impl XclkSource for E2F {
+        async fn latest(&self) -> Result<(Vec<u8>, u64)> {
+            Ok((xclk_of(self.s), self.s))
+        }
+    }
+    #[async_trait]
+    impl PolicyQuorum for E2F {
+        async fn collect(&self, p: &crate::log_entry::UnlPolicy) -> Result<(Vec<u8>, usize)> {
+            self.collected.lock().unwrap().push(p.clone());
+            Ok((vec![0xB5; 9], *self.signers.lock().unwrap()))
+        }
+    }
+
+    fn rig_full(
+        pf: &'static PF,
+        producing: bool,
+        store_from: Option<u64>,
+        e1_refresh: Option<Duration>,
+        peers_certify: bool,
+        e2: Option<&'static E2F>,
+    ) -> Rig {
         let d = tempfile::tempdir().unwrap();
         let mut store = crate::log_store::LogStore::open(d.path()).unwrap();
         if let Some(n) = store_from {
@@ -3242,6 +3491,13 @@ mod producer_loop_tests {
                     manifests: e1_refresh.map(|_| &M as &dyn ManifestSource),
                     e1_refresh: e1_refresh.unwrap_or(Duration::from_secs(60)),
                     deposits: Some(d2),
+                    e2: e2.map(|f| E2Parts {
+                        trust: f,
+                        proofs: f,
+                        quorum: f,
+                        min_signers: 2,
+                        every: f.every,
+                    }),
                 }),
                 xfer: None,
                 proposals: Some(p_rx),
@@ -3645,12 +3901,11 @@ mod producer_loop_tests {
     }
 
     fn pool(r: &Rig, tx: u8, ledger: u32) {
-        let o = r.deposits.lock().unwrap().offer(
-            [tx; 32],
-            ledger,
-            vec![tx; 10],
-            Instant::now(),
-        );
+        let o = r
+            .deposits
+            .lock()
+            .unwrap()
+            .offer([tx; 32], ledger, vec![tx; 10], Instant::now());
         assert_eq!(o, crate::log_deposit::Offered::New);
     }
 
@@ -3664,7 +3919,10 @@ mod producer_loop_tests {
         pool(&r, 2, 20);
         pool(&r, 1, 10);
         // no order and no idle batch due: the pooled proofs alone cut a batch
-        until("the deposits are carried", || pf.dep_adds.lock().unwrap().len() == 2).await;
+        until("the deposits are carried", || {
+            pf.dep_adds.lock().unwrap().len() == 2
+        })
+        .await;
         until("committed", || r.health.snapshot().stored_seq == Some(1)).await;
         let adds = pf.dep_adds.lock().unwrap().clone();
         assert_eq!(adds[0], (1, vec![1; 10]), "oldest ledger first");
@@ -3676,7 +3934,11 @@ mod producer_loop_tests {
         assert_eq!(pf.dep_adds.lock().unwrap().len(), 2);
         assert_eq!(r.deposits.lock().unwrap().len(), 0);
         // the scanner re-scans the ledger: settled, not pooled again
-        let o = r.deposits.lock().unwrap().offer([1; 32], 10, vec![1; 10], Instant::now());
+        let o = r
+            .deposits
+            .lock()
+            .unwrap()
+            .offer([1; 32], 10, vec![1; 10], Instant::now());
         assert_eq!(o, crate::log_deposit::Offered::Settled);
     }
 
@@ -3723,10 +3985,125 @@ mod producer_loop_tests {
         for i in 0..(MAX_SIDE_BLOBS as u8 + 3) {
             pool(&r, i + 1, u32::from(i));
         }
-        until("two batches", || pf.dep_adds.lock().unwrap().len() == MAX_SIDE_BLOBS + 3).await;
+        until("two batches", || {
+            pf.dep_adds.lock().unwrap().len() == MAX_SIDE_BLOBS + 3
+        })
+        .await;
         let adds = pf.dep_adds.lock().unwrap().clone();
         assert!(adds[..MAX_SIDE_BLOBS].iter().all(|(b, _)| *b == 1));
         assert!(adds[MAX_SIDE_BLOBS..].iter().all(|(b, _)| *b == 2));
+    }
+
+    const DUE: u64 = 1_000 + crate::unl_e2::REANCHOR_AT;
+
+    #[tokio::test]
+    async fn a_due_re_anchor_leads_one_anchor_only_e2_with_the_member_quorum() {
+        let pf = leak(PF {
+            clock: NOW,
+            ..Default::default()
+        });
+        let f = e2f(DUE, 3, Duration::from_secs(3600));
+        let r = rig_full(pf, true, None, None, true, Some(f));
+        for _ in 0..3 {
+            assert!(matches!(ask(&r, place()).await, Reply::Committed { .. }));
+        }
+        let adds = pf.e2_adds.lock().unwrap().clone();
+        assert_eq!(adds.len(), 1, "ONE entry, in the first batch, not again");
+        assert_eq!(adds[0].0, 1);
+        let p = crate::log_entry::UnlPolicy {
+            epoch: 2,
+            prev_hash: [0xDD; 32],
+            pinned_ledger_seq: DUE - crate::unl_e2::ANCHOR_LAG,
+            quorum_num: 5,
+            quorum_den: 6,
+        };
+        assert_eq!(
+            *f.collected.lock().unwrap(),
+            vec![p.clone()],
+            "collected once, over the anchor-only step"
+        );
+        // the blob: [u32 BE 9 | the bundle | u32 BE len | the XCLK proof], no owner signature
+        let proof = xclk_of(DUE);
+        let mut want = 9u32.to_be_bytes().to_vec();
+        want.extend([0xB5; 9]);
+        want.extend((proof.len() as u32).to_be_bytes());
+        want.extend(&proof);
+        assert_eq!(adds[0].2, want);
+        assert_eq!(adds[0].1, crate::log_entry::encode_unl_policy(&p, &want));
+    }
+
+    #[tokio::test]
+    async fn without_the_member_quorum_nothing_is_proposed_and_the_next_cycle_retries() {
+        let pf = leak(PF {
+            clock: NOW,
+            ..Default::default()
+        });
+        let f = e2f(DUE, 1, Duration::from_millis(200));
+        let r = rig_full(pf, true, None, None, true, Some(f));
+        assert!(matches!(ask(&r, place()).await, Reply::Committed { .. }));
+        assert!(pf.e2_adds.lock().unwrap().is_empty(), "fail closed");
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        *f.signers.lock().unwrap() = 2;
+        assert!(matches!(ask(&r, place()).await, Reply::Committed { .. }));
+        assert_eq!(
+            f.collected.lock().unwrap().len(),
+            2,
+            "retried the next cycle"
+        );
+        assert_eq!(pf.e2_adds.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn no_re_anchor_before_it_is_due_or_without_the_section() {
+        let pf = leak(PF {
+            clock: NOW,
+            ..Default::default()
+        });
+        let f = e2f(DUE - 1, 3, Duration::from_millis(50));
+        let r = rig_full(pf, true, None, None, true, Some(f));
+        assert!(matches!(ask(&r, place()).await, Reply::Committed { .. }));
+        let g = e2f(DUE, 3, Duration::from_millis(50));
+        *g.section.lock().unwrap() = None;
+        let pg = leak(PF {
+            clock: NOW,
+            ..Default::default()
+        });
+        let r2 = rig_full(pg, true, None, None, true, Some(g));
+        assert!(matches!(ask(&r2, place()).await, Reply::Committed { .. }));
+        assert!(
+            f.collected.lock().unwrap().is_empty(),
+            "not due: nobody is asked to sign"
+        );
+        assert!(
+            g.collected.lock().unwrap().is_empty(),
+            "no section: nobody is asked to sign"
+        );
+        assert!(pf.e2_adds.lock().unwrap().is_empty() && pg.e2_adds.lock().unwrap().is_empty());
+        drop((r, r2));
+    }
+
+    #[tokio::test]
+    async fn an_e2_waits_for_a_batch_without_e1() {
+        let pf = leak(PF {
+            clock: NOW,
+            ..Default::default()
+        });
+        let f = e2f(DUE, 3, Duration::from_secs(3600));
+        let r = rig_full(
+            pf,
+            true,
+            None,
+            Some(Duration::from_secs(3600)),
+            true,
+            Some(f),
+        );
+        for _ in 0..2 {
+            assert!(matches!(ask(&r, place()).await, Reply::Committed { .. }));
+        }
+        assert_eq!(pf.e1_adds.lock().unwrap().len(), 1, "E1 in batch 1");
+        let adds = pf.e2_adds.lock().unwrap().clone();
+        assert_eq!(adds.len(), 1);
+        assert_eq!(adds[0].0, 2, "E2 in batch 2, after the section's E1 change");
     }
 
     #[tokio::test]
