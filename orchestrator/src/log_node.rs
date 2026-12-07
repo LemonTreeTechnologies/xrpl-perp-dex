@@ -787,7 +787,23 @@ impl XclkSource for BufferedXclk {
     }
 }
 
-/// The enclave at this commit exposes no read of the log's trust section (epoch, digest, pin, dials,
+/// The trust section as this node's enclave holds it (`GET /v1/perp/log/trust`). Unseeded (before
+/// log genesis) is an error: there is no policy to extend, so the E2 producer proposes nothing.
+#[async_trait]
+impl LogTrustSource for EnclaveAdapter {
+    async fn section(&self) -> Result<crate::unl_e2::Section> {
+        self.client
+            .trust()
+            .await
+            .map_err(|e| anyhow::anyhow!("reading the log trust section: {e}"))?
+            .ok_or_else(|| {
+                anyhow::anyhow!("the log trust section is not seeded (before log genesis)")
+            })
+    }
+}
+
+/// Kept for tests and for an enclave without the trust read: the enclave before
+/// `GET /v1/perp/log/trust` exposed no read of the log's trust section (epoch, digest, pin, dials,
 /// proven ledger): `/v1/admin/unl/status` reads this node's own sealed record, not the log's. Without
 /// that read the next policy's prev_hash cannot be formed, so the E2 producer reports the gap every
 /// cycle instead of guessing (fail closed).

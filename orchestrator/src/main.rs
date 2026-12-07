@@ -3192,7 +3192,7 @@ async fn main() -> Result<()> {
                             e1_refresh: Duration::from_secs(60),
                             deposits: Some(deposit_pool),
                             e2: e2_collector.as_ref().map(|q| log_node::E2Parts {
-                                trust: &log_node::NoTrustRead,
+                                trust: &enclave,
                                 proofs: &e2_proofs,
                                 quorum: q,
                                 min_signers: e2_min_signers,
