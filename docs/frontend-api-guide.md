@@ -142,8 +142,8 @@ digest = SHA-256(statement)
   bytes; signature exactly 64 bytes).
 - `escrow` is the deposit address from `/v1/system/status`. A statement signed for another deployment is refused.
 - `expiry` is checked against the enclave's ledger clock (XRPL close time), which trails wall time by up to about
-  20 s: set it a few minutes ahead (for example, wall clock + 300 s, in ripple-epoch seconds). Once it has passed,
-  sign a new statement.
+  20 s: set it a few minutes ahead (for example, wall clock + 300 s, in ripple-epoch seconds). It may be at most
+  3600 s past the enclave's clock; a later expiry is refused. Once it has passed, sign a new statement.
 - The signature only routes a deposit the enclave has already proven on-ledger: the amount comes from the proven
   probe, and the signed sender, tag and tx hash must match it. A signature for one probe cannot bind another.
 - Test vectors: [`vectors/bind-auth-v1.json`](vectors/bind-auth-v1.json) (public test keys; never fund them).

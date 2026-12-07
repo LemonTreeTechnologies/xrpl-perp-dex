@@ -2160,6 +2160,23 @@ pub fn deposit_binding_body(
     }))
 }
 
+/// The enclave refuses a binding whose expiry is more than `BAUTH_MAX_TTL` (3600 s) past its trusted
+/// time, and its trusted time (the XRPL close time) trails wall time. The default window must land
+/// inside (now, now + 3600] when the batch applies: long enough to outlast the round trip, short
+/// enough to stay under the bound even with the clock lag. An explicit `--expiry` is the caller's.
+pub const BIND_MIN_VALID_SECS: u64 = 60;
+pub const BIND_MAX_VALID_SECS: u64 = 3000;
+
+pub fn check_bind_valid_secs(expiry: Option<u64>, valid_secs: u64) -> Result<()> {
+    if expiry.is_none() && !(BIND_MIN_VALID_SECS..=BIND_MAX_VALID_SECS).contains(&valid_secs) {
+        anyhow::bail!(
+            "--valid-secs must be {BIND_MIN_VALID_SECS}..={BIND_MAX_VALID_SECS}: the enclave refuses an \
+             expiry more than 3600 s past its ledger clock"
+        );
+    }
+    Ok(())
+}
+
 /// Print the signed `/v1/deposit-binding` body. `valid_secs` from now (ripple epoch) unless an
 /// explicit `expiry` is given.
 pub fn cli_sign_deposit_binding(
@@ -2171,6 +2188,7 @@ pub fn cli_sign_deposit_binding(
     expiry: Option<u64>,
     valid_secs: u64,
 ) -> Result<()> {
+    check_bind_valid_secs(expiry, valid_secs)?;
     let expiry = match expiry {
         Some(e) => e,
         None => std::time::SystemTime::now()
@@ -2525,6 +2543,31 @@ pub async fn signerlist_bootstrap_rotate(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_binding_validity_window_stays_inside_the_enclave_bound() {
+        assert!(
+            super::check_bind_valid_secs(None, 300).is_ok(),
+            "the default (300 s) is accepted"
+        );
+        assert!(super::check_bind_valid_secs(None, super::BIND_MAX_VALID_SECS).is_ok());
+        assert!(
+            super::check_bind_valid_secs(None, super::BIND_MAX_VALID_SECS + 1).is_err(),
+            "too close to 3600"
+        );
+        assert!(
+            super::check_bind_valid_secs(None, super::BIND_MIN_VALID_SECS - 1).is_err(),
+            "too short"
+        );
+        assert!(
+            super::check_bind_valid_secs(Some(1), 0).is_ok(),
+            "an explicit expiry is the caller's"
+        );
+        assert!(
+            super::BIND_MAX_VALID_SECS + 120 < 3600,
+            "headroom for the ledger clock lag"
+        );
+    }
+
     /// Scope C end to end, Rust half: the published XRPL secp256k1 vector seed derives the
     /// published address, and signs the withdrawal-authorisation message for that account. The
     /// pubkey + DER signature printed here are pinned in the enclave's test_withdraw_auth.cpp,
