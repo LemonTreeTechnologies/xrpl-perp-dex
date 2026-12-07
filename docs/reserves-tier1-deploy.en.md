@@ -54,15 +54,17 @@ The publish check has two conditions, both required (FP8, 1e8 = 1 unit):
    `xrp_surplus = custody_xrp - xrp_liabilities` and
    `surplus_value = floor(floor(xrp_surplus * price / 1e8) * haircut / 1e8)`.
 
-`price` is the replicated log price of the batch that produced the current state (`price_seq`
-is that batch's sequence number); when no such price is available it is 0 and the surplus
-counts as 0. `haircut` is the enclave's XRP collateral haircut (0.90). Both divisions round
+`price` (P) is the replicated log price of the batch that produced the current state.
+`price_seq` is that batch's sequence number and `price_time` is the attested-clock time in that
+batch's header (unix seconds): the time P was taken. Every report states all three and names the
+source as "replicated pin of log batch <price_seq>". When no such price is available, `price`,
+`price_seq` and `price_time` are all 0 and the surplus counts as 0. `haircut` is the enclave's XRP collateral haircut (0.90). Both divisions round
 down.
 
 `snapshotHash` (v3) is `keccak256` over, big-endian:
 `"PERP-RESERVES-SNAP-v3" || epoch u64 || rlusd_liabilities i64 || xrp_liabilities i64 ||
 custody_rlusd i64 || custody_xrp i64 || leaf_count u32 || excluded_senders_hash (32) ||
-xrp_surplus i64 || price i64 || price_seq u64 || haircut i64 || surplus_value i64` (137 bytes).
+xrp_surplus i64 || price i64 || price_seq u64 || price_time u64 || haircut i64 || surplus_value i64` (145 bytes).
 The version is the domain prefix, so a v2 hash never matches a v3 recomputation. The
 orchestrator recomputes the hash and the check from the enclave's returned fields before it
 relays (`orchestrator/src/reserves_snapshot.rs`), and the public attestation endpoint

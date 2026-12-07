@@ -586,7 +586,7 @@ async fn attestation_commitment(State(state): State<Arc<AppState>>) -> impl Into
                 // Every field behind the on-chain snapshotHash (v3), so the hash and the
                 // reserves check can be recomputed from this object alone.
                 "snapshot": f.snapshot.map(|s| s.to_json()),
-                "snapshot_check": "custody_xrp >= xrp_liabilities AND custody_rlusd + surplus_value >= rlusd_liabilities, surplus_value = floor(floor(xrp_surplus * price / 1e8) * haircut / 1e8), xrp_surplus = custody_xrp - xrp_liabilities; price = the replicated log price at price_seq (0 = none, surplus counted 0); snapshot_hash = keccak256(\"PERP-RESERVES-SNAP-v3\" || epoch u64 || rlusd_liabilities i64 || xrp_liabilities i64 || custody_rlusd i64 || custody_xrp i64 || leaf_count u32 || excluded_senders_hash 32 || xrp_surplus i64 || price i64 || price_seq u64 || haircut i64 || surplus_value i64), all big-endian"
+                "snapshot_check": "custody_xrp >= xrp_liabilities AND custody_rlusd + surplus_value >= rlusd_liabilities, surplus_value = floor(floor(xrp_surplus * price / 1e8) * haircut / 1e8), xrp_surplus = custody_xrp - xrp_liabilities; price = P, the replicated pin of log batch price_seq, taken at price_time (that batch header's attested-clock time, unix seconds); price 0 = none, then price_seq = price_time = 0 and the surplus counts 0; snapshot_hash = keccak256(\"PERP-RESERVES-SNAP-v3\" || epoch u64 || rlusd_liabilities i64 || xrp_liabilities i64 || custody_rlusd i64 || custody_xrp i64 || leaf_count u32 || excluded_senders_hash 32 || xrp_surplus i64 || price i64 || price_seq u64 || price_time u64 || haircut i64 || surplus_value i64), all big-endian"
             })
         });
 

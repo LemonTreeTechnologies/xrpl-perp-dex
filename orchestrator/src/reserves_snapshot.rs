@@ -15,8 +15,9 @@
 //!   `custody_rlusd + surplus_value >= rlusd_liabilities`, where
 //!   `xrp_surplus = custody_xrp - xrp_liabilities` and
 //!   `surplus_value = floor(floor(xrp_surplus * price / 1e8) * haircut / 1e8)`.
-//!   `price` is the replicated log price of the batch at `price_seq`; `price == 0` means no
-//!   price was available and the surplus counts as 0.
+//!   `price` is the replicated log price of the batch at `price_seq`, taken at `price_time`
+//!   (that batch header's attested-clock time); `price == 0` means no price was available, the
+//!   surplus counts as 0, and `price_seq` and `price_time` are 0 too.
 //!
 //! Versioning: the version is the domain prefix of the preimage (`PERP-RESERVES-SNAP-v3`).
 //! A v2 preimage has a different domain and length, so a v2 hash never matches a v3
@@ -28,7 +29,7 @@ use sha3::{Digest, Keccak256};
 
 pub const SNAP_DOMAIN_V3: &[u8] = b"PERP-RESERVES-SNAP-v3";
 pub const SNAP_VERSION: u64 = 3;
-pub const SNAP_V3_LEN: usize = 21 + 8 * 5 + 4 + 32 + 8 * 5; // 137
+pub const SNAP_V3_LEN: usize = 21 + 8 * 5 + 4 + 32 + 8 * 6; // 145
 const EXCLUDED_DOMAIN: &[u8] = b"PERP-RESERVES-EXCLUDED-v1";
 const EXCLUDED_MAX: usize = 64;
 const FP_ONE: i128 = 100_000_000;
@@ -46,6 +47,9 @@ pub struct SnapshotV3 {
     pub xrp_surplus: i64,
     pub price: i64,
     pub price_seq: u64,
+    /// The attested-clock time (unix seconds) in the header of log batch `price_seq`, i.e. when
+    /// the price was taken. 0 exactly when `price` is 0.
+    pub price_time: u64,
     pub haircut: i64,
     pub surplus_value: i64,
 }
@@ -70,6 +74,7 @@ impl SnapshotV3 {
         put(&self.xrp_surplus.to_be_bytes());
         put(&self.price.to_be_bytes());
         put(&self.price_seq.to_be_bytes());
+        put(&self.price_time.to_be_bytes());
         put(&self.haircut.to_be_bytes());
         put(&self.surplus_value.to_be_bytes());
         b
@@ -86,7 +91,11 @@ impl SnapshotV3 {
         if self.haircut <= 0 || i128::from(self.haircut) > FP_ONE {
             return false;
         }
-        if self.price < 0 || ((self.price == 0) != (self.price_seq == 0)) {
+        // A price names its batch and that batch's time; no price carries neither.
+        if self.price < 0
+            || ((self.price == 0) != (self.price_seq == 0))
+            || ((self.price == 0) != (self.price_time == 0))
+        {
             return false;
         }
         if self.custody_rlusd < 0
@@ -159,9 +168,19 @@ impl SnapshotV3 {
             xrp_surplus: i("xrp_surplus")?,
             price: i("price")?,
             price_seq: u("price_seq")?,
+            price_time: u("price_time")?,
             haircut: i("haircut")?,
             surplus_value: i("surplus_value")?,
         })
+    }
+
+    /// Where P comes from, in words, for the published report.
+    pub fn price_source(&self) -> String {
+        if self.price > 0 {
+            format!("replicated pin of log batch {}", self.price_seq)
+        } else {
+            "none (no valid pin; XRP surplus counted 0)".to_string()
+        }
     }
 
     /// The published form: every field, the hash, and the recomputed check.
@@ -179,6 +198,8 @@ impl SnapshotV3 {
             "xrp_surplus_fp8": self.xrp_surplus,
             "price_fp8": self.price,
             "price_seq": self.price_seq,
+            "price_time": self.price_time,
+            "price_source": self.price_source(),
             "haircut_fp8": self.haircut,
             "surplus_value_fp8": self.surplus_value,
             "snapshot_hash": format!("0x{}", hex::encode(self.hash())),
@@ -232,7 +253,7 @@ mod tests {
 
     /// keccak(v3 preimage of `fixture()`); the enclave's test_perp_reserves.cpp asserts the SAME
     /// hex (PERP_RES_V3_GOLDEN_HEX). Either side changing the layout turns one suite red.
-    const GOLDEN_V3: &str = "c5579edd18aa4b280dcf1751687d1cca2d7a732dfe6252249d95fe7a579e9f89";
+    const GOLDEN_V3: &str = "1c52bcb074a988fbbcb0b7212626fa2065ca36849f67c395dacc5c51900b7b69";
     /// The enclave's empty-set and {AB.., 01.., AB..} excluded hashes.
     const EXCLUDED_EMPTY: &str = "4512cd38776aaf586ee5d071dfde04e257a1e72332c7abafe65fce9cd1aa7507";
     const EXCLUDED_AB_01_AB: &str =
@@ -250,6 +271,7 @@ mod tests {
             xrp_surplus: 10,
             price: 2 * U,
             price_seq: 41,
+            price_time: 1_765_112_400,
             haircut: HAIRCUT,
             surplus_value: 18,
         }
@@ -273,6 +295,7 @@ mod tests {
             xrp_surplus: surplus,
             price: p,
             price_seq: if p > 0 { 5 } else { 0 },
+            price_time: if p > 0 { 1_765_112_400 } else { 0 },
             haircut: HAIRCUT,
             surplus_value: i64::try_from(v).unwrap(),
         }
@@ -281,7 +304,12 @@ mod tests {
     #[test]
     fn golden_vector_matches_the_enclave() {
         assert_eq!(hex::encode(fixture().hash()), GOLDEN_V3);
-        assert_eq!(fixture().preimage().len(), 137);
+        assert_eq!(fixture().preimage().len(), 145);
+        // price_time sits right after price_seq: domain 21 + 5*8 + 4 + 32 + 3*8 = 121
+        assert_eq!(
+            &fixture().preimage()[121..129],
+            &1_765_112_400u64.to_be_bytes()
+        );
         assert_eq!(&fixture().preimage()[..21], SNAP_DOMAIN_V3);
     }
 
@@ -320,6 +348,7 @@ mod tests {
             ("xrp_surplus", |s| s.xrp_surplus += 1),
             ("price", |s| s.price += 1),
             ("price_seq", |s| s.price_seq += 1),
+            ("price_time", |s| s.price_time += 1),
             ("haircut", |s| s.haircut -= 1),
             ("surplus_value", |s| s.surplus_value += 1),
         ];
@@ -372,6 +401,7 @@ mod tests {
             ("xrp_surplus", 10),
             ("price", 2 * U),
             ("price_seq", 41),
+            ("price_time", 1_765_112_400),
             ("haircut", HAIRCUT),
             ("surplus_value", 18),
         ] {
@@ -435,9 +465,26 @@ mod tests {
         assert!(d.check_passes());
         d.price_seq = 0;
         assert!(!d.check_passes());
+        // a price without its attested time, and a time without a price
+        let mut e = published(0, 1100 * U, 180 * U, 1000 * U, 2 * U);
+        e.price_time = 0;
+        assert!(!e.check_passes());
+        let mut z = published(U, 1100 * U, U, 1000 * U, 0);
+        assert!(z.check_passes());
+        z.price_time = 1_765_112_400;
+        assert!(!z.check_passes());
+        // the report names P's source
+        assert_eq!(
+            published(0, 1100 * U, 180 * U, 1000 * U, 2 * U).price_source(),
+            "replicated pin of log batch 5"
+        );
+        assert!(published(U, 1100 * U, U, 1000 * U, 0)
+            .price_source()
+            .starts_with("none"));
         let mut n = published(U, 1100 * U, U, 1000 * U, 0);
         n.price = -1;
         n.price_seq = 3;
+        n.price_time = 1_765_112_400;
         assert!(!n.check_passes());
     }
 
@@ -467,6 +514,7 @@ mod tests {
             xrp_surplus: i64::MAX,
             price: i64::MAX,
             price_seq: 1,
+            price_time: 1,
             surplus_value: i64::MAX,
             ..published(0, 0, 0, 0, 0)
         };

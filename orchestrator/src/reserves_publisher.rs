@@ -153,6 +153,8 @@ pub async fn run_reserves_commit_once(
         xrp_surplus = snap.xrp_surplus,
         price = snap.price,
         price_seq = snap.price_seq,
+        price_time = snap.price_time,
+        price_source = %snap.price_source(),
         haircut = snap.haircut,
         surplus_value = snap.surplus_value,
         "reserves-commit cross-asset figures (FP8)"

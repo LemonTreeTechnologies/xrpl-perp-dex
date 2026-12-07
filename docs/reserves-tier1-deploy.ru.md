@@ -54,14 +54,17 @@
    `xrp_surplus = custody_xrp - xrp_liabilities` и
    `surplus_value = floor(floor(xrp_surplus * price / 1e8) * haircut / 1e8)`.
 
-`price` — реплицированная цена лога для батча, который дал текущее состояние (`price_seq` —
-номер этого батча); если такой цены нет, она равна 0 и излишек считается равным 0.
+`price` (P) — реплицированная цена лога для батча, который дал текущее состояние. `price_seq` —
+номер этого батча, `price_time` — время по аттестованным часам из заголовка этого батча (unix,
+секунды): момент, когда взята P. Каждый отчёт указывает все три значения и называет источник:
+«replicated pin of log batch <price_seq>». Если такой цены нет, `price`, `price_seq` и
+`price_time` равны 0, а излишек считается равным 0.
 `haircut` — дисконт залога XRP в enclave (0.90). Оба деления округляют вниз.
 
 `snapshotHash` (v3) — `keccak256` от (big-endian):
 `"PERP-RESERVES-SNAP-v3" || epoch u64 || rlusd_liabilities i64 || xrp_liabilities i64 ||
 custody_rlusd i64 || custody_xrp i64 || leaf_count u32 || excluded_senders_hash (32) ||
-xrp_surplus i64 || price i64 || price_seq u64 || haircut i64 || surplus_value i64` (137 байт).
+xrp_surplus i64 || price i64 || price_seq u64 || price_time u64 || haircut i64 || surplus_value i64` (145 байт).
 Версия — это префикс домена, поэтому хеш v2 никогда не совпадёт с пересчётом v3. Оркестратор
 пересчитывает хеш и проверку по полям, которые вернул enclave, до ретрансляции
 (`orchestrator/src/reserves_snapshot.rs`), а публичный attestation-эндпоинт публикует все поля в
