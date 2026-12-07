@@ -2562,7 +2562,7 @@ mod tests {
             super::check_bind_valid_secs(Some(1), 0).is_ok(),
             "an explicit expiry is the caller's"
         );
-        assert!(
+        const _: () = assert!(
             super::BIND_MAX_VALID_SECS + 120 < 3600,
             "headroom for the ledger clock lag"
         );
