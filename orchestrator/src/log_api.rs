@@ -607,9 +607,9 @@ fn parse_binding(
     };
     let pk = hex::decode(hdr("x-xrpl-publickey")?)
         .map_err(|_| "x-xrpl-publickey: hex required".to_string())?;
-    let signer_pubkey: [u8; 33] = pk
-        .try_into()
-        .map_err(|_| "x-xrpl-publickey: a 33-byte compressed secp256k1 key is required".to_string())?;
+    let signer_pubkey: [u8; 33] = pk.try_into().map_err(|_| {
+        "x-xrpl-publickey: a 33-byte compressed secp256k1 key is required".to_string()
+    })?;
     if !matches!(signer_pubkey[0], 0x02 | 0x03) {
         return Err("x-xrpl-publickey: the enclave verifies a binding under secp256k1 only".into());
     }
@@ -627,7 +627,9 @@ fn parse_binding(
         .ok()
         .and_then(|v| <[u8; 32]>::try_from(v).ok())
         .ok_or_else(|| "probe_tx_hash: 64 hex chars required".to_string())?;
-    let user_id = crate::membership_projection::account_id_to_r_address(&crate::auth::pubkey_to_account_id(&signer_pubkey));
+    let user_id = crate::membership_projection::account_id_to_r_address(
+        &crate::auth::pubkey_to_account_id(&signer_pubkey),
+    );
     if b.user_id.as_ref().is_some_and(|u| *u != user_id) {
         return Err("user_id: must be the signing key's own address".into());
     }

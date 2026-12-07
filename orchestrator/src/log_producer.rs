@@ -152,7 +152,10 @@ pub enum Req {
     Cancel(Cancel),
     /// E3: a user's signed deposit binding: the DEPOSIT_BINDING entry and its side blob. Answered
     /// `Committed` with `order_id` 0.
-    Bind { entry: Vec<u8>, blob: Vec<u8> },
+    Bind {
+        entry: Vec<u8>,
+        blob: Vec<u8>,
+    },
 }
 
 impl Req {
@@ -1461,7 +1464,10 @@ mod tests {
         assert_eq!(q.len(), 2, "the rest waits, in order");
         assert!(q[0].req.has_blob());
         let got = take_for_batch(&mut q, 256, 0);
-        assert!(got.is_empty() && q.len() == 2, "no room: a binding at the head waits");
+        assert!(
+            got.is_empty() && q.len() == 2,
+            "no room: a binding at the head waits"
+        );
         let got = take_for_batch(&mut q, 1, 16);
         assert_eq!(got.len(), 1, "the request cap");
         assert!(!q[0].req.has_blob());

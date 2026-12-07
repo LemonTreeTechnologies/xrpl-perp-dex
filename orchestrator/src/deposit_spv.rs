@@ -759,14 +759,12 @@ pub fn pool_proof(
     pool: &crate::log_deposit::SharedPool,
     proof: DepositProof,
 ) -> crate::log_deposit::Offered {
-    pool.lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .offer(
-            proof.tx_id,
-            proof.ledger_index,
-            proof.blob,
-            std::time::Instant::now(),
-        )
+    pool.lock().unwrap_or_else(|e| e.into_inner()).offer(
+        proof.tx_id,
+        proof.ledger_index,
+        proof.blob,
+        std::time::Instant::now(),
+    )
 }
 
 pub async fn run_deposit_scanner(

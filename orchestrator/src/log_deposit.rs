@@ -148,9 +148,9 @@ impl DepositPool {
 
     /// Whether a proof is ready to be carried now (the producer cuts a batch for it).
     pub fn has_ready(&self, now: Instant) -> bool {
-        self.items
-            .values()
-            .any(|i| i.retry_at.is_none_or(|t| now >= t) && now.saturating_duration_since(i.at) < TTL)
+        self.items.values().any(|i| {
+            i.retry_at.is_none_or(|t| now >= t) && now.saturating_duration_since(i.at) < TTL
+        })
     }
 
     /// At most `max` proofs for the next batch, oldest ledger first, skipping those waiting to retry.
@@ -219,7 +219,11 @@ mod tests {
         assert_eq!(p.offer(tx(1), 30, vec![1], now), Offered::New);
         assert_eq!(p.offer(tx(2), 10, vec![2], now), Offered::New);
         assert_eq!(p.offer(tx(3), 20, vec![3], now), Offered::New);
-        assert_eq!(p.offer(tx(2), 10, vec![2], now), Offered::Known, "a re-scan");
+        assert_eq!(
+            p.offer(tx(2), 10, vec![2], now),
+            Offered::Known,
+            "a re-scan"
+        );
         let b = p.for_batch(now, 16);
         assert_eq!(
             b.iter().map(|l| l.tx_id).collect::<Vec<_>>(),
@@ -289,10 +293,7 @@ mod tests {
         let now = Instant::now();
         let mut p = DepositPool::default();
         for i in 0..MAX_POOLED {
-            assert_eq!(
-                p.offer([i as u8; 32], i as u32, vec![1], now),
-                Offered::New
-            );
+            assert_eq!(p.offer([i as u8; 32], i as u32, vec![1], now), Offered::New);
         }
         assert_eq!(p.offer([0xFF; 32], 1, vec![1], now), Offered::Full);
         assert!(p.for_batch(now + TTL, 16).is_empty(), "expired");

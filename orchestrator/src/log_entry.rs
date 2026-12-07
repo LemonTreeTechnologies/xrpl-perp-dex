@@ -387,12 +387,14 @@ mod tests {
     #[test]
     fn unl_policy_matches_the_enclave_layout() {
         let expected = [
-            "05", "00000058",                         // PERP_LOG_UNL_POLICY 5, length 88
-            "0102030405060708",                       // epoch
+            "05",
+            "00000058",         // PERP_LOG_UNL_POLICY 5, length 88
+            "0102030405060708", // epoch
             "A0A1A2A3A4A5A6A7A8A9AAABACADAEAFB0B1B2B3B4B5B6B7B8B9BABBBCBDBEBF", // prev_hash
-            "0000000001596A73",                       // pinned_ledger_seq 22637171
-            "00000005", "00000006",                   // quorum 5/6
-            SHA_ABC,                                  // blob_hash
+            "0000000001596A73", // pinned_ledger_seq 22637171
+            "00000005",
+            "00000006", // quorum 5/6
+            SHA_ABC,    // blob_hash
         ]
         .concat();
         let p = UnlPolicy {
@@ -472,7 +474,10 @@ mod tests {
         assert!(binding_blob(&b).is_err(), "empty body");
         let mut b = ok.clone();
         b.signature = vec![0x30; 71];
-        assert!(binding_blob(&b).is_err(), "a 71-byte DER does not fit the 64-byte field");
+        assert!(
+            binding_blob(&b).is_err(),
+            "a 71-byte DER does not fit the 64-byte field"
+        );
         let mut b = ok.clone();
         b.user_id = "r".repeat(36);
         assert!(binding_blob(&b).is_err(), "user id with no NUL");
