@@ -12,6 +12,8 @@
 //!     in 10d-1d);
 //!   - serves `POST /v1/deposit-binding` from a binder-signed body (`PERP_BIND_AUTH_v1`, crate::bind_auth),
 //!     framed as the E3 entry and its side blob, on the same leader rule;
+//!   - serves `POST /v1/withdraw` from a user-signed body (`PERP_WITHDRAW_AUTH_v1`) as an E5
+//!     WITHDRAW_RESERVE, on the same leader rule, and hands the committed Payment to the payout;
 //!   - serves `GET /v1/log/batch/{seq}` from this node's store (10d-1d F2: is a batch final here);
 //!   - serves the reads (10d-1d R1-R3) from this node's enclave: `GET /v1/markets/{m}/orderbook`,
 //!     `GET /v1/orders?user_id=`, `GET /v1/account/balance?user_id=`, each with the enclave seq it was
@@ -51,6 +53,8 @@ pub struct LogApi {
     pub reads: Arc<dyn LogReads>,
     /// R2/R3: this node's log status (halted, final seq, the highest seq seen).
     pub health: Arc<crate::log_node::LogHealth>,
+    /// E5: the withdrawal parts (None: `POST /v1/withdraw` is refused before anything is reserved).
+    pub withdraw: Option<crate::log_withdraw::LogWithdraw>,
 }
 
 /// 10d-1d R1: what the reads take from this node's enclave.
@@ -154,6 +158,9 @@ pub async fn log_mode_gate(
             Err(m) => bad(m),
         };
     }
+    if method == Method::POST && path == "/v1/withdraw" {
+        return serve_withdraw(api, &body).await;
+    }
     if method == Method::DELETE {
         if let Some(id) = path.strip_prefix("/v1/orders/") {
             let Ok(order_id) = id.parse::<u64>() else {
@@ -171,32 +178,64 @@ pub async fn log_mode_gate(
     )
 }
 
-async fn submit(api: &LogApi, req: Req) -> Response {
-    let binding = matches!(req, Req::Bind { .. });
-    let not_leader = || {
-        answer(
-            StatusCode::SERVICE_UNAVAILABLE,
-            json!({"status": "error", "message": "this node is not the log leader; send it to the leader"}),
-        )
-    };
+fn not_leader() -> Response {
+    answer(
+        StatusCode::SERVICE_UNAVAILABLE,
+        json!({"status": "error", "message": "this node is not the log leader; send it to the leader"}),
+    )
+}
+
+/// Queue one request for the producer and wait for its batch to be durable.
+async fn enqueue(api: &LogApi, req: Req) -> Result<Reply, Response> {
     let leader = api.leadership.borrow().clone();
     if !leader.producing {
-        return not_leader();
+        return Err(not_leader());
     }
     let (tx, rx) = oneshot::channel();
     if api.queue.try_send(Pending { req, reply: tx }).is_err() {
-        return answer(
+        return Err(answer(
             StatusCode::SERVICE_UNAVAILABLE,
             json!({"status": "error", "message": "the producer queue is full; retry"}),
-        );
+        ));
     }
     match tokio::time::timeout(api.reply_timeout, rx).await {
-        Ok(Ok(Reply::Committed {
+        Ok(Ok(r)) => Ok(r),
+        Ok(Err(_)) | Err(_) => Err(answer(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"status": "error", "message": "no answer from the producer; the request may or may not be in the log"}),
+        )),
+    }
+}
+
+/// The answer to a reply that is not a commit.
+fn not_committed(r: Reply) -> Response {
+    match r {
+        Reply::Refused(code) => answer(
+            StatusCode::CONFLICT,
+            json!({"status": "refused", "code": code}),
+        ),
+        Reply::NotLeader => not_leader(),
+        Reply::Failed(m) => answer(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"status": "error", "message": m}),
+        ),
+        Reply::Committed { .. } => answer(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            json!({"status": "error", "message": "unexpected commit"}),
+        ),
+    }
+}
+
+async fn submit(api: &LogApi, req: Req) -> Response {
+    let binding = matches!(req, Req::Bind { .. });
+    match enqueue(api, req).await {
+        Err(resp) => resp,
+        Ok(Reply::Committed {
             seq,
             term,
             chain_hash,
             ..
-        })) if binding => answer(
+        }) if binding => answer(
             StatusCode::OK,
             json!({
                 "status": "committed",
@@ -205,12 +244,12 @@ async fn submit(api: &LogApi, req: Req) -> Response {
                 "chain_hash": hex::encode(chain_hash),
             }),
         ),
-        Ok(Ok(Reply::Committed {
+        Ok(Reply::Committed {
             order_id,
             seq,
             term,
             chain_hash,
-        })) => answer(
+        }) => answer(
             StatusCode::OK,
             json!({
                 "status": "committed",
@@ -220,19 +259,76 @@ async fn submit(api: &LogApi, req: Req) -> Response {
                 "chain_hash": hex::encode(chain_hash),
             }),
         ),
-        Ok(Ok(Reply::Refused(code))) => answer(
-            StatusCode::CONFLICT,
-            json!({"status": "refused", "code": code}),
-        ),
-        Ok(Ok(Reply::NotLeader)) => not_leader(),
-        Ok(Ok(Reply::Failed(m))) => answer(
+        Ok(r) => not_committed(r),
+    }
+}
+
+/// E5: `POST /v1/withdraw` from the user-signed body (`PERP_WITHDRAW_AUTH_v1`, the legacy route's
+/// body). The leader builds the Payment, proposes the reserve, and once it is durable hands the
+/// Payment to the payout (sign-only co-signatures, submit). Refused before anything is reserved when
+/// this node has no payout configured.
+async fn serve_withdraw(api: &LogApi, body: &[u8]) -> Response {
+    let Some(w) = api.withdraw.as_ref() else {
+        return answer(
             StatusCode::SERVICE_UNAVAILABLE,
-            json!({"status": "error", "message": m}),
-        ),
-        Ok(Err(_)) | Err(_) => answer(
-            StatusCode::SERVICE_UNAVAILABLE,
-            json!({"status": "error", "message": "no answer from the producer; the order may or may not be in the log"}),
-        ),
+            json!({"status": "error", "message": "withdrawals are not configured on this node (signers, signing relay)"}),
+        );
+    };
+    let req: crate::withdrawal::WithdrawRequest = match serde_json::from_slice(body) {
+        Ok(r) => r,
+        Err(e) => return bad(format!("bad withdrawal body: {e}")),
+    };
+    if !api.leadership.borrow().producing {
+        return not_leader();
+    }
+    let chain = match w.chain.read().await {
+        Ok(c) => c,
+        Err(e) => {
+            return answer(
+                StatusCode::SERVICE_UNAVAILABLE,
+                json!({"status": "error", "message": format!("cannot read the escrow / ledger: {e:#}")}),
+            )
+        }
+    };
+    let p = match crate::log_withdraw::prepare(
+        &req,
+        &w.escrow,
+        w.quorum,
+        chain.account_seq,
+        chain.high_water,
+        chain.validated,
+    ) {
+        Ok(p) => p,
+        Err(m) => return bad(m),
+    };
+    let req = Req::Withdraw {
+        entry: p.entry.clone(),
+        blob: p.blob.clone(),
+    };
+    match enqueue(api, req).await {
+        Err(resp) => resp,
+        Ok(Reply::Committed {
+            seq,
+            term,
+            chain_hash,
+            ..
+        }) => {
+            let (sequence, last_ledger) = (p.sequence, p.last_ledger);
+            w.payout.pay(p).await;
+            answer(
+                StatusCode::OK,
+                json!({
+                    "status": "committed",
+                    "seq": seq,
+                    "term": term,
+                    "chain_hash": hex::encode(chain_hash),
+                    "escrow_sequence": sequence,
+                    "last_ledger_sequence": last_ledger,
+                    "message": "reserved in the log; the Payment is being signed and submitted",
+                }),
+            )
+        }
+        Ok(r) => not_committed(r),
     }
 }
 
@@ -645,6 +741,16 @@ mod tests {
         set: bool,
         answer_with: Option<Reply>,
     ) -> (Router, Arc<std::sync::Mutex<Vec<String>>>) {
+        app_with(store_dir, producing, set, answer_with, None)
+    }
+
+    fn app_with(
+        store_dir: &std::path::Path,
+        producing: bool,
+        set: bool,
+        answer_with: Option<Reply>,
+        withdraw: Option<crate::log_withdraw::LogWithdraw>,
+    ) -> (Router, Arc<std::sync::Mutex<Vec<String>>>) {
         let cell: LogApiCell = Arc::new(OnceLock::new());
         let (tx, mut rx) = mpsc::channel::<Pending>(8);
         let (_lt, lr) = watch::channel(Leadership {
@@ -661,6 +767,7 @@ mod tests {
                 store_dir: store_dir.into(),
                 reads: Arc::new(FakeReads::default()),
                 health: Arc::new(crate::log_node::LogHealth::new("follow")),
+                withdraw,
             });
         }
         let seen = Arc::new(std::sync::Mutex::new(vec![]));
@@ -778,6 +885,123 @@ mod tests {
         let short = bind_body(&pk, 70, NOW + 10).replacen("0101", "01", 1);
         assert!(parse_binding(short.as_bytes(), NOW).is_err());
         assert!(parse_binding(b"{}", NOW).is_err(), "no fields");
+    }
+
+    struct FixedChain;
+    #[async_trait::async_trait]
+    impl crate::log_withdraw::WithdrawChain for FixedChain {
+        async fn read(&self) -> anyhow::Result<crate::log_withdraw::ChainRead> {
+            Ok(crate::log_withdraw::ChainRead {
+                account_seq: 100,
+                validated: 1000,
+                high_water: 100,
+            })
+        }
+    }
+    #[derive(Default)]
+    struct SeenPayout(std::sync::Mutex<Vec<u32>>);
+    #[async_trait::async_trait]
+    impl crate::log_withdraw::WithdrawPayout for Arc<SeenPayout> {
+        async fn pay(&self, p: crate::log_withdraw::Prepared) {
+            self.0.lock().unwrap().push(p.sequence);
+        }
+    }
+
+    fn wd_body() -> serde_json::Value {
+        json!({
+            "user_id": "rPT1Sjq2YGrBMTttX4GZHjKu9dyfzbpAYe",
+            "amount": "5",
+            "destination": "rPT1Sjq2YGrBMTttX4GZHjKu9dyfzbpAYe",
+            "user_pubkey": format!("02{}", "ab".repeat(32)),
+            "user_sig": "30".repeat(70),
+            "auth_nonce": "1",
+            "max_ledger": 5000,
+        })
+    }
+
+    fn wd_parts(seen: &Arc<SeenPayout>) -> crate::log_withdraw::LogWithdraw {
+        crate::log_withdraw::LogWithdraw {
+            escrow: "rsYxPK8SyEeozagj6CiLKAdi1NAi1Y2Bh7".into(),
+            quorum: 2,
+            chain: Arc::new(FixedChain),
+            payout: Arc::new(seen.clone()),
+        }
+    }
+
+    #[tokio::test]
+    async fn in_log_mode_a_withdrawal_is_reserved_then_paid_out() {
+        let d = tempfile::tempdir().unwrap();
+        let paid = Arc::new(SeenPayout::default());
+        let committed = Reply::Committed {
+            order_id: 0,
+            seq: 9,
+            term: 1,
+            chain_hash: [3; 32],
+        };
+        let (r, seen) = app_with(d.path(), true, true, Some(committed), Some(wd_parts(&paid)));
+        let (st, b) = call(&r, "POST", "/v1/withdraw", wd_body()).await;
+        assert_eq!(st, StatusCode::OK, "{b}");
+        let v: serde_json::Value = serde_json::from_str(&b).unwrap();
+        assert_eq!(v["seq"], 9);
+        assert_eq!(v["escrow_sequence"], 101, "above the in-flight slot 100");
+        assert_eq!(v["last_ledger_sequence"], 1040);
+        assert_eq!(*seen.lock().unwrap(), vec!["Withdr".to_string()]);
+        assert_eq!(
+            *paid.0.lock().unwrap(),
+            vec![101],
+            "paid out once committed"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refused_withdrawal_is_answered_with_the_code_and_never_paid() {
+        let d = tempfile::tempdir().unwrap();
+        let paid = Arc::new(SeenPayout::default());
+        let (r, _) = app_with(
+            d.path(),
+            true,
+            true,
+            Some(Reply::Refused(-2004)),
+            Some(wd_parts(&paid)),
+        );
+        let (st, b) = call(&r, "POST", "/v1/withdraw", wd_body()).await;
+        assert_eq!(st, StatusCode::CONFLICT);
+        assert!(b.contains("-2004"), "{b}");
+        assert!(paid.0.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_withdrawal_is_never_reserved_without_a_payout_or_off_the_leader() {
+        let d = tempfile::tempdir().unwrap();
+        let committed = Reply::Committed {
+            order_id: 0,
+            seq: 9,
+            term: 1,
+            chain_hash: [3; 32],
+        };
+        let (r, seen) = app_with(d.path(), true, true, Some(committed.clone()), None);
+        let (st, _) = call(&r, "POST", "/v1/withdraw", wd_body()).await;
+        assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
+        let paid = Arc::new(SeenPayout::default());
+        let (r2, seen2) = app_with(
+            d.path(),
+            false,
+            true,
+            Some(committed),
+            Some(wd_parts(&paid)),
+        );
+        let (st, b) = call(&r2, "POST", "/v1/withdraw", wd_body()).await;
+        assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(b.contains("not the log leader"), "{b}");
+        let mut bad = wd_body();
+        bad["max_ledger"] = json!(1001);
+        let (r3, seen3) = app_with(d.path(), true, true, None, Some(wd_parts(&paid)));
+        let (st, _) = call(&r3, "POST", "/v1/withdraw", bad).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "a deadline that cannot be met");
+        assert!(seen.lock().unwrap().is_empty());
+        assert!(seen2.lock().unwrap().is_empty());
+        assert!(seen3.lock().unwrap().is_empty());
+        assert!(paid.0.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -1106,6 +1330,7 @@ mod tests {
             store_dir: "/nonexistent/log-store".into(),
             reads: Arc::new(reads),
             health: health.clone(),
+            withdraw: None,
         });
         let r = Router::new()
             .route("/v1/account/balance", get(|| async { "legacy" }))

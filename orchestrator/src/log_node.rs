@@ -735,6 +735,8 @@ pub struct ProducerParts<'a> {
     pub e1_refresh: Duration,
     /// #225 E4: SPV deposit proofs the scanner pooled, carried into the log as DEPOSIT entries.
     pub deposits: Option<crate::log_deposit::SharedPool>,
+    /// #225 E6: SPV settle proofs the withdrawal sweep pooled, carried as WITHDRAW_SETTLE entries.
+    pub withdrawals: Option<crate::log_withdraw::SharedSettlePool>,
     /// #225 E2: the anchor-only UNL_POLICY re-anchor (off without it).
     pub e2: Option<E2Parts<'a>>,
 }
@@ -840,6 +842,8 @@ enum LeadKind {
     Manifests([u8; 32]),
     /// E4, by its tx id
     Deposit([u8; 32]),
+    /// E6, by its escrow Sequence and kind
+    Settle(u32, u8),
     /// E2, the anchor-only re-anchor
     UnlPolicy,
     /// E8/E9 (type, blob)
@@ -1607,7 +1611,17 @@ async fn produce_tick(
             .unwrap_or_else(|e| e.into_inner())
             .has_ready(Instant::now())
     });
-    if ps.backlog.is_empty() && !idle_due && ps.proposals.len() == 0 && !deposits_ready {
+    let settles_ready = pp.withdrawals.as_ref().is_some_and(|w| {
+        w.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .has_ready(Instant::now())
+    });
+    if ps.backlog.is_empty()
+        && !idle_due
+        && ps.proposals.len() == 0
+        && !deposits_ready
+        && !settles_ready
+    {
         return;
     }
     let strike = |ps: &mut ProdState, el: &mut ElectState, f: &Follower, why: String| {
@@ -1680,6 +1694,17 @@ async fn produce_tick(
             .for_batch(Instant::now(), room);
         for l in ds {
             leads.push((LeadKind::Deposit(l.tx_id), l.entry, l.blob));
+        }
+    }
+    // E6: the pooled withdrawal settle proofs, lowest escrow Sequence first, in the slots left
+    if let Some(w) = pp.withdrawals.as_ref() {
+        let room = MAX_SIDE_BLOBS.saturating_sub(leads.len() + gov.len());
+        let ws = w
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .for_batch(Instant::now(), room);
+        for l in ws {
+            leads.push((LeadKind::Settle(l.sequence, l.kind), l.entry, l.blob));
         }
     }
     for (e, b) in gov {
@@ -1762,6 +1787,50 @@ async fn produce_tick(
                             ps.e1_retry_at = Some(Instant::now() + pp.e1_refresh);
                         }
                     },
+                    LeadKind::Settle(sequence, kind) => {
+                        let Some(w) = pp.withdrawals.as_ref() else {
+                            continue;
+                        };
+                        let v = w.lock().unwrap_or_else(|e| e.into_inner()).answer(
+                            *sequence,
+                            *kind,
+                            *r,
+                            Instant::now(),
+                        );
+                        use crate::log_withdraw::SettleVerdict as V;
+                        match (v, r) {
+                            (V::Carried, _) => tracing::info!(
+                                seq = head.seq,
+                                sequence,
+                                kind,
+                                "log producer E6: a withdrawal settle is in the log"
+                            ),
+                            (V::Gone, _) => {}
+                            (V::Flip(k), _) => tracing::warn!(
+                                sequence,
+                                kind,
+                                next = k,
+                                "log producer E6: the proof shows the other outcome; proposing it as                                  that kind"
+                            ),
+                            (V::NeedsHistorical, _) => tracing::info!(
+                                sequence,
+                                "log producer E6: the landed ledger is below the pin; the sweep                                  builds the historical proof"
+                            ),
+                            (V::Retry, Err(c)) => tracing::warn!(
+                                code = c,
+                                sequence,
+                                kind,
+                                "log producer E6: the enclave refused a settle for now; retry later"
+                            ),
+                            (_, Err(c)) => tracing::error!(
+                                code = c,
+                                sequence,
+                                kind,
+                                "log producer E6: the enclave refused a settle for good; backing off                                  (an operator should look if it repeats)"
+                            ),
+                            _ => {}
+                        }
+                    }
                     LeadKind::Deposit(tx) => {
                         let Some(d) = pp.deposits.as_ref() else {
                             continue;
@@ -3068,6 +3137,9 @@ mod producer_loop_tests {
         /// E4: every DEPOSIT add as (begin, blob), and the answers to give, in order (None = accept)
         dep_adds: Mutex<Vec<(u32, Vec<u8>)>>,
         dep_answers: Mutex<std::collections::VecDeque<Option<i64>>>,
+        /// E6: every WITHDRAW_SETTLE add as (kind, blob), and the answers to give (None = accept)
+        wds_adds: Mutex<Vec<(u8, Vec<u8>)>>,
+        wds_answers: Mutex<std::collections::VecDeque<Option<i64>>>,
     }
 
     /// `[pk33 | u8 len | DER]`, as the enclave's commit returns it
@@ -3116,6 +3188,20 @@ mod producer_loop_tests {
                 );
                 self.dep_adds.lock().unwrap().push((began, blob.to_vec()));
                 if let Some(Some(c)) = self.dep_answers.lock().unwrap().pop_front() {
+                    return Err(e(c));
+                }
+            }
+            if entry[0] == crate::log_entry::TYPE_WITHDRAW_SETTLE {
+                assert_eq!(
+                    entry,
+                    crate::log_entry::encode_wd_settle(entry[5], blob).unwrap(),
+                    "the entry names its blob"
+                );
+                self.wds_adds
+                    .lock()
+                    .unwrap()
+                    .push((entry[5], blob.to_vec()));
+                if let Some(Some(c)) = self.wds_answers.lock().unwrap().pop_front() {
                     return Err(e(c));
                 }
             }
@@ -3275,6 +3361,8 @@ mod producer_loop_tests {
         propose: mpsc::Sender<crate::log_propose::Local>,
         /// E4: the deposit pool the scanner would fill
         deposits: crate::log_deposit::SharedPool,
+        /// E6: the settle pool the withdrawal sweep would fill
+        withdrawals: crate::log_withdraw::SharedSettlePool,
     }
 
     /// Run the loop with a producer over `pf`, as the producing leader of term 1 (or not).
@@ -3483,6 +3571,8 @@ mod producer_loop_tests {
         let (h2, n2) = (health.clone(), net.clone());
         let deposits: crate::log_deposit::SharedPool = Default::default();
         let d2 = deposits.clone();
+        let withdrawals: crate::log_withdraw::SharedSettlePool = Default::default();
+        let w2 = withdrawals.clone();
         tokio::spawn(async move {
             let x = Synced;
             let parts = LoopParts {
@@ -3507,6 +3597,7 @@ mod producer_loop_tests {
                     manifests: e1_refresh.map(|_| &M as &dyn ManifestSource),
                     e1_refresh: e1_refresh.unwrap_or(Duration::from_secs(60)),
                     deposits: Some(d2),
+                    withdrawals: Some(w2),
                     e2: e2.map(|f| E2Parts {
                         trust: f,
                         proofs: f,
@@ -3539,6 +3630,7 @@ mod producer_loop_tests {
             peers: others,
             propose: p_tx,
             deposits,
+            withdrawals,
         }
     }
 
@@ -3988,6 +4080,75 @@ mod producer_loop_tests {
         assert_eq!(
             p.offer([1; 32], 10, vec![1; 10], Instant::now()),
             crate::log_deposit::Offered::Known
+        );
+    }
+
+    #[tokio::test]
+    async fn pooled_settles_lead_a_batch_and_a_finalize_on_another_tx_goes_again_as_r_a() {
+        use crate::log_entry::{WD_FINALIZE, WD_ROLLBACK_EXPIRED, WD_ROLLBACK_STOLEN};
+        let pf = leak(PF {
+            clock: NOW,
+            ..Default::default()
+        });
+        pf.wds_answers.lock().unwrap().extend([
+            None,
+            Some(crate::log_withdraw::rc::DIFFERENT_CONTENT),
+            None,
+        ]);
+        let r = rig_e1(pf, true, None, None);
+        {
+            let mut w = r.withdrawals.lock().unwrap();
+            w.offer(7, WD_ROLLBACK_EXPIRED, vec![7; 9], Instant::now());
+            w.offer(9, WD_FINALIZE, vec![9; 9], Instant::now());
+        }
+        // no order and no idle batch due: the pooled proofs alone cut a batch; the refused finalize
+        // is proposed again at once as R-a, with the same proof
+        until("the settles are carried", || {
+            pf.wds_adds.lock().unwrap().len() == 3
+        })
+        .await;
+        let adds = pf.wds_adds.lock().unwrap().clone();
+        assert_eq!(adds[0], (WD_ROLLBACK_EXPIRED, vec![7; 9]), "lowest S first");
+        assert_eq!(adds[1], (WD_FINALIZE, vec![9; 9]));
+        assert_eq!(adds[2], (WD_ROLLBACK_STOLEN, vec![9; 9]));
+        for _ in 0..2 {
+            assert!(matches!(ask(&r, place()).await, Reply::Committed { .. }));
+        }
+        assert_eq!(pf.wds_adds.lock().unwrap().len(), 3, "each settled once");
+        assert!(r
+            .withdrawals
+            .lock()
+            .unwrap()
+            .for_batch(Instant::now(), 16)
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_settle_refused_for_now_stays_pooled() {
+        use crate::log_entry::WD_ROLLBACK_EXPIRED;
+        let pf = leak(PF {
+            clock: NOW,
+            ..Default::default()
+        });
+        pf.wds_answers
+            .lock()
+            .unwrap()
+            .push_back(Some(crate::log_withdraw::rc::RB_NOT_PAST_L));
+        let r = rig_e1(pf, true, None, None);
+        r.withdrawals
+            .lock()
+            .unwrap()
+            .offer(7, WD_ROLLBACK_EXPIRED, vec![7; 9], Instant::now());
+        until("tried", || pf.wds_adds.lock().unwrap().len() == 1).await;
+        for _ in 0..2 {
+            assert!(matches!(ask(&r, place()).await, Reply::Committed { .. }));
+        }
+        assert_eq!(pf.wds_adds.lock().unwrap().len(), 1, "waits RETRY_AFTER");
+        let later = Instant::now() + crate::log_withdraw::RETRY_AFTER;
+        assert_eq!(
+            r.withdrawals.lock().unwrap().for_batch(later, 16).len(),
+            1,
+            "kept, and tried again later"
         );
     }
 

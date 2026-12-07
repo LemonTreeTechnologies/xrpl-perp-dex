@@ -882,6 +882,12 @@ impl ReconcileLoopConfig {
         if std::env::var("PERP_WITHDRAWAL_RECONCILE").ok().as_deref() != Some("1") {
             return None;
         }
+        Self::build(escrow)
+    }
+
+    /// The same configuration without the opt-in: in log mode the settle sweep is how a reserved
+    /// withdrawal ever leaves the pending table, so it always runs there.
+    pub fn build(escrow: &str) -> Option<Self> {
         let http = crate::attested_clock::split_urls(
             "XRPL_RPC_URL",
             &[
@@ -1064,6 +1070,261 @@ pub async fn run_withdrawal_reconcile(
     }
 }
 
+// ── #225 log mode: the same proofs, carried as E6 WITHDRAW_SETTLE entries ─────────────────────
+
+/// Under the log the escrow Sequence S of a new withdrawal sits above every reserved slot
+/// (crate::log_withdraw::next_sequence), so a row's S can legitimately be ahead of the escrow's
+/// validated Sequence while an earlier slot is in flight.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogVerdict {
+    /// S was consumed: prove the tx at S (finalize; the enclave answers R-a if it is another tx)
+    Consumed,
+    /// S is the escrow's next Sequence and a validated ledger passed L: R-b
+    Expired,
+    /// not decidable yet (window open, or an earlier slot is still in flight)
+    Pending,
+    /// S is ahead of the escrow's Sequence and L has passed: the Payment can never land, but R-b
+    /// proves only the row AT the escrow's Sequence (perp_withdraw_spv.cpp:140-149), so no E6 can
+    /// settle this row while the slot below it stays unconsumed. Reported, not guessed.
+    Stranded,
+}
+
+pub fn classify_log(escrow_seq: u32, validated: u32, s: u32, l: u32) -> LogVerdict {
+    use std::cmp::Ordering::{Equal, Greater, Less};
+    match escrow_seq.cmp(&s) {
+        Greater => LogVerdict::Consumed,
+        Equal if validated > l => LogVerdict::Expired,
+        Equal => LogVerdict::Pending,
+        Less if validated > l => LogVerdict::Stranded,
+        Less => LogVerdict::Pending,
+    }
+}
+
+/// Which E6 kind proves a consumed slot: the historical one once the pool says the ordinary
+/// finalize was refused below the pin, or once the ledger is older than any buffered validations.
+pub fn consumed_kind(
+    wants_historical: bool,
+    have_validations: bool,
+    beyond_buffer: bool,
+) -> Option<u8> {
+    if wants_historical || (!have_validations && beyond_buffer) {
+        Some(crate::log_entry::WD_FINALIZE_HISTORICAL)
+    } else if have_validations {
+        Some(crate::log_entry::WD_FINALIZE)
+    } else {
+        None
+    }
+}
+
+/// The proof of the tx that consumed S, as (kind, blob). `Err` = not buildable this pass.
+async fn consumed_slot_proof(
+    entry: &PendingWithdrawal,
+    http: &reqwest::Client,
+    url: &str,
+    buffer: &Arc<Mutex<ValidationBuffer>>,
+    validated_idx: u32,
+    rb_fetch: &SpvFetchConfig,
+    wants_historical: bool,
+) -> std::result::Result<(u8, Vec<u8>), String> {
+    let (tx_hash, ledger_index) =
+        find_validated_tx_at_sequence(http, url, &entry.escrow, entry.sequence)
+            .await
+            .map_err(|e| format!("account_tx scan failed: {e:#}"))?
+            .ok_or("slot consumed but the tx at that Sequence is not yet visible in account_tx")?;
+    let target_id = decode_tx_id(&tx_hash).ok_or(format!(
+        "account_tx returned a non-32-byte tx hash {tx_hash}"
+    ))?;
+    let ledger = fetch_full_ledger(http, url, ledger_index)
+        .await
+        .map_err(|e| format!("ledger fetch failed: {e:#}"))?;
+    let target_index = find_target_index(&ledger, &target_id).ok_or(format!(
+        "tx {tx_hash} not yet in fetched ledger {ledger_index}"
+    ))?;
+    let ledger_hash = ledger["ledger_hash"]
+        .as_str()
+        .ok_or("ledger result missing ledger_hash")?
+        .to_string();
+    let validations: Option<Vec<Vec<u8>>> = {
+        let guard = buffer.lock().unwrap_or_else(|p| p.into_inner());
+        guard.get(&ledger_hash).filter(|v| !v.is_empty()).cloned()
+    };
+    let kind = consumed_kind(
+        wants_historical,
+        validations.is_some(),
+        is_beyond_buffer(validated_idx, ledger_index),
+    )
+    .ok_or(format!(
+        "no buffered validations for ledger {ledger_hash} yet"
+    ))?;
+    if kind == crate::log_entry::WD_FINALIZE_HISTORICAL {
+        if !rb_fetch.prefer_getproofpath {
+            return Err("the historical proof needs a patched proof node                         (PERP_WITHDRAWAL_RECONCILE_PROOF_URL)"
+                .into());
+        }
+        let (anchor_hash, anchor_validations) = {
+            let guard = buffer.lock().unwrap_or_else(|p| p.into_inner());
+            guard.newest_with(rb_fetch.quorum)
+        }
+        .ok_or("no recent ledger with a full quorum buffered yet")?;
+        let src = crate::withdrawal_historical::HistoricalSources {
+            history_url: url,
+            proof_url: &rb_fetch.http_url,
+        };
+        let blob = crate::withdrawal_historical::build_historical_proof(
+            http,
+            &src,
+            &anchor_hash,
+            &anchor_validations,
+            &ledger,
+            target_index,
+        )
+        .await
+        .map_err(|e| format!("XHWF proof build failed: {e:#}"))?;
+        return Ok((kind, blob));
+    }
+    let validations = validations.unwrap_or_default();
+    let proof = build_deposit_proof(&ledger, target_index, &validations)
+        .map_err(|e| format!("XDEP proof build failed: {e:#}"))?;
+    Ok((kind, proof.blob))
+}
+
+/// One pass in log mode, on EVERY member: the enclave's own rows (the replicated E5 reserves) are the
+/// work list; each decidable row gets a fresh SPV proof in the settle pool, which the producing
+/// leader carries as E6. Nothing here calls a settle ecall (they are refused under the log). A row
+/// stays listed until an E6 settles it, so every pass re-offers its proof: nothing is dropped for good.
+pub async fn reconcile_sweep_log(
+    cfg: &ReconcileLoopConfig,
+    perp: &PerpClient,
+    http: &reqwest::Client,
+    pool: &crate::log_withdraw::SharedSettlePool,
+    buffer: &Arc<Mutex<ValidationBuffer>>,
+) -> SweepSummary {
+    let mut summary = SweepSummary::default();
+    let rows = match perp.list_pending_withdrawals().await {
+        Ok(Some(p)) => p.rows,
+        Ok(None) => {
+            warn!("log withdrawal sweep: the enclave has no pending-withdrawal listing");
+            return summary;
+        }
+        Err(e) => {
+            warn!(error = %format!("{e:#}"), "log withdrawal sweep: pending listing failed");
+            return summary;
+        }
+    };
+    let seqs: Vec<u32> = rows.iter().map(|r| r.sequence).collect();
+    pool.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain_rows(&seqs);
+    if rows.is_empty() {
+        return summary;
+    }
+    let escrow = cfg.rb_fetch.escrow_account.clone();
+    let url = &cfg.xrpl_http_url;
+    let (escrow_seq, validated) = match (
+        escrow_validated_sequence(http, url, &escrow).await,
+        current_validated_ledger(http, url).await,
+    ) {
+        (Ok(a), Ok(b)) => (a, b),
+        (Err(e), _) | (_, Err(e)) => {
+            warn!(error = %format!("{e:#}"), "log withdrawal sweep: XRPL read failed");
+            return summary;
+        }
+    };
+    for entry in enclave_rows_missing_from_journal(&rows, &[], &escrow) {
+        let s = entry.sequence;
+        let built = match classify_log(escrow_seq, validated, s, entry.last_ledger_sequence) {
+            LogVerdict::Pending => {
+                summary.pending += 1;
+                continue;
+            }
+            LogVerdict::Stranded => {
+                summary.anomaly += 1;
+                tracing::error!(
+                    sequence = s,
+                    escrow_sequence = escrow_seq,
+                    "log withdrawal sweep: the Payment at S can no longer land, but the slot below it                      is unconsumed, so no R-b proof reaches this row; it needs an operator"
+                );
+                continue;
+            }
+            LogVerdict::Consumed => {
+                let historical = pool
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .wants_historical(s);
+                consumed_slot_proof(
+                    &entry,
+                    http,
+                    url,
+                    buffer,
+                    validated,
+                    &cfg.rb_fetch,
+                    historical,
+                )
+                .await
+            }
+            LogVerdict::Expired => fetch_spv_bundle(&cfg.rb_fetch)
+                .await
+                .map(|b| (crate::log_entry::WD_ROLLBACK_EXPIRED, b))
+                .map_err(|e| format!("R-b XSPV bundle fetch failed: {e:#}")),
+        };
+        match built {
+            Ok((kind, blob)) => {
+                let o = pool.lock().unwrap_or_else(|e| e.into_inner()).offer(
+                    s,
+                    kind,
+                    blob,
+                    std::time::Instant::now(),
+                );
+                match o {
+                    crate::log_withdraw::SettleOffered::New => info!(
+                        sequence = s,
+                        kind, "log withdrawal sweep: settle proof pooled for the log"
+                    ),
+                    crate::log_withdraw::SettleOffered::Full => {
+                        warn!(
+                            sequence = s,
+                            "log withdrawal sweep: the settle pool is full"
+                        )
+                    }
+                    _ => {}
+                }
+            }
+            Err(reason) => {
+                summary.deferred += 1;
+                info!(sequence = s, reason = %reason, "log withdrawal sweep: deferred");
+            }
+        }
+    }
+    summary
+}
+
+/// The log-mode loop: a sweep at start, then one per interval.
+pub async fn run_withdrawal_reconcile_log(
+    cfg: ReconcileLoopConfig,
+    perp: PerpClient,
+    pool: crate::log_withdraw::SharedSettlePool,
+    buffer: Arc<Mutex<ValidationBuffer>>,
+) {
+    let http = reqwest::Client::new();
+    let period = std::time::Duration::from_secs(cfg.interval_secs.max(1));
+    info!(
+        interval_secs = cfg.interval_secs,
+        "log withdrawal sweep started (E6 settle proofs for the replicated log)"
+    );
+    loop {
+        let s = reconcile_sweep_log(&cfg, &perp, &http, &pool, &buffer).await;
+        if s != SweepSummary::default() {
+            info!(
+                pending = s.pending,
+                deferred = s.deferred,
+                anomaly = s.anomaly,
+                "log withdrawal sweep complete"
+            );
+        }
+        tokio::time::sleep(period).await;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1121,6 +1382,45 @@ mod tests {
     }
 
     // ── classify: exhaustive decision table ────────────────────────────────
+
+    #[test]
+    fn log_mode_classifies_a_slot_ahead_of_the_escrow_as_pending_until_l_then_stranded() {
+        use LogVerdict::*;
+        assert_eq!(classify_log(101, 50, 100, 140), Consumed);
+        assert_eq!(classify_log(100, 141, 100, 140), Expired);
+        assert_eq!(
+            classify_log(100, 140, 100, 140),
+            Pending,
+            "exactly L can still land"
+        );
+        assert_eq!(
+            classify_log(100, 120, 101, 140),
+            Pending,
+            "S=100 still in flight below it: not an anomaly under the log"
+        );
+        assert_eq!(classify_log(100, 141, 101, 140), Stranded);
+    }
+
+    #[test]
+    fn the_historical_kind_when_asked_or_when_the_validations_are_gone() {
+        use crate::log_entry::{WD_FINALIZE, WD_FINALIZE_HISTORICAL};
+        assert_eq!(consumed_kind(false, true, false), Some(WD_FINALIZE));
+        assert_eq!(consumed_kind(false, true, true), Some(WD_FINALIZE));
+        assert_eq!(
+            consumed_kind(false, false, false),
+            None,
+            "wait for validations"
+        );
+        assert_eq!(
+            consumed_kind(false, false, true),
+            Some(WD_FINALIZE_HISTORICAL)
+        );
+        assert_eq!(
+            consumed_kind(true, true, false),
+            Some(WD_FINALIZE_HISTORICAL),
+            "the enclave refused the ordinary finalize below the pin"
+        );
+    }
 
     #[test]
     fn slot_consumed_when_sequence_moved_past_s() {

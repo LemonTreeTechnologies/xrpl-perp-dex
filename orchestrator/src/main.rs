@@ -36,6 +36,7 @@ mod log_sync; // the XRPL sync gate: server_state, peers, validated-ledger age v
 mod log_transport; // replicated-log fetch protocol (bounded) and log channel types
 mod log_view; // C1: member view reports compared after each seq; odd member, split, leader hold
 mod log_wire; // replicated-log transport framing, fetch checks, certificate assembly
+mod log_withdraw; // E5/E6: withdrawals in replicated-log mode (reserve, payout, settle pool)
 mod log_xfer; // O-c: state transfer between members (wire, codec, sender serve, receiver recover)
 mod membership_admin;
 mod membership_apply;
@@ -3005,6 +3006,8 @@ async fn main() -> Result<()> {
     // #225 E4: in log mode the deposit scanner pools its proofs here and the producing leader carries
     // them into the log; None (legacy mode) keeps the direct deposit ecall.
     let mut log_deposit_pool: Option<log_deposit::SharedPool> = None;
+    // #225 E6: in log mode the withdrawal sweep pools its settle proofs here for the producer.
+    let mut log_settle_pool: Option<log_withdraw::SharedSettlePool> = None;
     // The validations buffer, made here so the log producer's E2 (the XCLK proof of S) reads the same
     // buffer the collectors below fill (they run only when a driver that needs them is on).
     let validation_buffer =
@@ -3079,6 +3082,32 @@ async fn main() -> Result<()> {
                         store_dir: dir.clone(),
                         reads: Arc::new(log_client.clone()),
                         health: log_health.clone(),
+                        // E5: withdrawals need the signers and the p2p co-sign relay; without them
+                        // the route is refused before anything is reserved
+                        withdraw: match (
+                            app_state.signers_config.clone(),
+                            app_state.signing_tx.clone(),
+                        ) {
+                            (Some(signers), Some(signing_tx)) => Some(log_withdraw::LogWithdraw {
+                                escrow: escrow_address.clone(),
+                                quorum: signers.quorum,
+                                chain: Arc::new(log_withdraw::XrplChain {
+                                    xrpl_url: cli.xrpl_url.clone(),
+                                    escrow: escrow_address.clone(),
+                                    perp: PerpClient::new(&cli.enclave_url)?,
+                                }),
+                                payout: Arc::new(log_withdraw::RelayPayout {
+                                    signers,
+                                    signing_tx,
+                                    xrpl_url: cli.xrpl_url.clone(),
+                                    retry: Duration::from_secs(5),
+                                }),
+                            }),
+                            _ => {
+                                warn!("replicated log: no signers / signing relay; POST /v1/withdraw is refused");
+                                None
+                            }
+                        },
                     })
                     .is_err()
                 {
@@ -3125,6 +3154,8 @@ async fn main() -> Result<()> {
                 }
                 let deposit_pool: log_deposit::SharedPool = Default::default();
                 log_deposit_pool = Some(deposit_pool.clone());
+                let settle_pool: log_withdraw::SharedSettlePool = Default::default();
+                log_settle_pool = Some(settle_pool.clone());
                 let same_platform = cli.log_xfer_same_platform;
                 let peers = log_node::other_members(&members, &p2p_node.peer_id);
                 let follower = log_follower::Follower::new(
@@ -3242,6 +3273,7 @@ async fn main() -> Result<()> {
                             manifests: Some(&manifests),
                             e1_refresh: Duration::from_secs(60),
                             deposits: Some(deposit_pool),
+                            withdrawals: Some(settle_pool),
                             e2: e2_collector.as_ref().map(|q| log_node::E2Parts {
                                 trust: &enclave,
                                 proofs: &e2_proofs,
@@ -3772,7 +3804,11 @@ async fn main() -> Result<()> {
     // GAP B withdrawal reconcile (consumer side). Shares the validations collector + buffer:
     // finalize / R-a need the validator signatures for the ledger a withdrawal landed in,
     // exactly as the deposit scanner does.
-    let reconcile_cfg = withdrawal_reconcile::ReconcileLoopConfig::from_env(&escrow_address);
+    let reconcile_cfg = if log_settle_pool.is_some() {
+        withdrawal_reconcile::ReconcileLoopConfig::build(&escrow_address)
+    } else {
+        withdrawal_reconcile::ReconcileLoopConfig::from_env(&escrow_address)
+    };
     if deposit_cfg.is_some() || clock_cfg.is_some() || reconcile_cfg.is_some() {
         // The UNION of whatever both configs name, deduplicated. Either driver alone is
         // enough to want the collector, and if both are on they should not open the same
@@ -3812,7 +3848,21 @@ async fn main() -> Result<()> {
             tokio::spawn(deposit_spv::run_deposit_scanner(dcfg, sink, buffer.clone()));
             info!("deposit-spv ENABLED — scanner PER-NODE (each node SPV-verifies + credits its own enclave; E 2026-10-14)");
         }
-        if let (Some(rcfg), Some(journal)) = (reconcile_cfg, withdrawal_journal.clone()) {
+        let log_sweep = match (reconcile_cfg, log_settle_pool.clone()) {
+            (Some(rcfg), Some(pool)) => {
+                // #225 E6: under the log the settle ecalls are refused; the sweep pools proofs instead
+                tokio::spawn(withdrawal_reconcile::run_withdrawal_reconcile_log(
+                    rcfg,
+                    perp.clone(),
+                    pool,
+                    buffer.clone(),
+                ));
+                info!("log withdrawal sweep ENABLED — E6 settle proofs pooled for the leader (every member)");
+                None
+            }
+            (rcfg, _) => rcfg,
+        };
+        if let (Some(rcfg), Some(journal)) = (log_sweep, withdrawal_journal.clone()) {
             tokio::spawn(withdrawal_reconcile::run_withdrawal_reconcile(
                 rcfg,
                 perp.clone(),

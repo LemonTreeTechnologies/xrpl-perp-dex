@@ -210,6 +210,116 @@ async fn sign_via_p2p(
     }
 }
 
+/// The unsigned multisig Payment from the escrow (`SigningPubKey` empty: every signature rides in
+/// `Signers`). One builder for the legacy route and the log's E5, so the bytes cannot drift.
+pub fn unsigned_payment(
+    escrow: &str,
+    destination: &str,
+    destination_tag: Option<u32>,
+    amount_drops: u64,
+    fee_drops: u64,
+    sequence: u32,
+    last_ledger: u32,
+) -> serde_json::Value {
+    let mut tx = serde_json::json!({
+        "TransactionType": "Payment",
+        "Account": escrow,
+        "Destination": destination,
+        "Amount": format!("{amount_drops}"),
+        "Fee": format!("{fee_drops}"),
+        "Sequence": sequence,
+        "LastLedgerSequence": last_ledger,
+        "SigningPubKey": ""
+    });
+    if let Some(tag) = destination_tag {
+        tx["DestinationTag"] = serde_json::json!(tag);
+    }
+    tx
+}
+
+/// The Payment's for-signing serialisation (signature fields excluded): the bytes every enclave
+/// re-hashes to sign, and, in log mode, the bytes E5 reserves (the sign-only check compares the
+/// single-sign hash of exactly these bytes with the committed row's).
+pub fn for_signing_blob(tx_json: &serde_json::Value) -> Result<Vec<u8>> {
+    let map = tx_json.as_object().context("tx_json is not an object")?;
+    let mut blob = Vec::new();
+    xrpl_mithril_codec::serializer::serialize_json_object(map, &mut blob, true)
+        .map_err(|e| anyhow::anyhow!("serialise for signing failed: {e:?}"))?;
+    Ok(blob)
+}
+
+/// Log mode (#225 E5): the reserve is already in the log, so every member's enclave signs sign-only.
+/// Ask each signer through the p2p relay (this node's own signer is answered locally by the relay)
+/// until the quorum is in, then submit. Nothing is reserved or journalled here.
+pub async fn collect_and_submit(
+    signers_config: &SignersConfig,
+    tx_json: &serde_json::Value,
+    user_id: &str,
+    amount_fp8: u64,
+    auth: &crate::withdraw_auth::WithdrawAuth,
+    signing_tx: &mpsc::Sender<SigningRelay>,
+    xrpl_url: &str,
+) -> Result<String> {
+    let mut collected: Vec<serde_json::Value> = Vec::new();
+    let mut refused: Vec<String> = Vec::new();
+    for signer in &signers_config.signers {
+        if collected.len() >= signers_config.quorum {
+            break;
+        }
+        let account_id = match xrpl_signer::decode_xrpl_address(&signer.xrpl_address) {
+            Ok(id) => id,
+            Err(e) => {
+                refused.push(format!("{}: bad address: {e:#}", signer.name));
+                continue;
+            }
+        };
+        match sign_via_p2p(
+            signing_tx,
+            signer,
+            tx_json,
+            &account_id,
+            30,
+            user_id,
+            amount_fp8,
+            auth,
+        )
+        .await
+        {
+            Ok((der_hex, pubkey_hex)) => collected.push(serde_json::json!({
+                "Signer": {
+                    "Account": signer.xrpl_address,
+                    "SigningPubKey": pubkey_hex,
+                    "TxnSignature": der_hex,
+                }
+            })),
+            Err(e) => refused.push(format!("{}: {e:#}", signer.name)),
+        }
+    }
+    if collected.len() < signers_config.quorum {
+        anyhow::bail!(
+            "only {} of {} signatures ({})",
+            collected.len(),
+            signers_config.quorum,
+            refused.join("; ")
+        );
+    }
+    sort_signers(&mut collected);
+    let mut full = tx_json.clone();
+    full["Signers"] = serde_json::Value::Array(collected);
+    submit_multisigned(xrpl_url, &full).await
+}
+
+/// XRPL canonical order: `Signers` ascending by AccountID bytes.
+fn sort_signers(signers: &mut [serde_json::Value]) {
+    signers.sort_by(|a, b| {
+        let addr_a = a["Signer"]["Account"].as_str().unwrap_or("");
+        let addr_b = b["Signer"]["Account"].as_str().unwrap_or("");
+        let id_a = xrpl_signer::decode_xrpl_address(addr_a).unwrap_or([0xff; 20]);
+        let id_b = xrpl_signer::decode_xrpl_address(addr_b).unwrap_or([0xff; 20]);
+        id_a.cmp(&id_b)
+    });
+}
+
 // ── Main withdrawal flow ──────────────────────────────────────────
 
 /// Submit a multisig withdrawal: margin check in enclave + 2-of-N signing.
@@ -292,19 +402,15 @@ pub async fn process_withdrawal(
     let amount_fp8 = amount_drops
         .checked_mul(100)
         .context("withdrawal amount overflows fp8")?;
-    let mut tx_json = serde_json::json!({
-        "TransactionType": "Payment",
-        "Account": escrow_address,
-        "Destination": req.destination,
-        "Amount": format!("{}", amount_drops),
-        "Fee": fee,
-        "Sequence": sequence,
-        "LastLedgerSequence": last_ledger_u32,
-        "SigningPubKey": ""
-    });
-    if let Some(tag) = req.destination_tag {
-        tx_json["DestinationTag"] = serde_json::json!(tag);
-    }
+    let tx_json = unsigned_payment(
+        escrow_address,
+        &req.destination,
+        req.destination_tag,
+        amount_drops,
+        12 * (1 + signers_config.quorum as u64),
+        sequence,
+        last_ledger_u32,
+    );
     let tx_map = tx_json.as_object().context("tx_json is not an object")?;
 
     info!(
@@ -520,13 +626,7 @@ pub async fn process_withdrawal(
     }
 
     // Step 5: Sort Signers by AccountID (ascending bytes — XRPL canonical order)
-    collected_signers.sort_by(|a, b| {
-        let addr_a = a["Signer"]["Account"].as_str().unwrap_or("");
-        let addr_b = b["Signer"]["Account"].as_str().unwrap_or("");
-        let id_a = xrpl_signer::decode_xrpl_address(addr_a).unwrap_or([0xff; 20]);
-        let id_b = xrpl_signer::decode_xrpl_address(addr_b).unwrap_or([0xff; 20]);
-        id_a.cmp(&id_b)
-    });
+    sort_signers(&mut collected_signers);
 
     // Step 6: Submit via submit_multisigned RPC
     let mut full_tx = tx_json.clone();
@@ -680,7 +780,7 @@ pub async fn run_delivery_loop(
 // ── XRPL RPC helpers ──────────────────────────────────────────────
 
 /// Fetch account Sequence number from XRPL.
-async fn fetch_account_sequence(xrpl_url: &str, account: &str) -> Result<u32> {
+pub(crate) async fn fetch_account_sequence(xrpl_url: &str, account: &str) -> Result<u32> {
     let client = reqwest::Client::new();
     let resp: serde_json::Value = client
         .post(xrpl_url)
