@@ -86,7 +86,8 @@
 
 В этом режиме остальные торговые маршруты (`POST /v1/positions/*`, `/v1/account/trades`,
 `/v1/account/funding`, `/v1/markets/{m}/ticker|trades|funding`, `/v1/withdraw`,
-`/v1/deposit-binding`, `DELETE /v1/orders`) отвечают `503`.
+`DELETE /v1/orders`) отвечают `503`. `POST /v1/deposit-binding` обслуживает лидер по телу, подписанному
+владельцем (`PERP_BIND_AUTH_v1`, см. `frontend-api-guide.md` §4a).
 `/v1/system/status` продолжает работать.
 
 ## Тело ордера

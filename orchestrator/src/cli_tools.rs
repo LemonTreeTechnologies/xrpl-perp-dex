@@ -2125,6 +2125,66 @@ pub async fn cli_withdraw(
     Ok(())
 }
 
+// ── deposit binding (PERP_BIND_AUTH_v1) ──────────────────────────
+
+/// The `/v1/deposit-binding` body for one probe deposit, signed by `seed`'s key over the
+/// PERP_BIND_AUTH_v1 statement (crate::bind_auth). Offline: nothing is sent. `sender` defaults to
+/// the key's own address (v1 binds self-deposits only).
+pub fn deposit_binding_body(
+    seed: &str,
+    escrow: &str,
+    sender: Option<&str>,
+    dest_tag: u32,
+    probe_tx_hash: &str,
+    expiry: u64,
+) -> Result<serde_json::Value> {
+    let keypair = derive_keypair_from_seed(seed)?;
+    let escrow_id = crate::xrpl_signer::decode_xrpl_address(escrow).context("invalid --escrow")?;
+    let sender = sender.unwrap_or(&keypair.address);
+    let sender_id = crate::xrpl_signer::decode_xrpl_address(sender).context("invalid --sender")?;
+    let binder_id = crate::xrpl_signer::decode_xrpl_address(&keypair.address)?;
+    let probe: [u8; 32] = hex::decode(probe_tx_hash)
+        .ok()
+        .and_then(|v| v.try_into().ok())
+        .context("--probe-tx-hash must be 64 hex chars")?;
+    let msg =
+        crate::bind_auth::message(&escrow_id, &sender_id, dest_tag, &probe, &binder_id, expiry);
+    let sig = keypair.sign_hash(&crate::bind_auth::digest(&msg))?;
+    Ok(serde_json::json!({
+        "sender_addr": sender,
+        "dest_tag": dest_tag,
+        "probe_tx_hash": hex::encode(probe),
+        "expiry": expiry,
+        "pubkey": keypair.compressed_pubkey_hex,
+        "sig": hex::encode(sig),
+    }))
+}
+
+/// Print the signed `/v1/deposit-binding` body. `valid_secs` from now (ripple epoch) unless an
+/// explicit `expiry` is given.
+pub fn cli_sign_deposit_binding(
+    seed: &str,
+    escrow: &str,
+    sender: Option<&str>,
+    dest_tag: u32,
+    probe_tx_hash: &str,
+    expiry: Option<u64>,
+    valid_secs: u64,
+) -> Result<()> {
+    let expiry = match expiry {
+        Some(e) => e,
+        None => std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_secs()
+            .checked_sub(crate::price_publisher::RIPPLE_EPOCH_OFFSET_SECS)
+            .and_then(|t| t.checked_add(valid_secs))
+            .context("clock before the ripple epoch, or expiry overflow")?,
+    };
+    let body = deposit_binding_body(seed, escrow, sender, dest_tag, probe_tx_hash, expiry)?;
+    println!("{}", serde_json::to_string_pretty(&body)?);
+    Ok(())
+}
+
 // ── balance (Bug 4) ────────────────────────────────────────────
 
 pub async fn cli_balance(api_url: &str, seed: &str) -> Result<()> {
@@ -2501,6 +2561,60 @@ mod tests {
         assert_eq!(
             hex::encode(&sig),
             "304402205d53d458b0c38102e8d66ad1e43d7c0b4ce306b6deac566d62ed4cc4000a06b102205fec66580286af1ca7a4be16e27bc5d09a14701da8253426035a693a15d608de"
+        );
+    }
+
+    /// PERP_BIND_AUTH_v1 end to end from the published XRPL vector seed: the CLI's body parses
+    /// (crate::bind_auth) and its signature verifies over the statement the enclave rebuilds.
+    #[test]
+    fn deposit_binding_signed_by_a_known_seed() {
+        use k256::ecdsa::signature::hazmat::PrehashVerifier;
+        let escrow = crate::membership_projection::account_id_to_r_address(&[0x11; 20]);
+        let probe = "a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf";
+        let b = deposit_binding_body(
+            "snoPBrXtMeMyMHUVTgbuqAfg1SUTb",
+            &escrow,
+            None,
+            7,
+            probe,
+            800_000_030,
+        )
+        .unwrap();
+        assert_eq!(b["sender_addr"], "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh");
+        // RFC 6979: deterministic, so the exact bytes are pinned on both sides (the enclave's
+        // test_perp_deposit.cpp verifies this signature).
+        assert_eq!(
+            b["sig"],
+            "3045022100fa76635afe090c9e9b39aefd911d1809689326312f6b30f20d636cba9215c26902203c2d0a290a1b43ef79016850356d9975559ed24bd0652efcdaedf4b546a29c1b"
+        );
+        let r = crate::bind_auth::parse_request(b.to_string().as_bytes()).unwrap();
+        assert_eq!(r.user_id, "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh");
+        let binder = crate::xrpl_signer::decode_xrpl_address(&r.user_id).unwrap();
+        let m = crate::bind_auth::message(
+            &[0x11; 20],
+            &binder,
+            7,
+            &r.probe_tx_hash,
+            &binder,
+            800_000_030,
+        );
+        let vk = k256::ecdsa::VerifyingKey::from_sec1_bytes(&r.pubkey).unwrap();
+        let sig = k256::ecdsa::Signature::from_der(&r.sig).unwrap();
+        assert!(vk
+            .verify_prehash(&crate::bind_auth::digest(&m), &sig)
+            .is_ok());
+        let other = crate::bind_auth::message(
+            &[0x12; 20],
+            &binder,
+            7,
+            &r.probe_tx_hash,
+            &binder,
+            800_000_030,
+        );
+        assert!(
+            vk.verify_prehash(&crate::bind_auth::digest(&other), &sig)
+                .is_err(),
+            "not for another escrow"
         );
     }
 

@@ -8,6 +8,7 @@ mod admin_listen;
 mod api;
 mod attested_clock;
 mod auth;
+mod bind_auth; // REQ-20: the binder's PERP_BIND_AUTH_v1 statement (deposit binding)
 mod bootstrap_http;
 mod bootstrap_join;
 mod cli_tools;
@@ -234,6 +235,35 @@ enum Command {
         /// XRPL DestinationTag (required for exchange addresses)
         #[arg(long)]
         destination_tag: Option<u32>,
+    },
+
+    /// Sign a deposit binding (PERP_BIND_AUTH_v1) for one probe deposit and print the
+    /// `/v1/deposit-binding` body. Offline: nothing is sent.
+    SignDepositBinding {
+        /// XRPL seed (secret). Prefer --seed-file: argv is visible to every local user.
+        #[arg(long)]
+        seed: Option<String>,
+        /// File holding the XRPL seed (0600)
+        #[arg(long)]
+        seed_file: Option<std::path::PathBuf>,
+        /// The cluster escrow r-address (part of what the binder signs)
+        #[arg(long)]
+        escrow: String,
+        /// The probe's sender r-address (default: the key's own address)
+        #[arg(long)]
+        sender: Option<String>,
+        /// The probe's DestinationTag
+        #[arg(long)]
+        dest_tag: u32,
+        /// The probe's tx hash (64 hex chars)
+        #[arg(long)]
+        probe_tx_hash: String,
+        /// Expiry, ripple-epoch seconds (default: now + --valid-secs)
+        #[arg(long)]
+        expiry: Option<u64>,
+        /// Seconds the authorisation stays valid when --expiry is not given
+        #[arg(long, default_value_t = 300)]
+        valid_secs: u64,
     },
 
     /// Query account balance with authentication.
@@ -1253,6 +1283,27 @@ async fn main() -> Result<()> {
                 nonce,
             )
             .await;
+        }
+        Some(Command::SignDepositBinding {
+            seed,
+            seed_file,
+            escrow,
+            sender,
+            dest_tag,
+            probe_tx_hash,
+            expiry,
+            valid_secs,
+        }) => {
+            let seed = cli_tools::resolve_seed(seed.as_deref(), seed_file.as_deref(), "seed")?;
+            return cli_tools::cli_sign_deposit_binding(
+                &seed,
+                &escrow,
+                sender.as_deref(),
+                dest_tag,
+                &probe_tx_hash,
+                expiry,
+                valid_secs,
+            );
         }
         Some(Command::Balance {
             api,

@@ -31,10 +31,10 @@ pub const UNL_POLICY_LEN: usize = 88;
 pub const BINDING_LEN: usize = 64;
 /// E4: blob_hash 32, the SPV proof (perp_log.h:49).
 pub const DEPOSIT_LEN: usize = 32;
-/// E3's side blob: the signed body is 1..=8192 bytes (perp_log.cpp parse_binding_blob).
-pub const BIND_BODY_MAX: usize = 8192;
-/// E3's side blob: the signature field is exactly 64 bytes (PERP_LOG_BIND_DATA_LEN, perp_log.h).
-pub const BIND_SIG_LEN: usize = 64;
+/// E3's side blob: the binder's signature is 8..=72 bytes (perp_log.cpp parse_binding_blob,
+/// BAUTH_SIG_MIN..WAUTH_SIG_MAX).
+pub const BIND_SIG_MIN: usize = crate::bind_auth::SIG_MIN;
+pub const BIND_SIG_MAX: usize = crate::bind_auth::SIG_MAX;
 
 pub const TYPE_PLACE: u8 = 1;
 pub const TYPE_CANCEL: u8 = 2;
@@ -235,39 +235,40 @@ pub fn encode_deposit(proof: &[u8]) -> Vec<u8> {
     v
 }
 
-/// E3: the user's signed binding request, as the enclave reads it.
+/// E3: the binder's PERP_BIND_AUTH_v1 authorisation, as the enclave reads it. The probe's tx hash
+/// rides in the entry; the escrow and the time are the enclave's own.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Binding {
     pub probe_tx_hash: [u8; 32],
-    pub signed_body: Vec<u8>,
-    pub signature: Vec<u8>,
-    pub signer_pubkey: [u8; 33],
     pub user_id: String,
-    pub sender_addr: String,
+    pub pubkey: [u8; 33],
+    pub sig: Vec<u8>,
+    pub sender_account_id: [u8; 20],
     pub dest_tag: u32,
+    pub expiry: u64,
 }
 
-/// E3's side blob: `[u16 BE body_len (1..8192) | signed_body | signature 64 | signer_pubkey 33 |
-/// user_id 36 | sender_addr 36 | dest_tag u32 BE]`, nothing after (perp_log.h, PERP_LOG_BIND_DATA_LEN).
+/// E3's side blob: `[user_id 36 | pubkey 33 | u8 sig_len (8..=72) | sig | sender AccountID 20 |
+/// dest_tag u32 BE | expiry u64 BE]`, nothing after (perp_log.h, PERP_LOG_BIND_DATA_LEN /
+/// PERP_LOG_BIND_TAIL_LEN).
 pub fn binding_blob(b: &Binding) -> Result<Vec<u8>> {
-    let n = b.signed_body.len();
+    let n = b.sig.len();
     ensure!(
-        (1..=BIND_BODY_MAX).contains(&n),
-        "signed body length {n} not in 1..={BIND_BODY_MAX}"
+        (BIND_SIG_MIN..=BIND_SIG_MAX).contains(&n),
+        "binding signature length {n} not in {BIND_SIG_MIN}..={BIND_SIG_MAX}"
     );
     ensure!(
-        b.signature.len() == BIND_SIG_LEN,
-        "the binding signature field is exactly {BIND_SIG_LEN} bytes, got {}",
-        b.signature.len()
+        b.pubkey[0] != 0xED || n == 64,
+        "an ed25519 signature is exactly 64 bytes"
     );
-    let mut v = Vec::with_capacity(2 + n + BIND_SIG_LEN + 33 + 2 * USER_ID_SIZE + 4);
-    v.extend_from_slice(&(n as u16).to_be_bytes()); // n <= 8192, checked above
-    v.extend_from_slice(&b.signed_body);
-    v.extend_from_slice(&b.signature);
-    v.extend_from_slice(&b.signer_pubkey);
+    let mut v = Vec::with_capacity(USER_ID_SIZE + 33 + 1 + n + 20 + 4 + 8);
     put_uid(&mut v, &b.user_id)?;
-    put_uid(&mut v, &b.sender_addr)?;
+    v.extend_from_slice(&b.pubkey);
+    v.push(n as u8); // n <= 72, checked above
+    v.extend_from_slice(&b.sig);
+    v.extend_from_slice(&b.sender_account_id);
     v.extend_from_slice(&b.dest_tag.to_be_bytes());
+    v.extend_from_slice(&b.expiry.to_be_bytes());
     Ok(v)
 }
 
@@ -430,60 +431,63 @@ mod tests {
     }
 
     /// E3's blob, by hand from perp_log.h (the E3 comment) and parse_binding_blob (perp_log.cpp):
-    /// body_len = blob[0]<<8 | blob[1]; sig @2+n (64); pubkey @+64 (33); user_id @+97 (36);
-    /// sender @+133 (36); dest_tag get_u32 (BE) @+169; total 2 + n + 173.
+    /// user_id @0 (36); pubkey @36 (33); sl = blob[69]; sig @70 (sl); sender @70+sl (20);
+    /// dest_tag get_u32 (BE) @90+sl; expiry get_u64 (BE) @94+sl; total 70 + sl + 32.
     #[test]
     fn binding_blob_matches_the_enclave_parser() {
         let b = Binding {
             probe_tx_hash: [0; 32],
-            signed_body: b"{}".to_vec(),
-            signature: vec![0x11; 64],
-            signer_pubkey: [0x02; 33],
             user_id: "rU".into(),
-            sender_addr: "rS".into(),
+            pubkey: [0x02; 33],
+            sig: vec![0x11; 70],
+            sender_account_id: [0x22; 20],
             dest_tag: 0x0A0B0C0D,
+            expiry: 0x0102030405060708,
         };
-        let mut expected = String::from("0002");
-        expected += "7B7D";
-        expected += &"11".repeat(64);
+        let mut expected = format!("7255{}", "00".repeat(34));
         expected += &"02".repeat(33);
-        expected += &format!("7255{}", "00".repeat(34));
-        expected += &format!("7253{}", "00".repeat(34));
+        expected += "46";
+        expected += &"11".repeat(70);
+        expected += &"22".repeat(20);
         expected += "0A0B0C0D";
+        expected += "0102030405060708";
         let got = binding_blob(&b).unwrap();
         assert_eq!(hex::encode_upper(&got), expected);
-        assert_eq!(got.len(), 2 + 2 + 64 + 33 + 36 + 36 + 4);
+        assert_eq!(got.len(), 36 + 33 + 1 + 70 + 20 + 4 + 8);
     }
 
     #[test]
     fn a_binding_the_enclave_would_refuse_is_not_framed() {
         let ok = Binding {
             probe_tx_hash: [0; 32],
-            signed_body: vec![1; BIND_BODY_MAX],
-            signature: vec![0x11; 64],
-            signer_pubkey: [0x02; 33],
             user_id: "rU".into(),
-            sender_addr: "rS".into(),
+            pubkey: [0x02; 33],
+            sig: vec![0x30; 72],
+            sender_account_id: [0x22; 20],
             dest_tag: 1,
+            expiry: 1,
         };
-        assert!(binding_blob(&ok).is_ok(), "8192 is the largest body");
+        assert!(binding_blob(&ok).is_ok(), "72 is the longest signature");
         let mut b = ok.clone();
-        b.signed_body = vec![1; BIND_BODY_MAX + 1];
-        assert!(binding_blob(&b).is_err(), "body over 8192");
-        b.signed_body.clear();
-        assert!(binding_blob(&b).is_err(), "empty body");
+        b.sig = vec![0x30; 8];
+        assert!(binding_blob(&b).is_ok(), "8 is the shortest signature");
+        b.sig = vec![0x30; 73];
+        assert!(binding_blob(&b).is_err(), "signature over 72");
+        b.sig = vec![0x30; 7];
+        assert!(binding_blob(&b).is_err(), "signature under 8");
+        b.sig.clear();
+        assert!(binding_blob(&b).is_err(), "empty signature");
         let mut b = ok.clone();
-        b.signature = vec![0x30; 71];
-        assert!(
-            binding_blob(&b).is_err(),
-            "a 71-byte DER does not fit the 64-byte field"
-        );
+        b.pubkey[0] = 0xED;
+        assert!(binding_blob(&b).is_err(), "ed25519 signature must be 64");
+        b.sig = vec![0x11; 64];
+        assert!(binding_blob(&b).is_ok(), "ed25519 with 64");
         let mut b = ok.clone();
         b.user_id = "r".repeat(36);
         assert!(binding_blob(&b).is_err(), "user id with no NUL");
         let mut b = ok;
-        b.sender_addr = String::new();
-        assert!(binding_blob(&b).is_err(), "empty sender");
+        b.user_id = String::new();
+        assert!(binding_blob(&b).is_err(), "empty user id");
     }
 
     #[test]
