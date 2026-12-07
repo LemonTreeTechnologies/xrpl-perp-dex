@@ -68,6 +68,7 @@ mod quorum_bundle;
 mod rate_limit;
 mod reserves_baseline; // AC-BASE — one-time custody-baseline ceremony (hash + recovery + bundle)
 mod reserves_publisher; // #131 3d — Tier-1 reserves publisher
+mod reserves_snapshot; // #131 cross-asset reserves check, versioned snapshot (v3 encoding + recompute)
 mod safe_governance; // #131 Safe owner-management calldata + signature ordering
 mod safe_projection; // #131 the Safe owner set as a projection of sealed membership
 mod session_key_revoke; // rotate a leaked session key out of existence, with a live-key guard
