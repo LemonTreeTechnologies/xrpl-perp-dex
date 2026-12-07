@@ -156,12 +156,18 @@ pub enum Req {
         entry: Vec<u8>,
         blob: Vec<u8>,
     },
+    /// E5: a user's authorised withdrawal: the WITHDRAW_RESERVE entry and its side blob (the Payment
+    /// and the authorisation). Answered `Committed` with `order_id` 0.
+    Withdraw {
+        entry: Vec<u8>,
+        blob: Vec<u8>,
+    },
 }
 
 impl Req {
     /// Whether the request carries a side blob (it takes one of the record's PERP_LOG_MAX_BLOBS slots).
     pub fn has_blob(&self) -> bool {
-        matches!(self, Req::Bind { .. })
+        matches!(self, Req::Bind { .. } | Req::Withdraw { .. })
     }
 }
 
@@ -510,7 +516,7 @@ pub async fn produce(
     let mut it = reqs.into_iter();
     while let Some(p) = it.next() {
         match p.req {
-            Req::Bind { entry, blob } => {
+            Req::Bind { entry, blob } | Req::Withdraw { entry, blob } => {
                 let r = match enc.add(&entry, &blob).await {
                     Ok(()) => {
                         lead_blobs.push(blob);
@@ -523,7 +529,7 @@ pub async fn produce(
                             let rest: Vec<Pending> = it.collect();
                             replies.push((p.reply, Err(Reply::Failed(format!("{e}")))));
                             return wedge(
-                                format!("a binding's outcome is unknown ({e})"),
+                                format!("a side-blob request's outcome is unknown ({e})"),
                                 run,
                                 replies,
                                 rest,
@@ -751,6 +757,7 @@ mod tests {
         clock: u64,
         /// E3: every DEPOSIT_BINDING add is refused with this code
         bind_refusal: Option<i64>,
+        wd_refusal: Option<i64>,
     }
 
     struct Fake(Mutex<St>);
@@ -852,6 +859,13 @@ mod tests {
                         return Err(err(c));
                     }
                     s.accepted.push(format!("BIND {}", blob.len()));
+                }
+                crate::log_entry::TYPE_WITHDRAW_RESERVE => {
+                    assert_eq!(&e[5..37], &sha(blob), "the entry names its blob");
+                    if let Some(c) = s.wd_refusal {
+                        return Err(err(c));
+                    }
+                    s.accepted.push(format!("WD {}", blob.len()));
                 }
                 crate::log_entry::TYPE_PLACE => {
                     let id = be64(b, 0);
@@ -1432,6 +1446,44 @@ mod tests {
             *side_blobs,
             crate::log_entry::frame_side_blobs(&[vec![0xB0; 3], vec![0xB0; 4]]).unwrap()
         );
+    }
+
+    fn wd(n: usize) -> Req {
+        let blob = vec![0xD0; n];
+        Req::Withdraw {
+            entry: crate::log_entry::encode_wd_reserve(&blob),
+            blob,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_withdrawal_reserve_rides_the_batch_and_its_blob_the_record() {
+        let f = fake(vec![]);
+        let (end, _) = run(&f, vec![wd(5), bind(3)]).await;
+        let (replies, _) = committed(&end);
+        assert_eq!(replies[0].1, Ok(0), "a reserve is answered committed");
+        assert_eq!(accepted(&f), vec!["WD 5", "BIND 3"]);
+        let BatchEnd::Committed { side_blobs, .. } = &end else {
+            unreachable!()
+        };
+        assert_eq!(
+            *side_blobs,
+            crate::log_entry::frame_side_blobs(&[vec![0xD0; 5], vec![0xB0; 3]]).unwrap()
+        );
+        assert!(wd(1).has_blob(), "a reserve takes a side-blob slot");
+    }
+
+    #[tokio::test]
+    async fn a_refused_reserve_is_answered_with_its_code_and_leaves_no_blob() {
+        let f = fake(vec![]);
+        f.0.lock().unwrap().wd_refusal = Some(-2004);
+        let (end, _) = run(&f, vec![wd(5)]).await;
+        let (replies, _) = committed(&end);
+        assert_eq!(replies[0].1, Err(Reply::Refused(-2004)));
+        let BatchEnd::Committed { side_blobs, .. } = &end else {
+            unreachable!()
+        };
+        assert!(side_blobs.is_empty());
     }
 
     #[tokio::test]
