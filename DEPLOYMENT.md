@@ -170,7 +170,7 @@ cargo build --release
   --api-listen 127.0.0.1:3000 \
   --xrpl-url https://s1.ripple.com:51234 \
   --escrow-address r4rwwSM9PUu7VcvPRWdu9pmZpmhCZS9mmc \
-  --database-url 'postgres://perp:perp_dex_2026@localhost/perp_dex' \
+  --database-url 'postgres://perp:${PERP_DB_PASSWORD}@localhost/perp_dex' \
   --signers-config /path/to/multisig_escrow_mainnet.json \
   --priority 0 \
   --vault-mm \
