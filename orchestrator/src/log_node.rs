@@ -3043,6 +3043,9 @@ mod producer_loop_tests {
 
     const NOW: u64 = 800_000_000;
 
+    /// E2: (begin, entry, blob)
+    type E2Add = (u32, Vec<u8>, Vec<u8>);
+
     #[derive(Default)]
     struct PF {
         begin_rc: Option<i64>,
@@ -3064,7 +3067,7 @@ mod producer_loop_tests {
         adds: Mutex<Vec<(u32, u8)>>,
         gov_answers: Mutex<std::collections::VecDeque<Option<i64>>>,
         /// E2: every UNL_POLICY add as (begin, entry, blob)
-        e2_adds: Mutex<Vec<(u32, Vec<u8>, Vec<u8>)>>,
+        e2_adds: Mutex<Vec<E2Add>>,
         /// E4: every DEPOSIT add as (begin, blob), and the answers to give, in order (None = accept)
         dep_adds: Mutex<Vec<(u32, Vec<u8>)>>,
         dep_answers: Mutex<std::collections::VecDeque<Option<i64>>>,
