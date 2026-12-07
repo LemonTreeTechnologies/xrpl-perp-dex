@@ -55,7 +55,7 @@ pub struct SnapshotV3 {
 }
 
 impl SnapshotV3 {
-    /// The exact 137-byte preimage (big-endian fields after the domain).
+    /// The exact 145-byte preimage (SNAP_V3_LEN) (big-endian fields after the domain).
     pub fn preimage(&self) -> [u8; SNAP_V3_LEN] {
         let mut b = [0u8; SNAP_V3_LEN];
         let mut o = 0usize;
