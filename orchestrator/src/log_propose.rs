@@ -95,6 +95,45 @@ pub fn check_blob(kind: u8, b: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// One E9 allowlist operation: the inputs of the enclave's governance step (trusted_mrenclaves_next).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AllowlistOp {
+    /// 1 add, 2 remove
+    pub op: u8,
+    pub mrenclave: [u8; 32],
+    pub escrow: [u8; 20],
+    pub proposed_epoch: u64,
+    pub prev_allowlist_hash: [u8; 32],
+}
+
+/// The E9 side blob, exactly as perp_log.h `PERP_LOG_ALLOWLIST` decodes it:
+///   op u8 | mrenclave 32 | escrow 20 | u64 BE proposed_epoch | prev_allowlist_hash 32 |
+///   u32 BE len | quorum bundle (>= 8) | u32 BE len | repro bundle (empty for a remove) |
+///   u32 BE len | governance descriptor signatures (64-byte ed25519 each)
+/// and nothing after. Checked against [`check_blob`] before it is returned.
+pub fn encode_allowlist(
+    a: &AllowlistOp,
+    quorum_bundle: &[u8],
+    repro_bundle: &[u8],
+    descriptor_sigs: &[u8],
+) -> Result<Vec<u8>> {
+    let mut b = Vec::with_capacity(
+        ALLOW_FIXED + 12 + quorum_bundle.len() + repro_bundle.len() + descriptor_sigs.len(),
+    );
+    b.push(a.op);
+    b.extend_from_slice(&a.mrenclave);
+    b.extend_from_slice(&a.escrow);
+    b.extend_from_slice(&a.proposed_epoch.to_be_bytes());
+    b.extend_from_slice(&a.prev_allowlist_hash);
+    for part in [quorum_bundle, repro_bundle, descriptor_sigs] {
+        let n = u32::try_from(part.len()).map_err(|_| anyhow::anyhow!("an E9 part is too long"))?;
+        b.extend_from_slice(&n.to_be_bytes());
+        b.extend_from_slice(part);
+    }
+    check_blob(TYPE_ALLOWLIST, &b)?;
+    Ok(b)
+}
+
 /// The log entry for a proposal: header (type, body length 32, big-endian) and the blob's SHA-256.
 pub fn entry(kind: u8, blob: &[u8]) -> Vec<u8> {
     let mut e = Vec::with_capacity(5 + 32);
@@ -158,6 +197,12 @@ impl Book {
         self.held.len()
     }
 
+    /// How many proposals are held and not expired at `now` (the expired ones are dropped).
+    pub fn live(&mut self, now: Instant) -> usize {
+        self.expire(now);
+        self.held.len()
+    }
+
     /// The lead entries for the next batch: every held E9 in arrival order, then the oldest E8 (at most
     /// one, last). Returns (entry, blob) pairs and whether an E8 is among them (then the batch takes no
     /// orders).
@@ -174,6 +219,22 @@ impl Book {
             out.push((entry(h.kind, &h.blob), h.blob.clone()));
         }
         (out, e8.is_some())
+    }
+
+    /// A batch this member applied carried these side blobs (the record's framed section): every held
+    /// proposal among them is in the log and leaves the book. Without this only the leader settled a
+    /// proposal; the other members kept their copies until the TTL. Returns how many left.
+    pub fn settle_carried(&mut self, side_blobs: &[u8]) -> usize {
+        if self.held.is_empty() {
+            return 0;
+        }
+        let before = self.held.len();
+        if let Ok(blobs) = crate::log_entry::split_side_blobs(side_blobs) {
+            for b in blobs {
+                self.settle(&b);
+            }
+        }
+        before - self.held.len()
     }
 
     /// The enclave answered this blob at `add` (accepted or refused): it leaves the book.
@@ -411,5 +472,76 @@ mod tests {
             Added::New
         );
         assert_eq!(bk.len(), 1, "the expired ones are gone");
+    }
+
+    /// Golden vector: the bytes the enclave's own SIM harness builds for an E9 (log-harness.py [16],
+    /// `e9()`, enclave main 9ec71268), recomputed with that function verbatim over these inputs: the
+    /// harness measurement, escrow 00..13, epoch 1, prev = the implicit genesis allowlist digest of that
+    /// escrow, parts Q×9 / R×5 / D×64. The blob's SHA-256 and the entry are pinned.
+    #[test]
+    fn the_e9_blob_is_the_enclaves_layout() {
+        let h32 = |s: &str| -> [u8; 32] { hex::decode(s).unwrap().try_into().unwrap() };
+        let a = AllowlistOp {
+            op: 1,
+            mrenclave: h32("2e4c8ee53a2404f1fc1e80c471fc52ec6c01266e36896b83e6b2c70cd9445b05"),
+            escrow: core::array::from_fn(|i| i as u8),
+            proposed_epoch: 1,
+            prev_allowlist_hash: h32(
+                "a0235de011b7393dceadad976f7147ad9de70ffc7c26bcd150f4a5c74293164c",
+            ),
+        };
+        let b = encode_allowlist(&a, &[b'Q'; 9], &[b'R'; 5], &[b'D'; 64]).unwrap();
+        assert_eq!(b.len(), 183);
+        assert_eq!(
+            hex::encode(Sha256::digest(&b)),
+            "7e695b1ea36e4db44af357724b484f55497c9b74ec8b74871bf59ae7cb98ace6"
+        );
+        assert_eq!(
+            hex::encode(entry(TYPE_ALLOWLIST, &b)),
+            "0d000000207e695b1ea36e4db44af357724b484f55497c9b74ec8b74871bf59ae7cb98ace6"
+        );
+        // the fields sit where the enclave's apply reads them (b[0], b+1, b+33, get_u64(b+53), b+61)
+        assert_eq!(b[0], 1);
+        assert_eq!(&b[1..33], &a.mrenclave);
+        assert_eq!(&b[33..53], &a.escrow);
+        assert_eq!(&b[53..61], &1u64.to_be_bytes());
+        assert_eq!(&b[61..93], &a.prev_allowlist_hash);
+        assert_eq!(&b[93..97], &9u32.to_be_bytes());
+        // a remove carries an empty repro part; a quorum bundle under 8 bytes is refused before sending
+        let rm = AllowlistOp { op: 2, ..a.clone() };
+        assert!(encode_allowlist(&rm, &[b'Q'; 9], &[], &[b'D'; 64]).is_ok());
+        assert!(encode_allowlist(&a, &[b'Q'; 7], &[b'R'; 5], &[b'D'; 64]).is_err());
+        let bad = AllowlistOp { op: 3, ..a };
+        assert!(encode_allowlist(&bad, &[b'Q'; 9], &[], &[b'D'; 64]).is_err());
+    }
+
+    #[test]
+    fn live_counts_only_unexpired_proposals() {
+        let now = Instant::now();
+        let mut bk = Book::default();
+        bk.add(TYPE_ALLOWLIST, e9(1, [b"QUORUMOK", b"R", b"D"]), now);
+        assert_eq!(bk.live(now), 1);
+        assert_eq!(bk.live(now + TTL), 0);
+    }
+
+    #[test]
+    fn a_member_drops_its_copy_once_an_applied_batch_carries_it() {
+        let now = Instant::now();
+        let mut bk = Book::default();
+        let x = e9(1, [b"QUORUMOK", b"R", b"D"]);
+        let y = e9(1, [b"QUORUMOK", b"R2", b"D"]);
+        bk.add(TYPE_ALLOWLIST, x.clone(), now);
+        bk.add(TYPE_ALLOWLIST, y.clone(), now);
+        let other = vec![0xAB; 40];
+        let framed = crate::log_entry::frame_side_blobs(&[other, x]).unwrap();
+        assert_eq!(bk.settle_carried(&framed), 1);
+        let (lead, _) = bk.for_batch(now);
+        assert_eq!(lead.len(), 1);
+        assert_eq!(lead[0].1, y, "only the carried one left");
+        assert_eq!(
+            bk.settle_carried(&[0, 0, 0]),
+            0,
+            "an unreadable section drops nothing"
+        );
     }
 }

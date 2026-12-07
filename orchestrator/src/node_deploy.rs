@@ -639,17 +639,21 @@ fn is_write_only_baseline_marker(name: &str) -> bool {
 /// an invisible one. So they pass the gate and are REPORTED, loudly, every time.
 const ABSENT_BUT_MUST_BE_REESTABLISHED: &[(&str, &str)] = &[(
     "trusted_mrenclaves.sealed",
-    "the GOVERNED MRENCLAVE ALLOWLIST. Not migrated, by design: each enclave generation \
-     starts trusting only SELF, and admits any OTHER measurement only through a new \
-     owner-signed governance descriptor (auditor ruling 2026-11-03, fresh trust per \
-     generation). Do NOT add this file to Path-A's section table: carrying the allowlist \
-     forward would hand the previous generation's trust to the new one. Nothing breaks: SELF \
-     is always implicitly admitted, so the cluster cannot lock itself out, and a node joining \
-     with the SAME measurement is admitted without any allowlist. Both purposes that consult \
-     the allowlist (PATHA_TARGET, NODE_BOOTSTRAP) lose only the ability to admit a DIFFERENT \
-     measurement until the owner governs one. The allowlist epoch chain likewise restarts \
-     at its genesis state in each generation. Re-governing after promotion is an OPTIONAL, \
-     owner-signed step; the next bump admits its own target as always.",
+    "the GOVERNED MRENCLAVE ALLOWLIST (legacy mode: this file). Not migrated, by design: in \
+     legacy mode each enclave generation starts trusting only SELF, and admits any OTHER \
+     measurement only through a new owner-signed governance descriptor (auditor ruling \
+     2026-11-03, fresh trust per generation). Do NOT add this file to Path-A's section table: \
+     carrying this file forward would hand the previous generation's trust to the new one. \
+     Nothing breaks: SELF is always implicitly admitted, so the cluster cannot lock itself out, \
+     and a node joining with the SAME measurement is admitted without any allowlist. Both \
+     purposes that consult the allowlist (PATHA_TARGET, NODE_BOOTSTRAP) lose only the ability \
+     to admit a DIFFERENT measurement until the owner governs one. The allowlist epoch chain \
+     likewise restarts at its genesis state in each generation. Re-governing after promotion is \
+     an OPTIONAL, owner-signed step; the next bump admits its own target as always. In log mode \
+     this file is not the allowlist: the allowlist is replicated log state, carried inside the \
+     migrated perp_log, and it changes only through an owner-signed allowlist entry the members \
+     apply (E9, log kind 13; orchestrator log-allowlist-build / log-allowlist-propose), never by \
+     re-governing a single node.",
 )];
 
 /// What a sound migration nonetheless leaves for the operator to redo, with why.
@@ -1257,6 +1261,18 @@ mod tests {
         assert!(
             !f[0].contains("MANDATORY after promotion"),
             "the retracted claim must not survive in the text: {:?}",
+            f[0]
+        );
+        // In log mode the allowlist is log state: carried with perp_log and changed only by an
+        // allowlist entry (E9, kind 13). The legacy text must not read as the rule for log mode.
+        assert!(
+            f[0].contains("legacy mode") && f[0].contains("In log mode"),
+            "the scope is named: {:?}",
+            f[0]
+        );
+        assert!(
+            f[0].contains("carried inside the migrated perp_log") && f[0].contains("kind 13"),
+            "log mode carries the allowlist and admits through E9: {:?}",
             f[0]
         );
     }

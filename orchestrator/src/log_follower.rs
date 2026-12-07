@@ -1270,6 +1270,22 @@ mod tests {
         peers: Vec<PeerId>,
     }
 
+    /// A rejoin fork over the signer set is repaired by a state transfer; one over the allowlist is
+    /// not (the allowlist does not travel with a transfer): it stays halted for an operator.
+    #[test]
+    fn an_allowlist_fork_at_rejoin_halts_and_is_not_repaired_by_a_transfer() {
+        for (code, repairable) in [
+            (rc::REJOIN_FORK, true),
+            (rc::REJOIN_SET_FORK, true),
+            (rc::REJOIN_ALLOW_FORK, false),
+        ] {
+            let mut s = setup(FollowerCfg::default());
+            s.f.halt_with(Alarm::RejoinFork, code);
+            assert_eq!(s.f.halted(), Some(code));
+            assert_eq!(s.f.halt_is_repairable(), repairable, "code {code}");
+        }
+    }
+
     fn setup(cfg: FollowerCfg) -> Setup {
         let d = tempfile::tempdir().unwrap();
         let peers = vec![PeerId::random(), PeerId::random()];

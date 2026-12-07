@@ -28,7 +28,7 @@ use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
-use crate::path_a_ceremony::{EnclaveApi, ExportResult};
+use crate::path_a_ceremony::{EnclaveApi, ExportResult, LogCut, OldLogHead};
 
 /// Production `EnclaveApi` implementation. Constructed with a
 /// reqwest::Client; the caller can swap in a mocked client for
@@ -90,10 +90,36 @@ fn check_status(env: &ResponseEnvelope, route: &str) -> Result<()> {
     }
     let code = env.code.unwrap_or(0);
     let msg = env.message.as_deref().unwrap_or("(no message)");
+    let hint = path_a_log_code_hint(code)
+        .map(|h| format!(" — {h}"))
+        .unwrap_or_default();
     Err(anyhow!(
-        "enclave {route} returned status={} code={code} message={msg}",
+        "enclave {route} returned status={} code={code} message={msg}{hint}",
         env.status
     ))
+}
+
+/// The log-mode Path-A refusals (`PathA.h`) and what the operator does next.
+pub fn path_a_log_code_hint(code: i32) -> Option<&'static str> {
+    Some(match code {
+        -174 => {
+            "the export's log cut is absent or is not OLD's head: the log moved since the \
+                 preflight; re-run log-cut-preflight and retry with its cut"
+        }
+        -175 => {
+            "OLD is amnesic (restarted, not rejoined): wait until it has rejoined the cluster, \
+                 re-run log-cut-preflight, then retry"
+        }
+        -176 => {
+            "OLD has a batch open: quiesce (log-quiesce), wait for the batch to close, re-run \
+                 log-cut-preflight, then retry"
+        }
+        -177 => {
+            "NEW refused the import: the cut OLD bound is not the head and view of the log it \
+                 carries; abort this ceremony (do not retry with the same export) and report it"
+        }
+        _ => return None,
+    })
 }
 
 #[derive(Deserialize)]
@@ -132,6 +158,12 @@ struct ExportStateRequest<'a> {
     /// REQ-β4.2 dry-run: server defaults to false when the field is absent, but
     /// we send it explicitly so a rehearsal is unambiguous on the wire.
     dry_run: bool,
+    /// Log mode: the cut the export is bound to. Sent whenever the ceremony has one; an enclave that
+    /// predates the binding reads named fields only and ignores these.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    expected_log_seq: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    expected_log_chain_hash_hex: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -306,6 +338,7 @@ impl EnclaveApi for HttpEnclaveApi {
         peer_pk_compressed: &[u8; 33],
         delegation_bundle: &[u8],
         dry_run: bool,
+        expected_log_cut: Option<&LogCut>,
     ) -> Result<ExportResult> {
         let url = format!("{old_base}/v1/path-a/export-state");
         let ti_new_hex = hex_lower(target_info_of_new);
@@ -322,6 +355,8 @@ impl EnclaveApi for HttpEnclaveApi {
             peer_pk_compressed_hex: &peer_pk_hex,
             delegation_bundle_hex: &delegation_hex,
             dry_run,
+            expected_log_seq: expected_log_cut.map(|c| c.seq),
+            expected_log_chain_hash_hex: expected_log_cut.map(|c| hex_lower(&c.chain_hash)),
         };
         let resp: ExportStateResponse = self
             .client
@@ -385,6 +420,22 @@ impl EnclaveApi for HttpEnclaveApi {
             tag,
             la_report_old,
         })
+    }
+
+    async fn old_log_head(&self, old_base: &str) -> Result<Option<OldLogHead>> {
+        use crate::log_client::{LogClient, LogError, LogOutcome};
+        let c = LogClient::new(&format!("{}/v1", old_base.trim_end_matches('/')))?;
+        match c.head_and_builder().await {
+            Ok((h, _)) if !h.on => Ok(None),
+            Ok((h, builder_open)) => Ok(Some(OldLogHead {
+                seq: h.seq,
+                chain_hash: h.chain_hash,
+                builder_open,
+                fenced: h.fenced,
+            })),
+            Err(LogError::Enclave(LogOutcome::Off)) => Ok(None),
+            Err(e) => Err(anyhow!("read OLD's log head at {old_base}: {e}")),
+        }
     }
 
     async fn import_state(
@@ -479,6 +530,56 @@ impl EnclaveApi for HttpEnclaveApi {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The cut rides the export request as two extra named fields when the ceremony has one; a
+    /// legacy ceremony's request is byte-for-byte what it was.
+    #[test]
+    fn the_export_request_carries_the_cut_only_when_given() {
+        let req = |seq, hash: Option<String>| ExportStateRequest {
+            target_info_of_new_hex: "t",
+            la_report_of_new_hex: "l",
+            expected_mrenclave_new_hex: "m",
+            ceremony_nonce_hex: "n",
+            peer_pk_compressed_hex: "p",
+            delegation_bundle_hex: "d",
+            dry_run: true,
+            expected_log_seq: seq,
+            expected_log_chain_hash_hex: hash,
+        };
+        let v = serde_json::to_value(req(Some(41), Some("c4".repeat(32)))).unwrap();
+        assert_eq!(v["expected_log_seq"], 41);
+        assert_eq!(v["expected_log_chain_hash_hex"], "c4".repeat(32));
+        assert_eq!(v["dry_run"], true);
+        let v = serde_json::to_value(req(None, None)).unwrap();
+        assert!(v.get("expected_log_seq").is_none(), "{v}");
+        assert!(v.get("expected_log_chain_hash_hex").is_none(), "{v}");
+        assert_eq!(v.as_object().unwrap().len(), 7);
+    }
+
+    #[test]
+    fn the_log_mode_refusals_name_the_next_step() {
+        for (code, want) in [
+            (-174, "re-run log-cut-preflight"),
+            (-175, "rejoined"),
+            (-176, "quiesce"),
+            (-177, "abort"),
+        ] {
+            let env = ResponseEnvelope {
+                status: "error".to_string(),
+                code: Some(code),
+                message: Some("refused".to_string()),
+            };
+            let msg = check_status(&env, "export-state").unwrap_err().to_string();
+            assert!(msg.contains(want), "{code}: {msg}");
+            assert!(msg.contains(&code.to_string()), "{msg}");
+        }
+        assert_eq!(path_a_log_code_hint(-173), None);
+        assert_eq!(
+            path_a_log_code_hint(-178),
+            None,
+            "a rejoin code, not an export's"
+        );
+    }
 
     #[test]
     fn check_status_ok_passes() {

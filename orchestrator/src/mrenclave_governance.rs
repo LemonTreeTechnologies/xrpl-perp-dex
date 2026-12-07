@@ -127,28 +127,19 @@ impl GovernanceOutcome {
     }
 }
 
-/// Admit or veto a measurement across the cluster.
-///
-/// Ordering matters: the allowlist head is read FIRST so the operation is
-/// chained onto the current state, and for an admit the reproducible-build proof
-/// is gathered BEFORE the cluster is touched — an admit that cannot meet the
-/// floor must fail without consuming an allowlist epoch anywhere.
-pub async fn run_mrenclave_governance(
-    op: u8,
-    mrenclave: [u8; 32],
-    escrow: [u8; 20],
-    // The governance-key descriptor signature(s) over THIS op (concatenated 64-byte raw
-    // ed25519), produced offline by `sign-mrenclave-govern-descriptor`. The enclave is the gate;
-    // this side only refuses an obviously malformed value so the operator gets a message instead
-    // of a rejection code after the quorum round.
-    descriptor_sigs: Vec<u8>,
-    status: &dyn AllowlistStatusSource,
-    collector: &dyn GovernanceBundleCollector,
-    applier: &dyn ClusterGovernApplier,
-) -> Result<GovernanceOutcome> {
-    if op != OP_ADD && op != OP_REMOVE {
-        bail!("unknown allowlist op {op} (expected {OP_ADD}=add or {OP_REMOVE}=remove)");
-    }
+/// An allowlist operation with its two bundles, ready to apply (legacy: on every node's enclave;
+/// log mode: as one E9 entry).
+#[derive(Debug, Clone)]
+pub struct PreparedGovernance {
+    pub op: GovernanceOp,
+    pub quorum_bundle: Vec<u8>,
+    pub repro_bundle: Vec<u8>,
+    pub repro_signers: usize,
+}
+
+/// The shape check the enclave would otherwise answer only after the quorum round: a non-empty
+/// multiple of 64 bytes (raw ed25519 signatures, concatenated).
+pub fn check_descriptor_sigs(descriptor_sigs: &[u8]) -> Result<()> {
     if descriptor_sigs.is_empty() || descriptor_sigs.len() % 64 != 0 {
         bail!(
             "governance descriptor signature missing or malformed ({} bytes; need a non-empty \
@@ -157,17 +148,55 @@ pub async fn run_mrenclave_governance(
             descriptor_sigs.len()
         );
     }
+    Ok(())
+}
+
+/// Read the allowlist head, chain the operation onto it, and collect both bundles.
+///
+/// Ordering matters: the allowlist head is read FIRST so the operation is
+/// chained onto the current state, and for an admit the reproducible-build proof
+/// is gathered BEFORE the cluster is touched — an admit that cannot meet the
+/// floor must fail without consuming an allowlist epoch anywhere.
+///
+/// `expect_head`: the (epoch, digest) the caller's descriptor was signed against. When given and the
+/// head has moved, this refuses before any signature is collected (the descriptor binds the head, so
+/// the enclave would refuse it anyway, after a wasted round).
+pub async fn prepare_governance(
+    op: u8,
+    mrenclave: [u8; 32],
+    escrow: [u8; 20],
+    descriptor_sigs: &[u8],
+    expect_head: Option<(u64, [u8; 32])>,
+    status: &dyn AllowlistStatusSource,
+    collector: &dyn GovernanceBundleCollector,
+) -> Result<PreparedGovernance> {
+    if op != OP_ADD && op != OP_REMOVE {
+        bail!("unknown allowlist op {op} (expected {OP_ADD}=add or {OP_REMOVE}=remove)");
+    }
+    check_descriptor_sigs(descriptor_sigs)?;
 
     let (current_epoch, prev_allowlist_hash) = status
         .current()
         .await
         .context("read the local enclave's allowlist head")?;
+    if let Some((epoch, prev)) = expect_head {
+        if current_epoch.checked_add(1) != Some(epoch) || prev != prev_allowlist_hash {
+            bail!(
+                "the allowlist head moved: the descriptor was signed for epoch {epoch} over {}, the \
+                 head is now epoch {current_epoch} digest {} — build and sign again",
+                hex::encode(prev),
+                hex::encode(prev_allowlist_hash)
+            );
+        }
+    }
 
     let gov_op = GovernanceOp {
         op,
         mrenclave,
         escrow,
-        proposed_epoch: current_epoch + 1,
+        proposed_epoch: current_epoch
+            .checked_add(1)
+            .context("the allowlist epoch is at its maximum")?,
         prev_allowlist_hash,
     };
 
@@ -197,16 +226,50 @@ pub async fn run_mrenclave_governance(
         .await
         .context("collect the cluster's authorisation of this allowlist operation")?;
 
+    Ok(PreparedGovernance {
+        op: gov_op,
+        quorum_bundle,
+        repro_bundle,
+        repro_signers,
+    })
+}
+
+/// Admit or veto a measurement across the cluster (legacy mode: each node's enclave applies it; in
+/// log mode the node-local route is refused and the operation travels as an E9, crate::log_allowlist).
+pub async fn run_mrenclave_governance(
+    op: u8,
+    mrenclave: [u8; 32],
+    escrow: [u8; 20],
+    // The governance-key descriptor signature(s) over THIS op (concatenated 64-byte raw
+    // ed25519), produced offline by `sign-mrenclave-govern-descriptor`. The enclave is the gate;
+    // this side only refuses an obviously malformed value so the operator gets a message instead
+    // of a rejection code after the quorum round.
+    descriptor_sigs: Vec<u8>,
+    status: &dyn AllowlistStatusSource,
+    collector: &dyn GovernanceBundleCollector,
+    applier: &dyn ClusterGovernApplier,
+) -> Result<GovernanceOutcome> {
+    let p = prepare_governance(
+        op,
+        mrenclave,
+        escrow,
+        &descriptor_sigs,
+        None,
+        status,
+        collector,
+    )
+    .await?;
+
     let node_results = applier
-        .apply_govern(&gov_op, &quorum_bundle, &repro_bundle, &descriptor_sigs)
+        .apply_govern(&p.op, &p.quorum_bundle, &p.repro_bundle, &descriptor_sigs)
         .await
         .context("apply the allowlist operation across the cluster")?;
 
     Ok(GovernanceOutcome {
         op,
         mrenclave,
-        allowlist_epoch: gov_op.proposed_epoch,
-        repro_signers,
+        allowlist_epoch: p.op.proposed_epoch,
+        repro_signers: p.repro_signers,
         node_results,
     })
 }

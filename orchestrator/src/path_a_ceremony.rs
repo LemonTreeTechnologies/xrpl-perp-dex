@@ -51,6 +51,94 @@ pub struct CeremonyParams {
     /// uses a fresh nonce (so it never blocks the real run — different nonce)
     /// and the operator clears perp-next/accounts before the real ceremony.
     pub dry_run: bool,
+    /// Log mode: the cut `log-cut-preflight` printed (the seq and chain hash every member holds,
+    /// quiesced). The driver checks OLD's head against it before the export and sends it in the
+    /// export request (`expected_log_seq`, `expected_log_chain_hash_hex`), dry runs included. A
+    /// log-mode OLD with no cut is refused; a cut given to an OLD that does not run the log too.
+    pub expected_log_cut: Option<LogCut>,
+}
+
+/// The replicated-log position an export is bound to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LogCut {
+    pub seq: u64,
+    pub chain_hash: [u8; 32],
+}
+
+impl LogCut {
+    /// From the operator's request: both fields or neither.
+    pub fn from_parts(seq: Option<u64>, chain_hash_hex: Option<&str>) -> Result<Option<LogCut>> {
+        match (seq, chain_hash_hex) {
+            (None, None) => Ok(None),
+            (Some(seq), Some(h)) => {
+                let chain_hash = decode_hex_32(h)
+                    .ok_or_else(|| anyhow!("expected_log_chain_hash_hex is not 64-char hex"))?;
+                Ok(Some(LogCut { seq, chain_hash }))
+            }
+            _ => Err(anyhow!(
+                "expected_log_seq and expected_log_chain_hash_hex go together (both from \
+                 log-cut-preflight)"
+            )),
+        }
+    }
+}
+
+/// OLD's replicated-log head as the export gate reads it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OldLogHead {
+    pub seq: u64,
+    pub chain_hash: [u8; 32],
+    pub builder_open: bool,
+    pub fenced: bool,
+}
+
+/// The orchestrator's own check before an export: OLD's state is exactly the cut the members agreed
+/// on. `head` is `None` when OLD does not run the log (legacy mode). An enclave that also binds the
+/// cut checks it again inside; an earlier one ignores the fields, so this check is the one that holds
+/// for the first upgrade out of it.
+pub fn export_cut_gate(head: Option<&OldLogHead>, cut: Option<&LogCut>) -> Result<()> {
+    match (head, cut) {
+        (None, None) => Ok(()),
+        (None, Some(_)) => Err(anyhow!(
+            "a log cut was given but OLD does not run the replicated log; drop \
+             expected_log_seq/expected_log_chain_hash_hex or point at the right enclave"
+        )),
+        (Some(h), None) => Err(anyhow!(
+            "OLD runs the replicated log (head seq {}): a log-mode export needs the cut; quiesce, \
+             run log-cut-preflight and pass expected_log_seq and expected_log_chain_hash_hex",
+            h.seq
+        )),
+        (Some(h), Some(c)) => {
+            if h.fenced {
+                return Err(anyhow!(
+                    "OLD's log is fenced at seq {}: it cannot export; repair the node first",
+                    h.seq
+                ));
+            }
+            if h.builder_open {
+                return Err(anyhow!(
+                    "OLD has a batch open at seq {}: quiesce (log-quiesce) and wait for it to \
+                     close, then re-run log-cut-preflight",
+                    h.seq
+                ));
+            }
+            if h.seq != c.seq || h.chain_hash != c.chain_hash {
+                return Err(anyhow!(
+                    "OLD's head is seq {} chain {}, the cut is seq {} chain {}: the log moved or \
+                     the cut is from another run; re-run log-cut-preflight",
+                    h.seq,
+                    hex_lower(&h.chain_hash),
+                    c.seq,
+                    hex_lower(&c.chain_hash)
+                ));
+            }
+            Ok(())
+        }
+    }
+}
+
+fn hex_lower(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
 /// Outputs the driver returns on successful ceremony completion.
@@ -161,7 +249,13 @@ pub trait EnclaveApi: Send + Sync {
         // report but skips the durable nonce record + pending-migration arming
         // (OPS-AM-1 inertness). The dry-run ceremony passes params.dry_run here.
         dry_run: bool,
+        // Log mode: the cut the export is bound to (sent as expected_log_seq and
+        // expected_log_chain_hash_hex; an enclave that predates them ignores them).
+        expected_log_cut: Option<&LogCut>,
     ) -> Result<ExportResult>;
+
+    /// OLD's replicated-log head (`GET /v1/perp/log/head`), or `None` when OLD does not run the log.
+    async fn old_log_head(&self, old_base: &str) -> Result<Option<OldLogHead>>;
 
     /// POST /v1/path-a/import-state on NEW. Returns the completion
     /// LA report (432 bytes).
@@ -239,6 +333,11 @@ impl<A: EnclaveApi> CeremonyDriver<A> {
         // per §3.6 amendment.
         let ceremony_nonce = generate_ceremony_nonce();
 
+        // Log mode: refuse at once when OLD is not at the agreed cut (nothing has been asked of
+        // either enclave yet); checked again right before the export.
+        let head = self.api.old_log_head(&params.old_api_base).await?;
+        export_cut_gate(head.as_ref(), params.expected_log_cut.as_ref())?;
+
         // Get OLD's target_info — NEW packs report addressed to OLD.
         let target_info_of_old_vec = self.api.get_target_info(&params.old_api_base).await?;
         let target_info_of_old = vec_to_array_512(target_info_of_old_vec)?;
@@ -274,7 +373,9 @@ impl<A: EnclaveApi> CeremonyDriver<A> {
             .collect_delegation_bundle(&mrenclave_new, &ceremony_nonce)
             .await?;
 
-        // Step 4: OLD exports state.
+        // Step 4: OLD exports state, still at the cut.
+        let head = self.api.old_log_head(&params.old_api_base).await?;
+        export_cut_gate(head.as_ref(), params.expected_log_cut.as_ref())?;
         self.state = CeremonyState::ExportRequested;
         let export = self
             .api
@@ -287,6 +388,7 @@ impl<A: EnclaveApi> CeremonyDriver<A> {
                 &peer_pk,
                 &delegation_bundle,
                 params.dry_run,
+                params.expected_log_cut.as_ref(),
             )
             .await?;
 
@@ -474,6 +576,10 @@ mod tests {
         // When set, these injection points cause the next matching
         // call to return Err — exercises the driver's failure path.
         fail_on_step: Option<&'static str>,
+        /// OLD's log head, one answer per read (the last repeats); empty = legacy (no log).
+        old_heads: Arc<Mutex<Vec<OldLogHead>>>,
+        /// The cut each export carried.
+        exported_cut: Arc<Mutex<Vec<Option<LogCut>>>>,
     }
 
     fn record(calls: &Arc<Mutex<Vec<String>>>, step: &str) {
@@ -532,7 +638,12 @@ mod tests {
             _peer_pk_compressed: &[u8; 33],
             _delegation_bundle: &[u8],
             _dry_run: bool,
+            expected_log_cut: Option<&LogCut>,
         ) -> Result<ExportResult> {
+            self.exported_cut
+                .lock()
+                .unwrap()
+                .push(expected_log_cut.copied());
             record(&self.calls, "export_state");
             maybe_fail(self.fail_on_step, "export_state")?;
             Ok(ExportResult {
@@ -540,6 +651,15 @@ mod tests {
                 ephemeral_pk: self.ephemeral_pk,
                 tag: self.tag,
                 la_report_old: self.la_report_old,
+            })
+        }
+
+        async fn old_log_head(&self, _old_base: &str) -> Result<Option<OldLogHead>> {
+            let mut h = self.old_heads.lock().unwrap();
+            Ok(match h.len() {
+                0 => None,
+                1 => Some(h[0]),
+                _ => Some(h.remove(0)),
             })
         }
 
@@ -600,6 +720,8 @@ mod tests {
             tag: [0x22; 16],
             ephemeral_pk: [0x33; 33],
             fail_on_step: None,
+            old_heads: Default::default(),
+            exported_cut: Default::default(),
         }
     }
 
@@ -609,7 +731,120 @@ mod tests {
             old_api_base: "https://localhost:9088".into(),
             new_api_base: "https://localhost:9089".into(),
             dry_run: false,
+            expected_log_cut: None,
         }
+    }
+
+    fn head(seq: u64, chain: u8) -> OldLogHead {
+        OldLogHead {
+            seq,
+            chain_hash: [chain; 32],
+            builder_open: false,
+            fenced: false,
+        }
+    }
+
+    const CUT: LogCut = LogCut {
+        seq: 41,
+        chain_hash: [0xC4; 32],
+    };
+
+    #[test]
+    fn the_export_cut_gate_refuses_each_mismatch() {
+        let at = head(41, 0xC4);
+        assert!(export_cut_gate(None, None).is_ok(), "legacy mode");
+        assert!(export_cut_gate(Some(&at), Some(&CUT)).is_ok());
+        let cases: [(Option<OldLogHead>, Option<LogCut>, &str); 6] = [
+            (None, Some(CUT), "does not run the replicated log"),
+            (Some(at), None, "needs the cut"),
+            (Some(OldLogHead { fenced: true, ..at }), Some(CUT), "fenced"),
+            (
+                Some(OldLogHead {
+                    builder_open: true,
+                    ..at
+                }),
+                Some(CUT),
+                "batch open",
+            ),
+            (Some(head(42, 0xC4)), Some(CUT), "re-run log-cut-preflight"),
+            (Some(head(41, 0xC5)), Some(CUT), "re-run log-cut-preflight"),
+        ];
+        for (h, c, want) in cases {
+            let e = export_cut_gate(h.as_ref(), c.as_ref()).unwrap_err();
+            assert!(e.to_string().contains(want), "{h:?} {c:?}: {e}");
+        }
+    }
+
+    #[test]
+    fn the_cut_comes_whole_or_not_at_all() {
+        assert_eq!(LogCut::from_parts(None, None).unwrap(), None);
+        assert_eq!(
+            LogCut::from_parts(Some(41), Some(&"c4".repeat(32))).unwrap(),
+            Some(CUT)
+        );
+        assert!(LogCut::from_parts(Some(41), None).is_err());
+        assert!(LogCut::from_parts(None, Some(&"c4".repeat(32))).is_err());
+        assert!(LogCut::from_parts(Some(41), Some("c4")).is_err());
+    }
+
+    /// Log mode: the cut is checked before anything is asked of either enclave and again right
+    /// before the export, and the export carries it, dry runs included.
+    #[tokio::test]
+    async fn a_log_mode_ceremony_exports_at_the_cut_and_sends_it() {
+        for dry_run in [false, true] {
+            let mock = happy_path_mock();
+            *mock.old_heads.lock().unwrap() = vec![head(41, 0xC4)];
+            let sent = mock.exported_cut.clone();
+            let mut driver = CeremonyDriver::new(mock);
+            let params = CeremonyParams {
+                dry_run,
+                expected_log_cut: Some(CUT),
+                ..happy_params()
+            };
+            driver.run(&params).await.unwrap();
+            assert_eq!(*sent.lock().unwrap(), vec![Some(CUT)], "dry_run {dry_run}");
+        }
+        // a legacy ceremony sends no cut
+        let mock = happy_path_mock();
+        let sent = mock.exported_cut.clone();
+        CeremonyDriver::new(mock)
+            .run(&happy_params())
+            .await
+            .unwrap();
+        assert_eq!(*sent.lock().unwrap(), vec![None]);
+    }
+
+    #[tokio::test]
+    async fn a_log_mode_ceremony_without_the_cut_asks_nothing_of_either_enclave() {
+        let mock = happy_path_mock();
+        *mock.old_heads.lock().unwrap() = vec![head(41, 0xC4)];
+        let calls = mock.calls.clone();
+        let mut driver = CeremonyDriver::new(mock);
+        let e = driver.run(&happy_params()).await.unwrap_err();
+        assert!(e.to_string().contains("needs the cut"), "{e}");
+        assert_eq!(driver.state(), CeremonyState::Failed);
+        assert!(
+            calls.lock().unwrap().is_empty(),
+            "{:?}",
+            calls.lock().unwrap()
+        );
+    }
+
+    /// The log moved between the first check and the export (the cluster was resumed, or a batch
+    /// landed): the export is not asked for.
+    #[tokio::test]
+    async fn a_head_that_moved_before_the_export_stops_the_ceremony() {
+        let mock = happy_path_mock();
+        *mock.old_heads.lock().unwrap() = vec![head(41, 0xC4), head(42, 0xD0)];
+        let calls = mock.calls.clone();
+        let mut driver = CeremonyDriver::new(mock);
+        let params = CeremonyParams {
+            expected_log_cut: Some(CUT),
+            ..happy_params()
+        };
+        let e = driver.run(&params).await.unwrap_err();
+        assert!(e.to_string().contains("re-run log-cut-preflight"), "{e}");
+        assert!(!calls.lock().unwrap().iter().any(|c| c == "export_state"));
     }
 
     #[tokio::test]

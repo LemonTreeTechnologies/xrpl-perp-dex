@@ -7889,7 +7889,7 @@ mod tests {
             while let Some(a) = ask_rx.recv().await {
                 let _ = a.reply.send(Some(vec![
                     a.challenge[0];
-                    crate::log_transport::HEAD_REPORT_LEN
+                    crate::log_transport::HEAD_REPORT_LEN_V3
                 ]));
             }
         });
@@ -8085,7 +8085,7 @@ mod tests {
         };
         assert_eq!(
             got,
-            Some(vec![0x42; crate::log_transport::HEAD_REPORT_LEN]),
+            Some(vec![0x42; crate::log_transport::HEAD_REPORT_LEN_V3]),
             "over B's own challenge"
         );
         assert!(

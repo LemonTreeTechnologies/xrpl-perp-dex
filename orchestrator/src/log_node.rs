@@ -449,6 +449,49 @@ pub struct LogStatus {
     pub queue_drops: QueueDrops,
     pub alarms_total: u64,
     pub recent_alarms: Vec<String>,
+    /// Upgrade tooling: this node's producer is quiesced (it begins no batch; see crate::log_quiesce).
+    pub quiesced: bool,
+    /// How long it has been quiesced.
+    pub quiesced_for_ms: Option<u64>,
+    /// E8/E9 set-change proposals this node holds (gossiped copies included).
+    pub proposals_held: usize,
+    /// Upgrade tooling: the last consistent read of this node's enclave head and view, for the
+    /// consistent-cut preflight (`log-cut-preflight`).
+    pub cut: Option<CutRead>,
+    /// The enclave's MRENCLAVE allowlist head (in log mode: the log's replicated allowlist).
+    pub allowlist: Option<AllowlistRead>,
+}
+
+/// One read of the enclave's head and view at the same seq.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct CutRead {
+    pub seq: u64,
+    pub chain_hash: String,
+    pub view_digest: String,
+    pub builder_open: bool,
+    pub fenced: bool,
+    /// the producer was quiesced when this was read
+    pub read_while_quiesced: bool,
+    /// how old the read is when the status is served
+    pub age_ms: u64,
+    #[serde(skip)]
+    at: Option<Instant>,
+}
+
+/// The allowlist head as the enclave reports it.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct AllowlistRead {
+    pub epoch: u64,
+    pub digest: String,
+    pub age_ms: u64,
+    #[serde(skip)]
+    at: Option<Instant>,
+}
+
+fn age_ms(at: Option<Instant>) -> u64 {
+    at.map_or(u64::MAX, |t| {
+        u64::try_from(t.elapsed().as_millis()).unwrap_or(u64::MAX)
+    })
 }
 
 /// Per-queue drop counts (see [`LogStatus::queue_drops`]).
@@ -500,7 +543,14 @@ impl LogHealth {
     }
 
     pub fn snapshot(&self) -> LogStatus {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        let mut s = self.0.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some(c) = s.cut.as_mut() {
+            c.age_ms = age_ms(c.at);
+        }
+        if let Some(a) = s.allowlist.as_mut() {
+            a.age_ms = age_ms(a.at);
+        }
+        s
     }
 
     /// Whether this node must refuse trading reads and writes: its replicated state is known not to be
@@ -624,6 +674,72 @@ pub struct LoopParts<'a> {
     pub xfer: Option<XferParts<'a>>,
     /// #225 G5: set-change proposals from this node's admin route (off without it).
     pub proposals: Option<tokio::sync::mpsc::Receiver<crate::log_propose::Local>>,
+    /// Upgrade tooling: the operator's quiesce flag for this node's producer (crate::log_quiesce).
+    pub quiesce: std::sync::Arc<crate::log_quiesce::Quiesce>,
+    /// Upgrade tooling: where the enclave's allowlist head is read for the status (off without it).
+    pub allowlist: Option<&'a dyn crate::mrenclave_governance::AllowlistStatusSource>,
+}
+
+/// How often the consistent-cut read (head + view + allowlist) is refreshed for the status: often while
+/// quiesced (the upgrade preflight reads it), rarely otherwise (the view digest is computed over the
+/// whole state).
+pub const CUT_READ_QUIESCED: Duration = Duration::from_secs(3);
+pub const CUT_READ_IDLE: Duration = Duration::from_secs(30);
+
+/// One consistent-cut read: head, builder flag, view, then the head again. Recorded only if the two head
+/// reads and the view agree on (seq, chain_hash), so the record never mixes two seqs.
+async fn read_cut(
+    enclave: &dyn Enclave,
+    allowlist: Option<&dyn crate::mrenclave_governance::AllowlistStatusSource>,
+    quiesced: bool,
+    health: &LogHealth,
+) {
+    if let Some(a) = allowlist {
+        match a.current().await {
+            Ok((epoch, digest)) => health.update(|s| {
+                s.allowlist = Some(AllowlistRead {
+                    epoch,
+                    digest: hex::encode(digest),
+                    age_ms: 0,
+                    at: Some(Instant::now()),
+                })
+            }),
+            Err(e) => tracing::debug!("log status: allowlist head unreadable: {e:#}"),
+        }
+    }
+    let (Ok(h1), Ok(open), Ok(v), Ok(h2)) = (
+        enclave.head().await,
+        enclave.builder_open().await,
+        enclave.view().await,
+        enclave.head().await,
+    ) else {
+        return;
+    };
+    if !cut_reads_agree(&h1, &v, &h2) {
+        return;
+    }
+    health.update(|s| {
+        s.on = h2.on;
+        s.enclave_seq = h2.seq;
+        s.cut = Some(CutRead {
+            seq: v.seq,
+            chain_hash: hex::encode(v.chain_hash),
+            view_digest: hex::encode(v.digest),
+            builder_open: open,
+            fenced: h2.fenced,
+            read_while_quiesced: quiesced,
+            age_ms: 0,
+            at: Some(Instant::now()),
+        });
+    });
+}
+
+/// The two head reads around the view name the same batch the view was taken at.
+fn cut_reads_agree(h1: &Head, v: &crate::log_client::View, h2: &Head) -> bool {
+    h1.seq == v.seq
+        && h2.seq == v.seq
+        && h1.chain_hash == v.chain_hash
+        && h2.chain_hash == v.chain_hash
 }
 
 /// The quote blob a batch is begun with, and the pin it fixes.
@@ -874,6 +990,8 @@ struct ProdState {
     held_logged: Option<u64>,
     /// #225 G5: set-change proposals (E8/E9) held for whichever member leads (every member holds them)
     proposals: crate::log_propose::Book,
+    /// upgrade tooling: the quiesce was logged (logged once per quiesce)
+    quiesce_logged: bool,
     /// E2: when the trust section is checked next, and a framed entry waiting for a batch without E1
     e2_next: Option<Instant>,
     e2_ready: Option<(Vec<u8>, Vec<u8>)>,
@@ -1251,6 +1369,9 @@ pub async fn run_follower(
     let mut xfer_run: Option<XferRun<'_>> = None;
     let mut xfer_installed: Option<crate::log_xfer::Installed> = None;
     let mut xfer_next = Instant::now();
+    // upgrade tooling: when the consistent-cut read is due next, and the quiesce flag it was due for
+    let mut cut_next = Instant::now();
+    let mut cut_q = p.quiesce.is_quiesced();
     loop {
         // the election task sees halts, sync and amnesia as they change
         el.push(link.as_ref(), &f);
@@ -1316,7 +1437,8 @@ pub async fn run_follower(
                     match rejoiner.on_round(&r, Instant::now()) {
                         crate::log_rejoin::Event::Halt(c)
                             if c == crate::log_client::rc::REJOIN_FORK
-                                || c == crate::log_client::rc::REJOIN_SET_FORK =>
+                                || c == crate::log_client::rc::REJOIN_SET_FORK
+                                || c == crate::log_client::rc::REJOIN_ALLOW_FORK =>
                         {
                             f.halt_with(Alarm::RejoinFork, c)
                         }
@@ -1337,6 +1459,27 @@ pub async fn run_follower(
                     if let Some(a) = left_open.observe(open, seq) {
                         f.alarm(a);
                         p.health.record(&mut f, None, None, views.hold());
+                    }
+                }
+                // upgrade tooling: the quiesce flag, the held proposals, and the consistent-cut read
+                // (sooner while quiesced, and at once when the flag flips), for the status
+                {
+                    let q = p.quiesce.is_quiesced();
+                    let qf = p
+                        .quiesce
+                        .quiesced_for()
+                        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+                    let held = ps.proposals.live(Instant::now());
+                    p.health.update(|s| {
+                        s.quiesced = q;
+                        s.quiesced_for_ms = qf;
+                        s.proposals_held = held;
+                    });
+                    let now = Instant::now();
+                    if q != cut_q || now >= cut_next {
+                        cut_q = q;
+                        cut_next = now + if q { CUT_READ_QUIESCED } else { CUT_READ_IDLE };
+                        read_cut(p.enclave, p.allowlist, q, p.health).await;
                     }
                 }
                 // F4: certificates the transport dropped are fetched from the peers
@@ -1420,6 +1563,13 @@ pub async fn run_follower(
                 loop {
                     let step = f.step(p.enclave, p.net, Instant::now()).await;
                     if let Step::Applied { seq } = step {
+                        // a proposal the log carried leaves this member's book too (only the leader
+                        // settles it at add; without this a member held its copy until the TTL)
+                        if ps.proposals.len() > 0 {
+                            if let Ok(Some(r)) = f.store().get(seq) {
+                                ps.proposals.settle_carried(&r.side_blobs);
+                            }
+                        }
                         if let Ok(v) = p.enclave.view().await {
                             if v.seq == seq {
                                 let r = ViewReport { seq, chain_hash: v.chain_hash, digest: v.digest };
@@ -1566,6 +1716,29 @@ async fn produce_tick(
         ps.backlog.push_back(x);
     }
     let lead = link.leadership.borrow().clone();
+    // Upgrade tooling: a quiesced producer begins nothing (no orders, no idle tick, no lead entries).
+    // Read once here, at the start of the step: a batch already begun in an earlier step was committed
+    // within it, so a quiesce never leaves a batch open.
+    if lead.producing
+        && f.halted().is_none()
+        && !crate::log_quiesce::producer_may_begin(p.quiesce.is_quiesced())
+    {
+        if !ps.quiesce_logged {
+            ps.quiesce_logged = true;
+            tracing::warn!(
+                "log producer: QUIESCED by the operator; no new batch from this node until resumed"
+            );
+        }
+        answer_all(
+            &mut ps.backlog,
+            Reply::Failed(crate::log_quiesce::REFUSAL.into()),
+        );
+        return;
+    }
+    if ps.quiesce_logged {
+        ps.quiesce_logged = false;
+        tracing::warn!("log producer: resumed by the operator");
+    }
     if !lead.producing || f.halted().is_some() {
         ps.band = None;
         p.health.update(|s| s.producer_waits_cert = None);
@@ -2449,6 +2622,8 @@ mod tests {
             producer: None,
             xfer: None,
             proposals: None,
+            quiesce: Default::default(),
+            allowlist: None,
         };
         let run = run_follower(
             f,
@@ -2660,6 +2835,8 @@ mod tests {
                 retry: Duration::from_millis(20),
             }),
             proposals: None,
+            quiesce: Default::default(),
+            allowlist: None,
         };
         let run = run_follower(
             f,
@@ -3366,6 +3543,8 @@ mod producer_loop_tests {
         deposits: crate::log_deposit::SharedPool,
         /// E6: the settle pool the withdrawal sweep would fill
         withdrawals: crate::log_withdraw::SharedSettlePool,
+        /// upgrade tooling: the operator's quiesce flag
+        quiesce: Arc<crate::log_quiesce::Quiesce>,
     }
 
     /// Run the loop with a producer over `pf`, as the producing leader of term 1 (or not).
@@ -3576,6 +3755,8 @@ mod producer_loop_tests {
         let d2 = deposits.clone();
         let withdrawals: crate::log_withdraw::SharedSettlePool = Default::default();
         let w2 = withdrawals.clone();
+        let quiesce: Arc<crate::log_quiesce::Quiesce> = Default::default();
+        let q2 = quiesce.clone();
         tokio::spawn(async move {
             let x = Synced;
             let parts = LoopParts {
@@ -3611,6 +3792,8 @@ mod producer_loop_tests {
                 }),
                 xfer: None,
                 proposals: Some(p_rx),
+                quiesce: q2,
+                allowlist: None,
             };
             run_follower(
                 f,
@@ -3634,7 +3817,33 @@ mod producer_loop_tests {
             propose: p_tx,
             deposits,
             withdrawals,
+            quiesce,
         }
+    }
+
+    /// Upgrade tooling: a quiesced leader begins nothing and answers its queue at once with the
+    /// quiesce refusal; resumed, it produces again.
+    #[tokio::test]
+    async fn a_quiesced_producer_begins_no_batch_and_resumes() {
+        let pf: &'static PF = Box::leak(Box::new(PF {
+            clock: NOW,
+            ..Default::default()
+        }));
+        let r = rig_e1(pf, true, None, None);
+        r.quiesce.apply(crate::log_quiesce::Op::Quiesce);
+        match ask(&r, place()).await {
+            Reply::Failed(m) => assert!(m.contains("quiesced"), "{m}"),
+            other => panic!("expected the quiesce refusal, got {other:?}"),
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(*pf.began.lock().unwrap(), 0, "no batch was begun");
+        assert_eq!(r.health.snapshot().stored_seq, None);
+        r.quiesce.apply(crate::log_quiesce::Op::Resume);
+        assert!(matches!(
+            ask(&r, place()).await,
+            Reply::Committed { seq: 1, .. }
+        ));
+        assert_eq!(*pf.began.lock().unwrap(), 1);
     }
 
     #[tokio::test]
@@ -4566,5 +4775,128 @@ mod producer_loop_tests {
             Some(Alarm::BatchLeftOpen { seq: 5 }),
             "a new episode"
         );
+    }
+}
+
+#[cfg(test)]
+mod cut_read_tests {
+    use super::*;
+    use crate::log_client::View;
+
+    fn head(seq: u64, ch: u8) -> Head {
+        Head {
+            seq,
+            t_batch: 0,
+            chain_hash: [ch; 32],
+            term: 1,
+            fenced: false,
+            on: true,
+        }
+    }
+
+    /// The enclave as the cut reader sees it: each head read returns the next of `heads`.
+    struct Seq {
+        heads: Mutex<std::collections::VecDeque<Head>>,
+        view: View,
+        open: bool,
+    }
+    #[async_trait]
+    impl Enclave for Seq {
+        async fn head(&self) -> Result<Head, LogError> {
+            Ok(self.heads.lock().unwrap().pop_front().expect("a head"))
+        }
+        async fn view(&self) -> Result<View, LogError> {
+            Ok(self.view.clone())
+        }
+        async fn apply(&self, _: &ApplyInput<'_>) -> Result<crate::log_client::Applied, LogError> {
+            unreachable!()
+        }
+        async fn builder_open(&self) -> Result<bool, LogError> {
+            Ok(self.open)
+        }
+        async fn check_applied(
+            &self,
+            _: u64,
+            _: u64,
+            _: &[u8; 32],
+            _: &[u8; 32],
+            _: &[u8],
+            _: bool,
+        ) -> Result<(), LogError> {
+            Ok(())
+        }
+    }
+    struct Al;
+    #[async_trait]
+    impl crate::mrenclave_governance::AllowlistStatusSource for Al {
+        async fn current(&self) -> Result<(u64, [u8; 32])> {
+            Ok((3, [0xA1; 32]))
+        }
+    }
+
+    fn enclave(h1: Head, h2: Head, view: View, open: bool) -> Seq {
+        Seq {
+            heads: Mutex::new([h1, h2].into_iter().collect()),
+            view,
+            open,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_consistent_read_is_recorded_with_the_quiesce_flag_and_the_allowlist() {
+        let health = LogHealth::new("follow");
+        let v = View {
+            seq: 7,
+            chain_hash: [7; 32],
+            digest: [0xD7; 32],
+        };
+        read_cut(
+            &enclave(head(7, 7), head(7, 7), v, true),
+            Some(&Al),
+            true,
+            &health,
+        )
+        .await;
+        let s = health.snapshot();
+        let c = s.cut.expect("recorded");
+        assert_eq!(c.seq, 7);
+        assert_eq!(c.chain_hash, hex::encode([7; 32]));
+        assert_eq!(c.view_digest, hex::encode([0xD7; 32]));
+        assert!(c.builder_open && c.read_while_quiesced && c.age_ms < 5_000);
+        assert_eq!(s.enclave_seq, 7);
+        let a = s.allowlist.expect("the allowlist head");
+        assert_eq!((a.epoch, a.digest), (3, hex::encode([0xA1; 32])));
+    }
+
+    #[tokio::test]
+    async fn a_read_across_two_seqs_is_not_recorded() {
+        let health = LogHealth::new("follow");
+        let v = View {
+            seq: 7,
+            chain_hash: [7; 32],
+            digest: [0xD7; 32],
+        };
+        // the head moved between the view and the second head read
+        read_cut(
+            &enclave(head(7, 7), head(8, 8), v.clone(), false),
+            None,
+            true,
+            &health,
+        )
+        .await;
+        assert!(health.snapshot().cut.is_none());
+        // the view is at another chain hash than the head
+        let v2 = View {
+            chain_hash: [9; 32],
+            ..v
+        };
+        read_cut(
+            &enclave(head(7, 7), head(7, 7), v2, false),
+            None,
+            true,
+            &health,
+        )
+        .await;
+        assert!(health.snapshot().cut.is_none());
     }
 }

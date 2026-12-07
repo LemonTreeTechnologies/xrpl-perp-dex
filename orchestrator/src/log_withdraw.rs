@@ -503,6 +503,23 @@ pub fn settle_verdict(kind: u8, answer: Result<(), i64>) -> SettleVerdict {
     }
 }
 
+/// [`settle_verdict`] under the kind-5 gate (`--log-wd-kind5`). With kind 5 off, a finalize the
+/// enclave refuses as not succeeded (the Payment was included with a tec result) is NOT flipped to
+/// R-f: it is dropped and backs off, exactly as before R-f existed, and the row waits for an operator.
+/// Everything else is the ungated verdict.
+/// Kind 5 is used only when the operator turned it on (`--log-wd-kind5`) AND this node's enclave
+/// reports the capability. Either one missing keeps the pre-R-f handling.
+pub fn kind5_enabled(flag: bool, enclave_capable: bool) -> bool {
+    flag && enclave_capable
+}
+
+pub fn settle_verdict_gated(kind: u8, answer: Result<(), i64>, kind5: bool) -> SettleVerdict {
+    match settle_verdict(kind, answer) {
+        SettleVerdict::Flip(WD_ROLLBACK_FAILED) if !kind5 => SettleVerdict::Dropped,
+        v => v,
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettleOffered {
     New,
@@ -511,6 +528,8 @@ pub enum SettleOffered {
     /// S is backing off after a refusal for good
     BackingOff,
     Full,
+    /// a kind-5 (R-f) proof while kind 5 is off on this node: not pooled
+    Gated,
 }
 
 #[derive(Debug, Clone)]
@@ -532,6 +551,16 @@ pub struct SettleLead {
 /// The E6 proofs this node's sweep built, one per escrow Sequence, lowest S first.
 #[derive(Debug, Default)]
 pub struct SettlePool {
+    /// Upgrade tooling: whether this node proposes kind 5 (R-f, WD_ROLLBACK_FAILED). Off by default
+    /// (`--log-wd-kind5`): an enclave that predates R-f refuses kind 5, and a member that predates it
+    /// cannot apply a batch that carries one. Turn it on only once every member runs an R-f-capable
+    /// enclave. Off, a tec-failed row is handled as before R-f (a finalize the enclave refuses, then a
+    /// back-off and an operator).
+    kind5: bool,
+    /// Whether this node's enclave says it settles kind 5 (`/version` `capabilities.wd_settle_kind5`;
+    /// a missing key is false). Kind 5 is used only with the flag AND this, so a flag turned on ahead
+    /// of the enclave swap stays inert until the enclave can apply it. Re-read periodically.
+    enclave_kind5: bool,
     items: BTreeMap<u32, SettleItem>,
     backoff: HashMap<u32, Instant>,
     historical: std::collections::HashSet<u32>,
@@ -542,7 +571,35 @@ pub struct SettlePool {
 }
 
 impl SettlePool {
+    /// A pool with the kind-5 gate set as configured.
+    pub fn new(kind5: bool) -> Self {
+        SettlePool {
+            kind5,
+            ..Default::default()
+        }
+    }
+
+    /// Kind 5 is in use: the operator flag AND the enclave capability ([`kind5_enabled`]).
+    pub fn kind5(&self) -> bool {
+        kind5_enabled(self.kind5, self.enclave_kind5)
+    }
+
+    /// Record what this node's enclave reported; returns whether [`Self::kind5`] changed.
+    pub fn set_enclave_kind5(&mut self, capable: bool) -> bool {
+        let before = self.kind5();
+        self.enclave_kind5 = capable;
+        before != self.kind5()
+    }
+
     pub fn offer(&mut self, sequence: u32, kind: u8, blob: Vec<u8>, now: Instant) -> SettleOffered {
+        if kind == WD_ROLLBACK_FAILED && !self.kind5() {
+            tracing::warn!(
+                sequence,
+                "log withdrawals: a kind-5 (R-f) settle is not pooled: kind 5 is off on this node \
+                 (--log-wd-kind5)"
+            );
+            return SettleOffered::Gated;
+        }
         if self.backoff.get(&sequence).is_some_and(|t| now < *t) {
             return SettleOffered::BackingOff;
         }
@@ -633,7 +690,16 @@ impl SettlePool {
         answer: Result<(), i64>,
         now: Instant,
     ) -> SettleVerdict {
-        let v = settle_verdict(kind, answer);
+        let kind5 = self.kind5();
+        let v = settle_verdict_gated(kind, answer, kind5);
+        if !kind5 && kind == WD_FINALIZE && answer == Err(rc::TX_FAILED) {
+            tracing::warn!(
+                sequence,
+                "log withdrawals: the Payment at S was included and failed (tec); kind 5 (R-f) is off \
+                 on this node (--log-wd-kind5), so the row is not rolled back by the log: it backs off \
+                 and needs an operator, as before R-f"
+            );
+        }
         match v {
             SettleVerdict::Carried | SettleVerdict::Gone => {
                 self.items.remove(&sequence);
@@ -969,10 +1035,87 @@ mod tests {
         }
     }
 
+    /// Kind 5 needs the flag AND the enclave capability: the flag alone (an orch ahead of its enclave)
+    /// or the capability alone (an enclave ahead of the operator) leaves R-f out of the pool.
+    #[test]
+    fn kind5_needs_the_flag_and_the_enclave_capability() {
+        let now = Instant::now();
+        for (flag, cap, on) in [
+            (false, false, false),
+            (true, false, false),
+            (false, true, false),
+            (true, true, true),
+        ] {
+            assert_eq!(kind5_enabled(flag, cap), on, "flag {flag} cap {cap}");
+            let mut p = SettlePool::new(flag);
+            assert!(!p.kind5(), "no capability is read yet: off");
+            assert_eq!(p.set_enclave_kind5(cap), on, "the change is reported");
+            assert_eq!(p.kind5(), on);
+            let offered = p.offer(7, WD_ROLLBACK_FAILED, vec![5], now);
+            assert_eq!(
+                matches!(offered, SettleOffered::Gated),
+                !on,
+                "flag {flag} cap {cap}: {offered:?}"
+            );
+        }
+        // an enclave swapped back to one without the capability turns it off again
+        let mut p = SettlePool::new(true);
+        p.set_enclave_kind5(true);
+        assert!(p.set_enclave_kind5(false));
+        assert!(!p.kind5());
+    }
+
+    /// B6: kind 5 is off unless configured; off, nothing turns into kind 5 and the tec-failed row takes
+    /// the pre-R-f path (the finalize refused for good, a back-off, an operator).
+    #[test]
+    fn with_kind5_off_no_r_f_is_pooled_flipped_or_carried() {
+        use SettleVerdict::*;
+        assert!(!SettlePool::default().kind5(), "off by default");
+        assert_eq!(
+            settle_verdict_gated(WD_FINALIZE, Err(rc::TX_FAILED), false),
+            Dropped
+        );
+        assert_eq!(
+            settle_verdict_gated(WD_FINALIZE, Err(rc::TX_FAILED), true),
+            Flip(WD_ROLLBACK_FAILED)
+        );
+        // every other answer is the ungated one, in both modes
+        for k5 in [false, true] {
+            assert_eq!(
+                settle_verdict_gated(WD_FINALIZE, Err(rc::DIFFERENT_CONTENT), k5),
+                Flip(WD_ROLLBACK_STOLEN)
+            );
+            assert_eq!(settle_verdict_gated(WD_FINALIZE, Ok(()), k5), Carried);
+        }
+        let now = Instant::now();
+        let mut p = SettlePool::default();
+        assert_eq!(
+            p.offer(5, WD_ROLLBACK_FAILED, vec![2], now),
+            SettleOffered::Gated
+        );
+        assert!(p.for_batch(now, 16).is_empty(), "nothing pooled");
+        p.offer(5, WD_FINALIZE, vec![9], now);
+        assert_eq!(
+            p.answer(5, WD_FINALIZE, Err(rc::TX_FAILED), now),
+            Dropped,
+            "the pre-R-f answer"
+        );
+        assert!(p.for_batch(now, 16).is_empty(), "the row backs off");
+        assert_eq!(
+            p.offer(5, WD_FINALIZE, vec![9], now),
+            SettleOffered::BackingOff
+        );
+        assert!(p
+            .for_batch(now + DROP_BACKOFF, 16)
+            .iter()
+            .all(|l| l.kind != WD_ROLLBACK_FAILED));
+    }
+
     #[test]
     fn a_finalize_on_a_failed_tx_becomes_r_f_and_the_sweep_does_not_undo_it() {
         let now = Instant::now();
-        let mut p = SettlePool::default();
+        let mut p = SettlePool::new(true);
+        p.set_enclave_kind5(true);
         p.offer(5, WD_FINALIZE, vec![9], now);
         assert_eq!(
             p.answer(5, WD_FINALIZE, Err(rc::TX_FAILED), now),
@@ -998,7 +1141,8 @@ mod tests {
     #[test]
     fn the_sweeps_r_f_replaces_a_pooled_finalize() {
         let now = Instant::now();
-        let mut p = SettlePool::default();
+        let mut p = SettlePool::new(true);
+        p.set_enclave_kind5(true);
         p.offer(5, WD_FINALIZE, vec![1], now);
         assert_eq!(
             p.offer(5, WD_ROLLBACK_FAILED, vec![2], now),

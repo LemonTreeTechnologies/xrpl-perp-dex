@@ -159,10 +159,128 @@ async fn serve_on_loopback_tcp(
     Ok(())
 }
 
+/// The CLI side of an admin listener: one HTTP/1.1 request to the surface `listen` names (a unix
+/// socket path, or a loopback `host:port`), exactly as `serve_admin` interprets the same value.
+/// Returns (status code, body). A loopback address that is not loopback is refused here too, so the
+/// client cannot be pointed off the host by a typo.
+///
+/// HTTP is spoken by hand for the same reason the listener tests do: no client crate we carry does
+/// unix-socket HTTP. The request closes the connection, so the body is everything after the headers
+/// (de-chunked when the server chunks it).
+pub async fn admin_call(
+    listen: &str,
+    method: &str,
+    path: &str,
+    body: Option<&str>,
+) -> Result<(u16, String)> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let body = body.unwrap_or("");
+    let req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n\
+         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let mut out = Vec::new();
+    if listen.starts_with('/') {
+        let mut s = tokio::net::UnixStream::connect(listen)
+            .await
+            .with_context(|| format!("cannot connect to the admin socket {listen}"))?;
+        s.write_all(req.as_bytes()).await?;
+        s.read_to_end(&mut out).await?;
+    } else {
+        let a: std::net::SocketAddr = listen
+            .parse()
+            .with_context(|| format!("{listen:?} is neither a socket path nor host:port"))?;
+        if !a.ip().is_loopback() {
+            bail!("the admin listener must be loopback; got {}", a.ip());
+        }
+        let mut s = tokio::net::TcpStream::connect(a)
+            .await
+            .with_context(|| format!("cannot connect to the admin listener {a}"))?;
+        s.write_all(req.as_bytes()).await?;
+        s.read_to_end(&mut out).await?;
+    }
+    parse_http_response(&out)
+}
+
+/// (status, body) of a whole HTTP/1.1 response; a chunked body is joined.
+fn parse_http_response(raw: &[u8]) -> Result<(u16, String)> {
+    let text = String::from_utf8_lossy(raw);
+    let (head, rest) = text
+        .split_once("\r\n\r\n")
+        .context("the admin listener answered no HTTP header")?;
+    let status: u16 = head
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .context("the admin listener answered no status code")?;
+    let chunked = head.lines().any(|l| {
+        let l = l.to_ascii_lowercase();
+        l.starts_with("transfer-encoding:") && l.contains("chunked")
+    });
+    if !chunked {
+        return Ok((status, rest.to_string()));
+    }
+    let mut body = String::new();
+    let mut r = rest;
+    loop {
+        let (size, after) = r
+            .split_once("\r\n")
+            .context("a chunk without a size line")?;
+        let n = usize::from_str_radix(size.trim(), 16).context("a bad chunk size")?;
+        if n == 0 {
+            break;
+        }
+        anyhow::ensure!(after.len() >= n, "a chunk runs past the response");
+        body.push_str(&after[..n]);
+        r = after[n..].trim_start_matches("\r\n");
+    }
+    Ok((status, body))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn a_response_parses_plain_and_chunked() {
+        let (s, b) =
+            parse_http_response(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n{}").unwrap();
+        assert_eq!((s, b.as_str()), (200, "{}"));
+        let raw = b"HTTP/1.1 400 Bad Request\r\ntransfer-encoding: chunked\r\n\r\n3\r\nabc\r\n2\r\nde\r\n0\r\n\r\n";
+        let (s, b) = parse_http_response(raw).unwrap();
+        assert_eq!((s, b.as_str()), (400, "abcde"));
+        assert!(parse_http_response(b"garbage").is_err());
+    }
+
+    #[tokio::test]
+    async fn admin_call_reaches_a_socket_listener_and_refuses_an_off_host_address() {
+        let dir = private_tempdir();
+        let path = dir.path().join("admin.sock");
+        let p = path.clone();
+        tokio::spawn(async move {
+            let _ = serve_admin("admin-listen", p.to_str().unwrap(), probe_router(), "probe").await;
+        });
+        for _ in 0..200 {
+            if path.exists() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let (s, b) = admin_call(path.to_str().unwrap(), "POST", "/probe", Some("{}"))
+            .await
+            .unwrap();
+        assert_eq!((s, b.as_str()), (200, "reached the router"));
+        let e = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            admin_call("192.0.2.1:9", "POST", "/probe", None),
+        )
+        .await
+        .expect("an off-host address is refused before any connect")
+        .unwrap_err();
+        assert!(format!("{e:#}").contains("must be loopback"), "{e:#}");
+    }
 
     /// A temp dir at 0700, because the socket path's parent must deny group and other.
     ///

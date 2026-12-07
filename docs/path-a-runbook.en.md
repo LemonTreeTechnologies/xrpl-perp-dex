@@ -188,6 +188,109 @@ exactly that, by analogy with `pinned_unl.sealed`. Carrying the allowlist forwar
 previous generation's trust to the new one, which is the regression the 2026-11-03 ruling forbids.
 The epoch-chain concern above is handled on its own track, not by migrating the allowlist.
 
+**All of §5.3 describes the legacy (pre-log) mode.** On a cluster running the replicated log the
+allowlist is replicated log state and the import carries it: see §5.4.
+
+### 5.4 Log mode (replicated log, #225): the allowlist is log state and IS carried
+
+On a cluster in replicated-log mode the allowlist is not a node-local file:
+
+* It changes only through an **E9 log entry** (`POST /v1/admin/log/propose {kind:13}` underneath;
+  the operator commands are in §5.5). The node-local governance route is refused in log mode
+  (-125), so §5.3's `govern-b18-and-dryrun.sh` and `POST /admin/mrenclave-govern` do not work there.
+* Every member applies the E9 with the same governance step against the log's replicated signer
+  set; the allowlist is sealed **inside the perp_log section** together with the head, and it is
+  part of the view digest (so C1 and the certificates cover it).
+* Path-A therefore **carries** it: the PERP_STATE composite includes the perp_log section, and NEW
+  installs the allowlist from it at load (the load checks it against the view digest). NEW
+  inherits OLD's governed allowlist, including the entry that admitted NEW itself. The allowlist
+  epoch chain does NOT restart at genesis in log mode.
+* `trusted_mrenclaves.sealed` may still be absent as a file after the migration; the boot proof's
+  follow-up for it applies to legacy mode only.
+
+Whether carrying the allowlist across generations is the intended behaviour in log mode (the
+2026-11-03 "fresh trust per generation" ruling was written for legacy mode) is open for review; this
+runbook documents what the code does.
+
+### 5.5 Log mode: the upgrade sequence
+
+A Path-A upgrade of a log-mode cluster needs every member to export the **same** state (one cut).
+A member that exports one batch behind an uncertified batch cannot catch that batch up after the
+upgrade, so the cut is made explicit: quiesce, then a preflight, then the parallel ceremony.
+The commands below are orchestrator subcommands; `--admin` is the node's log admin listener (the
+value of `--log-propose-listen`, a unix socket at mode 0600 or a loopback port: operator-only),
+`--member` is a member's public API base URL (repeat it for every member).
+
+1. **Deploy the orchestrator** carrying this tooling on all 3 nodes (still on OLD enclaves),
+   with `--log-propose-listen` set and `--log-wd-kind5` NOT set. Confirm a healthy log:
+   `final_seq == stored_seq` in `/v1/system/status` → `log` on all 3.
+2. **Admit NEW by an E9, on the OLD cluster, and check it:**
+   ```
+   perp-dex-orchestrator log-allowlist-build --admin <SOCK> --op add --mrenclave <NEW_MRENCLAVE>
+   # the governance key holder signs OFFLINE with the printed sign-mrenclave-govern-descriptor
+   # command (the key never touches a node) and checks the printed descriptor_digest
+   perp-dex-orchestrator log-allowlist-propose --admin <SOCK> --op add --mrenclave <NEW_MRENCLAVE> \
+       --proposed-epoch <E> --prev-allowlist-hash <H> --descriptor-sigs-file <SIG_FILE>
+   perp-dex-orchestrator log-allowlist-check --member <API1> --member <API2> --member <API3> \
+       --expect-epoch <E>
+   ```
+   The propose step collects the members' quorum and the reproducible-build proof (≥2 distinct
+   operators) over the p2p relay, so it runs on a member with `--signers-config`. It is refused if
+   the allowlist head moved since the build step (re-build, re-sign). The check passes when all 3
+   report the same allowlist epoch and digest.
+3. **Stage NEW** into the free slot (`perp-next`, port 9089) on all 3, as in §2 and §3; run
+   `migrate-preflight`.
+4. **Quiesce every member:** `perp-dex-orchestrator log-quiesce --admin <SOCK>` on each node.
+   The producer begins no new batch; a batch already begun is committed first; followers keep
+   applying; `log.quiesced` turns true in the status. Requests sent to a quiesced leader are
+   refused at once (503, "quiesced").
+5. **Preflight:**
+   ```
+   perp-dex-orchestrator log-cut-preflight --member <API1> --member <API2> --member <API3>
+   ```
+   PASS (exit 0) means: all quiesced, no batch builder open, the head batch stored AND certified
+   on each (`stored == final == enclave seq`), no E8/E9 proposal held, and the same
+   (seq, chain hash, view digest) on all 3. Otherwise it names each failed condition (exit 1); fix
+   and re-run. Do not start step 6 without a PASS. Also confirm no withdrawal is mid-payout
+   (an E5 reserved whose Payment is not yet submitted): the co-sign mesh does not span OLD and NEW.
+6. **Parallel export/import at the cut:** run the §3 ceremony on all 3 nodes together (the
+   delegation needs unretired OLD co-signers). Nothing produces in between: the cut is the one the
+   preflight printed. Add the cut to the `migrate-state` body, the dry run (step 5a) included:
+   `"expected_log_seq": <seq>, "expected_log_chain_hash_hex": "<chain_hash>"` (both from the
+   preflight's PASS line). The orchestrator reads OLD's log head before anything else and again
+   right before the export, and refuses unless it is that cut with no batch open and no fence; a
+   log-mode OLD without the cut is refused. The export request carries the cut; an enclave that
+   binds it checks it again (an earlier enclave ignores the two fields, so for the first upgrade
+   out of it the orchestrator's check is the one that holds). Refusals and the next step:
+   -174 the log moved since the preflight → re-run the preflight, retry with its cut;
+   -175 OLD is amnesic → wait for it to rejoin, re-run the preflight, retry;
+   -176 a batch is open → quiesce, wait for it to close, re-run the preflight, retry;
+   -177 NEW refused the import (the bound cut is not the carried log) → abort, report it.
+7. **Boot and promote** each node (§3 step 5a dry run, then §5). The promotion restarts the
+   orchestrator, which comes up NOT quiesced (the quiesce is never persisted). To hold a node
+   until every member is promoted, start its orchestrator with `--log-start-quiesced` and resume it
+   in step 10.
+8. **Rejoin, the next certified batch, C1 agreement.** Each NEW starts amnesic and rejoins from
+   the other members' head reports. Check on all 3: the head, chain hash and view digest equal the
+   preflight's cut; the node is not amnesic; the leader produces the next batch and it is certified
+   2-of-3 (`final_seq` advances); C1 agrees (`view_agreed_seq` advances, no `view_hold`).
+9. **Enable kind 5:** restart each orchestrator with `--log-wd-kind5` once ALL 3 run the NEW
+   (R-f-capable) enclave. Never before: an OLD member cannot apply a batch carrying kind 5. Kind 5
+   is used only with the flag AND this node's enclave reporting `capabilities.wd_settle_kind5:
+   true` in `/version` (re-read every minute; a missing key is false), so a flag set early stays
+   inert on an OLD enclave, but it cannot see the OTHER members' enclaves: turning it on is the
+   operator's statement that all 3 are NEW.
+10. **Resume:** `perp-dex-orchestrator log-resume --admin <SOCK>` on any node still quiesced, then
+    confirm `log.quiesced == false` on all 3.
+
+Rollback before step 6 is free: resume (step 10) and leave OLD running. After step 6 OLD is
+retired; rollback is the §5a restore.
+
+A rejoin that finds two allowlists at one allowlist epoch (-178, from an enclave that binds the
+allowlist head in its head report) fences that node and raises the rejoin-fork alarm. A state
+transfer does not repair it (the allowlist does not travel with one): an operator decides which
+allowlist holds.
+
 ---
 
 ## 6. OLD decommission — MANDATORY

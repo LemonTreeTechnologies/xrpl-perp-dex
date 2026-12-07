@@ -20,8 +20,10 @@ mod election;
 mod enclave_ready;
 mod http_helpers;
 mod leader_gate; // O-H3 — validator leader-gate provenance decision (extracted + unit-tested)
+mod log_allowlist; // upgrade tooling: the E9 allowlist proposal (build the descriptor fields; propose with the offline signature)
 mod log_api; // 10d-1c: the order API in log mode (owner-signed orders to the producer; legacy unreachable)
 mod log_client; // client for the enclave's replicated-log routes
+mod log_cut; // upgrade tooling: the consistent-cut preflight and the allowlist read-back over the members' status
 mod log_deposit; // E4: SPV deposit proofs pooled for the replicated log's producer
 mod log_election; // 10d-1b: Raft-style host terms for the log leader (liveness only; the enclave fences by term)
 mod log_entry; // canonical encoding of the trading entries (PLACE/CANCEL with inline owner authority, FILL)
@@ -30,6 +32,7 @@ mod log_genesis; // inc 11 / 10d-1 S2: the genesis descriptor, its owner signatu
 mod log_node; // runs the log on a node: startup refusal, watcher, follower loop, status
 mod log_producer; // 10d-1c: the leader's batch producer (host matcher; the enclave re-derives it)
 mod log_propose; // #225 G5: E8/E9 set-change proposals: framing, the held book, batch placement
+mod log_quiesce; // upgrade tooling: pause this node's batch producer (operator-only, reversible, not persisted)
 mod log_rejoin; // 10d-1 S0/S1: the start decision and the D11.3 rejoin after every start
 mod log_store; // durable per-node store of replicated-log records
 mod log_sync; // the XRPL sync gate: server_state, peers, validated-ledger age vs the measured close rate
@@ -751,6 +754,82 @@ enum Command {
         accounts_dir: PathBuf,
     },
 
+    /// Log-mode upgrade tooling: quiesce THIS node's log producer (it begins no new batch; the
+    /// follower keeps applying). Talks to this node's log admin listener (--log-propose-listen).
+    /// Reversible with `log-resume`; a restart of the orchestrator clears it.
+    LogQuiesce {
+        /// The log admin listener: the socket path (or loopback host:port) given to --log-propose-listen.
+        #[arg(long)]
+        admin: String,
+    },
+
+    /// Log-mode upgrade tooling: resume THIS node's log producer after `log-quiesce`.
+    LogResume {
+        /// The log admin listener: the socket path (or loopback host:port) given to --log-propose-listen.
+        #[arg(long)]
+        admin: String,
+    },
+
+    /// Log-mode upgrade tooling: the consistent-cut preflight before a Path-A export. Reads every
+    /// member's /v1/system/status and prints PASS (exit 0) only if all are quiesced, report the same
+    /// (seq, chain hash, view digest), have the head batch stored and certified, hold no E8/E9
+    /// proposal and no open builder; otherwise names each failed condition (exit 1). A member that
+    /// cannot be read exits 2.
+    LogCutPreflight {
+        /// A member's API base URL (repeat for every member, e.g. three times).
+        #[arg(long = "member", required = true)]
+        members: Vec<String>,
+        /// The oldest cut read accepted, seconds.
+        #[arg(long, default_value_t = log_cut::MAX_CUT_AGE_MS / 1000)]
+        max_age_secs: u64,
+    },
+
+    /// Log-mode upgrade tooling, E9 step 1 (no key): the fields an allowlist operation's governance
+    /// descriptor binds, read from this node's enclave, and their digest. The governance key holder
+    /// signs them OFFLINE with `sign-mrenclave-govern-descriptor`; then `log-allowlist-propose`.
+    LogAllowlistBuild {
+        /// The log admin listener (--log-propose-listen of a member with --signers-config).
+        #[arg(long)]
+        admin: String,
+        /// add | remove
+        #[arg(long, default_value = "add")]
+        op: String,
+        /// The measurement to admit (or remove), 64 hex chars.
+        #[arg(long)]
+        mrenclave: String,
+    },
+
+    /// Log-mode upgrade tooling, E9 step 2: collect the members' quorum and the reproducible-build
+    /// proof, encode the E9 with the offline governance signature, and hand it to the log (the leader
+    /// carries it). Refused if the allowlist head moved since step 1. Check with `log-allowlist-check`.
+    LogAllowlistPropose {
+        #[arg(long)]
+        admin: String,
+        #[arg(long, default_value = "add")]
+        op: String,
+        #[arg(long)]
+        mrenclave: String,
+        /// From step 1.
+        #[arg(long)]
+        proposed_epoch: u64,
+        /// From step 1, 64 hex chars.
+        #[arg(long)]
+        prev_allowlist_hash: String,
+        /// The offline signer's output (the bare hex, or its printed `descriptor_sigs_hex:` line).
+        #[arg(long)]
+        descriptor_sigs_file: PathBuf,
+    },
+
+    /// Log-mode upgrade tooling: the allowlist read-back. PASS (exit 0) when every member reports the
+    /// same replicated allowlist head (epoch and digest), at --expect-epoch when given; FAIL (exit 1)
+    /// names each difference; an unreadable member exits 2.
+    LogAllowlistCheck {
+        #[arg(long = "member", required = true)]
+        members: Vec<String>,
+        #[arg(long)]
+        expect_epoch: Option<u64>,
+    },
+
     /// §10.5 PRE-MIGRATION GATE — the β18 two-binary upgrade corpus, ceremony half.
     ///
     /// LOOPBACK ONLY, and refused otherwise before anything is contacted: this performs a REAL
@@ -871,6 +950,20 @@ struct RunArgs {
     /// (`POST /v1/admin/log/propose`, E8 membership epoch / E9 MRENCLAVE allowlist) in log mode.
     #[arg(long)]
     log_propose_listen: Option<String>,
+
+    /// Upgrade tooling: start with this node's log producer QUIESCED (it begins no batch until an
+    /// operator resumes it: `POST /v1/admin/log/resume` on --log-propose-listen). Default off: a
+    /// restart always comes up producing, and the quiesce itself is never persisted.
+    #[arg(long)]
+    log_start_quiesced: bool,
+
+    /// Upgrade tooling: propose withdrawal settle kind 5 (R-f, a Payment included with a tec result)
+    /// into the log. Default OFF. Turn it on only after EVERY member runs an R-f-capable enclave: an
+    /// enclave that predates R-f refuses kind 5 at add, and a member that predates it cannot apply a
+    /// batch carrying one. Off, a tec-failed row is proposed as a finalize, as before R-f (the enclave
+    /// refuses it; the row backs off and needs an operator).
+    #[arg(long)]
+    log_wd_kind5: bool,
 
     /// Persistent libp2p identity key path. Auto-generated on first run so
     /// the operator's peer_id is stable across restarts (required for any
@@ -1819,6 +1912,51 @@ async fn main() -> Result<()> {
         }
         Some(Command::ArmSpvDepositBoundary { enclave_url }) => {
             return deposit_spv::cli_arm_spv_deposit_boundary(&enclave_url).await;
+        }
+        Some(Command::LogQuiesce { admin }) => {
+            return log_quiesce::cli(&admin, log_quiesce::Op::Quiesce).await;
+        }
+        Some(Command::LogResume { admin }) => {
+            return log_quiesce::cli(&admin, log_quiesce::Op::Resume).await;
+        }
+        Some(Command::LogCutPreflight {
+            members,
+            max_age_secs,
+        }) => {
+            let code = log_cut::cli_preflight(&members, max_age_secs.saturating_mul(1000)).await;
+            std::process::exit(code);
+        }
+        Some(Command::LogAllowlistCheck {
+            members,
+            expect_epoch,
+        }) => {
+            let code = log_cut::cli_allowlist_check(&members, expect_epoch).await;
+            std::process::exit(code);
+        }
+        Some(Command::LogAllowlistBuild {
+            admin,
+            op,
+            mrenclave,
+        }) => {
+            return log_allowlist::cli_build(&admin, &op, &mrenclave).await;
+        }
+        Some(Command::LogAllowlistPropose {
+            admin,
+            op,
+            mrenclave,
+            proposed_epoch,
+            prev_allowlist_hash,
+            descriptor_sigs_file,
+        }) => {
+            return log_allowlist::cli_propose(
+                &admin,
+                &op,
+                &mrenclave,
+                proposed_epoch,
+                &prev_allowlist_hash,
+                &descriptor_sigs_file,
+            )
+            .await;
         }
         Some(Command::MigratePreflight { accounts_dir }) => {
             // Read-only static-sufficiency gate. Renders the table (both
@@ -3157,8 +3295,53 @@ async fn main() -> Result<()> {
                 }
                 let deposit_pool: log_deposit::SharedPool = Default::default();
                 log_deposit_pool = Some(deposit_pool.clone());
-                let settle_pool: log_withdraw::SharedSettlePool = Default::default();
+                let settle_pool: log_withdraw::SharedSettlePool = Arc::new(std::sync::Mutex::new(
+                    log_withdraw::SettlePool::new(cli.log_wd_kind5),
+                ));
+                if cli.log_wd_kind5 {
+                    info!("replicated log: withdrawal settle kind 5 (R-f) is ON (--log-wd-kind5)");
+                } else {
+                    warn!(
+                        "replicated log: withdrawal settle kind 5 (R-f) is OFF; a Payment included with \
+                         a tec result is left to an operator (enable --log-wd-kind5 once every member \
+                         runs an R-f-capable enclave)"
+                    );
+                }
                 log_settle_pool = Some(settle_pool.clone());
+                {
+                    // Kind 5 also needs this node's enclave to report the capability; it is re-read
+                    // so an enclave swap (Path-A) turns it on or off without an orch restart.
+                    let pool = settle_pool.clone();
+                    let client = log_client.clone();
+                    let flag = cli.log_wd_kind5;
+                    tokio::spawn(async move {
+                        let mut first = true;
+                        loop {
+                            match client.wd_settle_kind5().await {
+                                Ok(cap) => {
+                                    let changed = pool
+                                        .lock()
+                                        .map(|mut p| p.set_enclave_kind5(cap))
+                                        .unwrap_or(false);
+                                    if changed || std::mem::take(&mut first) {
+                                        let on = log_withdraw::kind5_enabled(flag, cap);
+                                        if on {
+                                            info!("replicated log: kind 5 (R-f) in use: the flag is on and the enclave reports wd_settle_kind5");
+                                        } else if flag {
+                                            warn!("replicated log: --log-wd-kind5 is on but this enclave does not report capabilities.wd_settle_kind5; kind 5 stays off");
+                                        } else {
+                                            info!("replicated log: kind 5 (R-f) not in use");
+                                        }
+                                    }
+                                }
+                                Err(e) => warn!(
+                                    "replicated log: cannot read the enclave's kind-5 capability (kind 5 keeps its last state): {e}"
+                                ),
+                            }
+                            tokio::time::sleep(Duration::from_secs(60)).await;
+                        }
+                    });
+                }
                 let same_platform = cli.log_xfer_same_platform;
                 let peers = log_node::other_members(&members, &p2p_node.peer_id);
                 let follower = log_follower::Follower::new(
@@ -3188,15 +3371,39 @@ async fn main() -> Result<()> {
                     cache: std::sync::Mutex::new(None),
                     max_age: Duration::from_secs(2),
                 };
-                // #225 G5: the set-change proposal route (off without --log-propose-listen)
+                // upgrade tooling: the operator's quiesce flag for this node's producer
+                let quiesce = Arc::new(log_quiesce::Quiesce::new(cli.log_start_quiesced));
+                if cli.log_start_quiesced {
+                    warn!("replicated log: starting QUIESCED (--log-start-quiesced); resume on the log admin listener");
+                }
+                // #225 G5: the set-change proposal route (off without --log-propose-listen), and on the
+                // same operator-only listener the upgrade tooling: quiesce/resume and the E9 allowlist
+                // proposal (build, then propose with the offline governance signature)
                 let propose_rx = match cli.log_propose_listen.clone() {
                     Some(addr) => {
                         let (tx, rx) = tokio::sync::mpsc::channel(16);
+                        let allow = Arc::new(log_allowlist::AllowlistAdmin {
+                            escrow: crate::xrpl_signer::decode_xrpl_address(&escrow_address)
+                                .context("the escrow address must decode")?,
+                            escrow_r: escrow_address.clone(),
+                            status: Arc::new(log_client::LogClient::new(&cli.enclave_url)?),
+                            context: Arc::new(log_client::LogClient::new(&cli.enclave_url)?),
+                            collector: _mrenclave_governance_tx.clone().map(|t| {
+                                Arc::new(
+                                    mrenclave_governance::LibP2PGovernanceBundleCollector::new(t),
+                                )
+                                    as Arc<dyn mrenclave_governance::GovernanceBundleCollector>
+                            }),
+                            propose: tx.clone(),
+                        });
+                        let router = log_propose::router(tx)
+                            .merge(log_quiesce::router(quiesce.clone()))
+                            .merge(log_allowlist::router(allow));
                         tokio::spawn(async move {
                             if let Err(e) = admin_listen::serve_admin(
                                 "log-propose-listen",
                                 &addr,
-                                log_propose::router(tx),
+                                router,
                                 "log propose",
                             )
                             .await
@@ -3244,6 +3451,7 @@ async fn main() -> Result<()> {
                     url: std::env::var("XRPL_VL_URL")
                         .unwrap_or_else(|_| "https://vl.altnet.rippletest.net".to_string()),
                 };
+                let allowlist_reader = log_client::LogClient::new(&cli.enclave_url)?;
                 tokio::spawn(async move {
                     let enclave = log_node::EnclaveAdapter {
                         client: log_client,
@@ -3293,6 +3501,8 @@ async fn main() -> Result<()> {
                             retry: Duration::from_secs(5),
                         }),
                         proposals: propose_rx,
+                        quiesce,
+                        allowlist: Some(&allowlist_reader),
                     };
                     let gate = log_sync::SyncGate::new(log_sync::SyncCfg::default());
                     log_node::run_follower(follower, views, gate, in_rx, parts).await;
