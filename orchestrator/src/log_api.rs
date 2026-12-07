@@ -887,10 +887,13 @@ mod tests {
         assert!(parse_binding(b"{}", NOW).is_err(), "no fields");
     }
 
-    struct FixedChain;
+    /// Counts reads: a node that is not the leader must not even read the chain.
+    #[derive(Default)]
+    struct FixedChain(std::sync::atomic::AtomicU32);
     #[async_trait::async_trait]
-    impl crate::log_withdraw::WithdrawChain for FixedChain {
+    impl crate::log_withdraw::WithdrawChain for Arc<FixedChain> {
         async fn read(&self) -> anyhow::Result<crate::log_withdraw::ChainRead> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Ok(crate::log_withdraw::ChainRead {
                 account_seq: 100,
                 validated: 1000,
@@ -920,10 +923,17 @@ mod tests {
     }
 
     fn wd_parts(seen: &Arc<SeenPayout>) -> crate::log_withdraw::LogWithdraw {
+        wd_parts_with(seen, &Arc::new(FixedChain::default()))
+    }
+
+    fn wd_parts_with(
+        seen: &Arc<SeenPayout>,
+        chain: &Arc<FixedChain>,
+    ) -> crate::log_withdraw::LogWithdraw {
         crate::log_withdraw::LogWithdraw {
             escrow: "rsYxPK8SyEeozagj6CiLKAdi1NAi1Y2Bh7".into(),
             quorum: 2,
-            chain: Arc::new(FixedChain),
+            chain: Arc::new(chain.clone()),
             payout: Arc::new(seen.clone()),
         }
     }
@@ -983,16 +993,22 @@ mod tests {
         let (st, _) = call(&r, "POST", "/v1/withdraw", wd_body()).await;
         assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
         let paid = Arc::new(SeenPayout::default());
+        let chain = Arc::new(FixedChain::default());
         let (r2, seen2) = app_with(
             d.path(),
             false,
             true,
             Some(committed),
-            Some(wd_parts(&paid)),
+            Some(wd_parts_with(&paid, &chain)),
         );
         let (st, b) = call(&r2, "POST", "/v1/withdraw", wd_body()).await;
         assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
         assert!(b.contains("not the log leader"), "{b}");
+        assert_eq!(
+            chain.0.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "off the leader nothing is read or built"
+        );
         let mut bad = wd_body();
         bad["max_ledger"] = json!(1001);
         let (r3, seen3) = app_with(d.path(), true, true, None, Some(wd_parts(&paid)));
