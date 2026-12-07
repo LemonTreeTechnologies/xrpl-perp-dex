@@ -17,7 +17,8 @@
 //!   4. The leader submits the multisigned Payment, retrying until L passes ([`WithdrawPayout`]).
 //!   5. Every member's reconcile sweep (crate::withdrawal_reconcile::reconcile_sweep_log) reads its
 //!      enclave's pending rows, builds the SPV proof of each row's fate (landed: finalize, kind 1, or
-//!      historical, kind 2; a different tx at S: R-a, kind 3; expired past L: R-b, kind 4) and pools
+//!      historical, kind 2; a different tx at S: R-a, kind 3; expired past L: R-b, kind 4; the row's
+//!      own Payment included at S but failed with a tec result: R-f, kind 5) and pools
 //!      it here ([`SettlePool`]); the producing leader carries pooled proofs into its batches as E6
 //!      WITHDRAW_SETTLE entries. The legacy settle ecalls are refused under the log
 //!      (REFUSE_IF_LOG_MODE).
@@ -34,7 +35,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 
-use crate::log_entry::{WD_FINALIZE, WD_ROLLBACK_EXPIRED, WD_ROLLBACK_STOLEN};
+use crate::log_entry::{WD_FINALIZE, WD_ROLLBACK_EXPIRED, WD_ROLLBACK_FAILED, WD_ROLLBACK_STOLEN};
 use crate::withdrawal::WithdrawRequest;
 
 /// L = validated + this, as the legacy path (withdrawal.rs WITHDRAWAL_LAST_LEDGER_WINDOW).
@@ -432,6 +433,12 @@ pub mod rc {
     /// above the pin window (an E2 re-anchor moves it)
     pub const ABOVE_WINDOW: i64 = -3081;
     pub const NOT_IN_TREE: i64 = -3087;
+    /// R-f: the tx at S succeeded (tes): it is a finalize
+    pub const RF_ON_LANDED: i64 = -3172;
+    /// R-f: the tx at S carries a result that is neither tes nor tec
+    pub const RF_NOT_TEC: i64 = -3173;
+    /// finalize / R-a: the tx at S did not succeed (-200 + XRPL_SPV_ERR_TX_FAILED, banded)
+    pub const TX_FAILED: i64 = -3221;
     /// SPV transients, -200 + (-12..=-8), banded
     pub const SPV_TRANSIENT: std::ops::RangeInclusive<i64> = -3212..=-3208;
     /// PERP_LOG_TRUST_UNSET
@@ -474,6 +481,11 @@ pub fn settle_verdict(kind: u8, answer: Result<(), i64>) -> SettleVerdict {
             SettleVerdict::Flip(WD_ROLLBACK_STOLEN)
         }
         Err(rc::RA_ON_LANDED) if kind == WD_ROLLBACK_STOLEN => SettleVerdict::Flip(WD_FINALIZE),
+        // finalize ⇄ R-f: the enclave read the tx's result from the proof itself
+        Err(rc::TX_FAILED) if kind == WD_FINALIZE => SettleVerdict::Flip(WD_ROLLBACK_FAILED),
+        Err(rc::RF_ON_LANDED) if kind == WD_ROLLBACK_FAILED => SettleVerdict::Flip(WD_FINALIZE),
+        // a result outside tes/tec is a fact about the tx, not a transient: for an operator
+        Err(rc::RF_NOT_TEC) => SettleVerdict::Dropped,
         Err(rc::BELOW_PIN) if kind == WD_FINALIZE => SettleVerdict::NeedsHistorical,
         Err(
             rc::LATCH_SET
@@ -536,8 +548,9 @@ impl SettlePool {
         }
         self.backoff.remove(&sequence);
         if let Some(i) = self.items.get_mut(&sequence) {
-            // a pooled R-a (flipped by the enclave's own answer) is not undone by the sweep's finalize
-            if !(i.kind == WD_ROLLBACK_STOLEN && kind == WD_FINALIZE) {
+            // a pooled R-a or R-f (flipped by the enclave's own answer) is not undone by the sweep's
+            // finalize; the sweep's R-f (it read a tec result) does replace a pooled finalize
+            if !(matches!(i.kind, WD_ROLLBACK_STOLEN | WD_ROLLBACK_FAILED) && kind == WD_FINALIZE) {
                 i.kind = kind;
             }
             i.blob = blob;
@@ -912,6 +925,94 @@ mod tests {
         p.offer(5, WD_FINALIZE, vec![9], now);
         assert_eq!(p.kind_of(5), Some(WD_ROLLBACK_STOLEN));
         assert_eq!(p.for_batch(now, 16)[0].entry[5], WD_ROLLBACK_STOLEN);
+    }
+
+    #[test]
+    fn failed_landing_codes_map_to_the_right_next_step() {
+        use SettleVerdict::*;
+        // finalize on a tx whose result is not tes: the same proof, as R-f
+        assert_eq!(
+            settle_verdict(WD_FINALIZE, Err(rc::TX_FAILED)),
+            Flip(WD_ROLLBACK_FAILED)
+        );
+        // R-f on a tx that succeeded: the same proof, as finalize
+        assert_eq!(
+            settle_verdict(WD_ROLLBACK_FAILED, Err(rc::RF_ON_LANDED)),
+            Flip(WD_FINALIZE)
+        );
+        // R-f never becomes R-a (R-a is tes-only), and a result outside tec is for an operator
+        assert_eq!(
+            settle_verdict(WD_ROLLBACK_FAILED, Err(rc::DIFFERENT_CONTENT)),
+            Dropped
+        );
+        assert_eq!(
+            settle_verdict(WD_ROLLBACK_FAILED, Err(rc::RF_NOT_TEC)),
+            Dropped
+        );
+        // R-f has no historical form: below the pin it backs off, it is never sent as kind 2
+        assert_eq!(
+            settle_verdict(WD_ROLLBACK_FAILED, Err(rc::BELOW_PIN)),
+            Dropped
+        );
+        // only finalize flips on TX_FAILED; the other kinds do not turn into R-f
+        for k in [WD_ROLLBACK_STOLEN, crate::log_entry::WD_FINALIZE_HISTORICAL] {
+            assert_eq!(settle_verdict(k, Err(rc::TX_FAILED)), Dropped, "kind {k}");
+        }
+        assert_eq!(settle_verdict(WD_ROLLBACK_FAILED, Ok(())), Carried);
+        assert_eq!(settle_verdict(WD_ROLLBACK_FAILED, Err(rc::NO_ROW)), Gone);
+        for c in [-3015, -3071, -3081, -3087, -3208, -3212, -74, -17] {
+            assert_eq!(
+                settle_verdict(WD_ROLLBACK_FAILED, Err(c)),
+                Retry,
+                "code {c}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_finalize_on_a_failed_tx_becomes_r_f_and_the_sweep_does_not_undo_it() {
+        let now = Instant::now();
+        let mut p = SettlePool::default();
+        p.offer(5, WD_FINALIZE, vec![9], now);
+        assert_eq!(
+            p.answer(5, WD_FINALIZE, Err(rc::TX_FAILED), now),
+            SettleVerdict::Flip(WD_ROLLBACK_FAILED)
+        );
+        assert_eq!(p.kind_of(5), Some(WD_ROLLBACK_FAILED));
+        assert!(p.has_ready(now), "no wait");
+        p.offer(5, WD_FINALIZE, vec![9], now);
+        assert_eq!(
+            p.kind_of(5),
+            Some(WD_ROLLBACK_FAILED),
+            "the sweep's finalize keeps R-f"
+        );
+        assert_eq!(p.for_batch(now, 16)[0].entry[5], WD_ROLLBACK_FAILED);
+        // and the enclave's own answer turns it back: R-f on a tx that succeeded is a finalize
+        assert_eq!(
+            p.answer(5, WD_ROLLBACK_FAILED, Err(rc::RF_ON_LANDED), now),
+            SettleVerdict::Flip(WD_FINALIZE)
+        );
+        assert_eq!(p.kind_of(5), Some(WD_FINALIZE));
+    }
+
+    #[test]
+    fn the_sweeps_r_f_replaces_a_pooled_finalize() {
+        let now = Instant::now();
+        let mut p = SettlePool::default();
+        p.offer(5, WD_FINALIZE, vec![1], now);
+        assert_eq!(
+            p.offer(5, WD_ROLLBACK_FAILED, vec![2], now),
+            SettleOffered::Replaced
+        );
+        let b = p.for_batch(now, 16);
+        assert_eq!(
+            (b[0].kind, b[0].blob.clone()),
+            (WD_ROLLBACK_FAILED, vec![2])
+        );
+        assert_eq!(
+            b[0].entry,
+            crate::log_entry::encode_wd_settle(WD_ROLLBACK_FAILED, &[2]).unwrap()
+        );
     }
 
     #[test]
