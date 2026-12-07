@@ -55,12 +55,15 @@ pub const TYPE_DEPOSIT: u8 = 7;
 pub const TYPE_WITHDRAW_RESERVE: u8 = 8;
 pub const TYPE_WITHDRAW_SETTLE: u8 = 9;
 
-/// E6 kinds (`PERP_WD_*`, perp_withdraw_spv.h:32-35); anything else is not an encoding
+/// E6 kinds (`PERP_WD_*`, perp_withdraw_spv.h); anything else is not an encoding
 /// (`wd_kind_ok`, perp_log.cpp:30).
 pub const WD_FINALIZE: u8 = 1;
 pub const WD_FINALIZE_HISTORICAL: u8 = 2;
 pub const WD_ROLLBACK_STOLEN: u8 = 3;
 pub const WD_ROLLBACK_EXPIRED: u8 = 4;
+/// R-f: the row's own Payment was included at S but failed (a tec result): nothing was delivered,
+/// so the row's XRP goes back to the user. Same proof bytes as a finalize (XDEP).
+pub const WD_ROLLBACK_FAILED: u8 = 5;
 
 /// The owner's authority over one order, as the client produced it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -350,8 +353,8 @@ pub fn encode_wd_reserve(blob: &[u8]) -> Vec<u8> {
 pub fn encode_wd_settle(kind: u8, proof: &[u8]) -> Result<Vec<u8>> {
     use sha2::Digest;
     ensure!(
-        (WD_FINALIZE..=WD_ROLLBACK_EXPIRED).contains(&kind),
-        "withdrawal settle kind {kind} not in 1..=4"
+        (WD_FINALIZE..=WD_ROLLBACK_FAILED).contains(&kind),
+        "withdrawal settle kind {kind} not in 1..=5"
     );
     let mut v = header(TYPE_WITHDRAW_SETTLE, WD_SETTLE_LEN);
     v.push(kind);
@@ -546,7 +549,7 @@ mod tests {
     /// perp_log.cpp:124-126 p[0] = kind, blob_hash @1.
     #[test]
     fn wd_settle_entry_matches_the_enclave_layout() {
-        for (kind, k) in [(1u8, "01"), (2, "02"), (3, "03"), (4, "04")] {
+        for (kind, k) in [(1u8, "01"), (2, "02"), (3, "03"), (4, "04"), (5, "05")] {
             let expected = ["09", "00000021", k, SHA_ABC].concat();
             assert_eq!(
                 hex::encode_upper(encode_wd_settle(kind, b"abc").unwrap()),
@@ -555,7 +558,7 @@ mod tests {
         }
         // wd_kind_ok (perp_log.cpp:30): the encoder returns 0 for any other kind (perp_log.cpp:125)
         assert!(encode_wd_settle(0, b"abc").is_err());
-        assert!(encode_wd_settle(5, b"abc").is_err());
+        assert!(encode_wd_settle(6, b"abc").is_err());
     }
 
     /// E5's blob, by hand from perp_log.h:192-207 and parse_wd_reserve_blob (perp_log.cpp:419-439):
