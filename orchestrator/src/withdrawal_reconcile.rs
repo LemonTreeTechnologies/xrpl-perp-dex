@@ -1116,6 +1116,97 @@ pub fn consumed_kind(
     }
 }
 
+/// What the tx that consumed S says, read from the bytes that go into the proof: its metadata
+/// TransactionResult and the Payment's content (native Amount in drops, Destination, tag).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SlotTx {
+    pub result: Option<u8>,
+    pub amount_drops: Option<u64>,
+    pub destination: Option<[u8; 20]>,
+    pub destination_tag: Option<u32>,
+}
+
+/// The metadata's sfTransactionResult (UInt8, type 16 field 3: field id `03 10`). Canonical field
+/// order puts it last in a transaction's metadata (after sfAffectedNodes, type 15), so it is the
+/// final three bytes. `None` when the bytes do not end that way: the producer then falls back to
+/// the finalize kind and the enclave, which reads the field itself, decides.
+pub fn meta_tx_result(meta: &[u8]) -> Option<u8> {
+    match meta {
+        [.., 0x03, 0x10, r] => Some(*r),
+        _ => None,
+    }
+}
+
+/// The Payment fields R-f compares with the row. They are all of types below sfSigners /
+/// sfMemos (types 14/15), so the walk stops at the first field it does not model.
+pub fn slot_tx(tx_blob: &[u8], meta: &[u8]) -> SlotTx {
+    let mut out = SlotTx {
+        result: meta_tx_result(meta),
+        amount_drops: None,
+        destination: None,
+        destination_tag: None,
+    };
+    let mut pos = 0;
+    while let Some((tc, fc, _, vs, next)) = crate::spv_proof::st_next(tx_blob, pos) {
+        let v = &tx_blob[vs..next];
+        match (tc, fc) {
+            // sfAmount: native only (top bit clear, positive bit set)
+            (6, 1) if v.len() == 8 && v[0] & 0xC0 == 0x40 => {
+                let mut b = [0u8; 8];
+                b.copy_from_slice(v);
+                out.amount_drops = Some(u64::from_be_bytes(b) & 0x3FFF_FFFF_FFFF_FFFF);
+            }
+            (8, 3) if v.len() == 20 => {
+                let mut d = [0u8; 20];
+                d.copy_from_slice(v);
+                out.destination = Some(d);
+            }
+            (2, 14) if v.len() == 4 => {
+                out.destination_tag = Some(u32::from_be_bytes([v[0], v[1], v[2], v[3]]));
+            }
+            _ => {}
+        }
+        pos = next;
+    }
+    out
+}
+
+/// The same content the enclave matches a row on (perp_withdraw_spv.cpp same_content): amount,
+/// destination, and the tag's presence and value.
+pub fn slot_tx_matches_row(tx: &SlotTx, entry: &PendingWithdrawal) -> bool {
+    let dest = hex::decode(entry.destination.trim_start_matches("0x")).ok();
+    tx.amount_drops == Some(entry.amount_drops)
+        && tx.destination.is_some()
+        && dest.as_deref() == tx.destination.as_ref().map(|d| &d[..])
+        && tx.destination_tag == entry.destination_tag
+}
+
+/// What to propose for a consumed slot, from the result of the tx at S.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConsumedSettle {
+    /// tes (or a result the producer could not read): finalize / historical, as before; the
+    /// enclave turns a different tx at S into R-a, and a failed one into R-f (settle_verdict)
+    Finalize,
+    /// the row's own Payment, included with a tec result: R-f, kind 5
+    FailedLanding,
+    /// nothing applies: a different tx failed at S, or a result outside tes/tec
+    NoKind(&'static str),
+}
+
+/// tes and tec are the only results a validated ledger includes; tec is 100..=199.
+pub fn consumed_settle(result: Option<u8>, content_matches: bool) -> ConsumedSettle {
+    match result {
+        None | Some(0) => ConsumedSettle::Finalize,
+        Some(100..=199) if content_matches => ConsumedSettle::FailedLanding,
+        Some(100..=199) => ConsumedSettle::NoKind(
+            "a different transaction was included at S and failed; no settle kind applies",
+        ),
+        Some(_) => {
+            ConsumedSettle::NoKind("the tx at S carries a result that is neither tes nor tec")
+        }
+    }
+}
+
 /// The proof of the tx that consumed S, as (kind, blob). `Err` = not buildable this pass.
 async fn consumed_slot_proof(
     entry: &PendingWithdrawal,
@@ -1148,6 +1239,41 @@ async fn consumed_slot_proof(
         let guard = buffer.lock().unwrap_or_else(|p| p.into_inner());
         guard.get(&ledger_hash).filter(|v| !v.is_empty()).cloned()
     };
+    let slot = {
+        let t = &ledger["ledger"]["transactions"][target_index];
+        let tx_blob = t["tx_blob"].as_str().and_then(|h| hex::decode(h).ok());
+        let meta = t["meta"].as_str().and_then(|h| hex::decode(h).ok());
+        match (tx_blob, meta) {
+            (Some(b), Some(m)) => slot_tx(&b, &m),
+            _ => {
+                return Err(format!(
+                    "tx {tx_hash}: tx_blob/meta missing in ledger {ledger_index}"
+                ))
+            }
+        }
+    };
+    match consumed_settle(slot.result, slot_tx_matches_row(&slot, entry)) {
+        ConsumedSettle::Finalize => {}
+        ConsumedSettle::FailedLanding => {
+            // the row's Payment was included and failed: the finalize transport, kind 5. There is
+            // no historical form, so it needs that ledger's own validations.
+            let validations = validations.ok_or(format!(
+                "R-f: no buffered validations for ledger {ledger_hash} (R-f has no historical form)"
+            ))?;
+            let proof = build_deposit_proof(&ledger, target_index, &validations)
+                .map_err(|e| format!("XDEP proof build failed: {e:#}"))?;
+            return Ok((crate::log_entry::WD_ROLLBACK_FAILED, proof.blob));
+        }
+        ConsumedSettle::NoKind(why) => {
+            tracing::error!(
+                sequence = entry.sequence,
+                tx = %tx_hash,
+                result = ?slot.result,
+                "log withdrawal sweep: {why}; the row needs an operator"
+            );
+            return Err(why.to_string());
+        }
+    }
     let kind = consumed_kind(
         wants_historical,
         validations.is_some(),
@@ -1768,6 +1894,130 @@ mod tests {
             "S=100 still in flight below it: not an anomaly under the log"
         );
         assert_eq!(classify_log(100, 141, 101, 140), Stranded);
+    }
+
+    /// A multisigned escrow Payment, laid out canonically: TransactionType, Flags, Sequence,
+    /// [DestinationTag], LastLedgerSequence, Amount, Fee, SigningPubKey (empty), Account,
+    /// Destination, then sfSigners (type 15), where the walk stops.
+    fn wd_tx(drops: u64, dest: [u8; 20], tag: Option<u32>) -> Vec<u8> {
+        let mut b = vec![0x12, 0x00, 0x00, 0x22, 0, 0, 0, 0, 0x24, 0, 0, 0, 7];
+        if let Some(t) = tag {
+            b.push(0x2E);
+            b.extend_from_slice(&t.to_be_bytes());
+        }
+        b.extend_from_slice(&[0x20, 0x1B, 0, 0, 0, 99]);
+        b.push(0x61);
+        b.extend_from_slice(&(drops | 0x4000_0000_0000_0000).to_be_bytes());
+        b.push(0x68);
+        b.extend_from_slice(&(36u64 | 0x4000_0000_0000_0000).to_be_bytes());
+        b.extend_from_slice(&[0x73, 0x00, 0x81, 0x14]);
+        b.extend_from_slice(&[0x11; 20]);
+        b.extend_from_slice(&[0x83, 0x14]);
+        b.extend_from_slice(&dest);
+        b.extend_from_slice(&[0xF3, 0xE0, 0x10, 0x73, 0x21]); // sfSigners: an object the walk never reads
+        b
+    }
+    /// TransactionIndex, an (empty) sfAffectedNodes, then sfTransactionResult = `r`.
+    fn wd_meta(r: u8) -> Vec<u8> {
+        vec![0x20, 0x1C, 0, 0, 0, 1, 0xF8, 0xF1, 0x03, 0x10, r]
+    }
+    fn rf_entry(drops: u64, dest: [u8; 20], tag: Option<u32>) -> PendingWithdrawal {
+        PendingWithdrawal {
+            sequence: 7,
+            amount_drops: drops,
+            destination: hex::encode_upper(dest),
+            destination_tag: tag,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn the_tx_result_is_the_metas_last_field() {
+        assert_eq!(meta_tx_result(&wd_meta(0)), Some(0));
+        assert_eq!(meta_tx_result(&wd_meta(125)), Some(125));
+        assert_eq!(
+            meta_tx_result(&[0x20, 0x1C, 0, 0, 0, 1]),
+            None,
+            "no 03 10 tail"
+        );
+        assert_eq!(meta_tx_result(&[0x10, 0x7D]), None, "too short");
+        assert_eq!(meta_tx_result(&[]), None);
+    }
+
+    #[test]
+    fn the_slot_tx_reads_amount_destination_and_tag_from_the_blob() {
+        let d = [0x22; 20];
+        let t = slot_tx(&wd_tx(5_000_000, d, Some(0x1234_5678)), &wd_meta(125));
+        assert_eq!(
+            t,
+            SlotTx {
+                result: Some(125),
+                amount_drops: Some(5_000_000),
+                destination: Some(d),
+                destination_tag: Some(0x1234_5678),
+            }
+        );
+        let t = slot_tx(&wd_tx(1, d, None), &wd_meta(0));
+        assert_eq!((t.result, t.destination_tag), (Some(0), None));
+        // an IOU Amount (top bit set) is not a native amount: no content match is possible
+        let mut iou = wd_tx(1, d, None);
+        let at = iou.iter().position(|&x| x == 0x61).unwrap();
+        iou[at + 1] |= 0x80;
+        assert_eq!(slot_tx(&iou, &wd_meta(125)).amount_drops, None);
+    }
+
+    #[test]
+    fn r_f_needs_the_rows_own_content() {
+        let d = [0x22; 20];
+        let t = slot_tx(&wd_tx(5_000_000, d, Some(9)), &wd_meta(125));
+        assert!(slot_tx_matches_row(&t, &rf_entry(5_000_000, d, Some(9))));
+        assert!(
+            !slot_tx_matches_row(&t, &rf_entry(5_000_001, d, Some(9))),
+            "amount"
+        );
+        assert!(
+            !slot_tx_matches_row(&t, &rf_entry(5_000_000, [0x23; 20], Some(9))),
+            "destination"
+        );
+        assert!(
+            !slot_tx_matches_row(&t, &rf_entry(5_000_000, d, Some(8))),
+            "tag value"
+        );
+        assert!(
+            !slot_tx_matches_row(&t, &rf_entry(5_000_000, d, None)),
+            "tag presence"
+        );
+        let mut bad = rf_entry(5_000_000, d, Some(9));
+        bad.destination = "not hex".into();
+        assert!(
+            !slot_tx_matches_row(&t, &bad),
+            "an unreadable row destination never matches"
+        );
+    }
+
+    #[test]
+    fn r_f_only_for_a_tec_result_on_the_rows_own_payment_finalize_only_for_tes() {
+        use ConsumedSettle::*;
+        // tes: finalize, never R-f, whatever the content (the enclave flips a different tx to R-a)
+        assert_eq!(consumed_settle(Some(0), true), Finalize);
+        assert_eq!(consumed_settle(Some(0), false), Finalize);
+        // unreadable result: finalize, the enclave reads the field and answers (-3221 flips to R-f)
+        assert_eq!(consumed_settle(None, true), Finalize);
+        // tec on the row's own Payment: R-f, never finalize
+        for r in [100u8, 125, 199] {
+            assert_eq!(consumed_settle(Some(r), true), FailedLanding, "result {r}");
+            assert!(
+                matches!(consumed_settle(Some(r), false), NoKind(_)),
+                "result {r}, other content"
+            );
+        }
+        // outside tes/tec: nothing
+        for r in [1u8, 99, 200, 255] {
+            assert!(
+                matches!(consumed_settle(Some(r), true), NoKind(_)),
+                "result {r}"
+            );
+        }
     }
 
     #[test]
