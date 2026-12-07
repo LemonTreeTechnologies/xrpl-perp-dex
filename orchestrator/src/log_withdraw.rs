@@ -318,6 +318,8 @@ pub const RETRY_AFTER: Duration = Duration::from_secs(30);
 /// A row whose proof was refused for good is not re-offered for this long (the sweep then offers a
 /// freshly built proof: nothing is dropped forever).
 pub const DROP_BACKOFF: Duration = Duration::from_secs(600);
+/// The high-water trigger proposes at most one R-b per this interval while its condition holds.
+pub const TRIGGER_EVERY: Duration = Duration::from_secs(300);
 
 /// What the enclave's answer at `add` means for a pooled settle proof.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -393,6 +395,10 @@ pub struct SettlePool {
     items: BTreeMap<u32, SettleItem>,
     backoff: HashMap<u32, Instant>,
     historical: std::collections::HashSet<u32>,
+    /// The high-water trigger's R-b in flight, by the escrow Sequence P it proves (no row holds P).
+    trigger: Option<u32>,
+    /// No new trigger before this (at most one per [`TRIGGER_EVERY`]).
+    trigger_next: Option<Instant>,
 }
 
 impl SettlePool {
@@ -425,9 +431,28 @@ impl SettlePool {
 
     /// The sweep read the enclave's rows: a proof for a row that is gone is not needed any more.
     pub fn retain_rows(&mut self, rows: &[u32]) {
-        self.items.retain(|s, _| rows.contains(s));
-        self.backoff.retain(|s, _| rows.contains(s));
+        let keep = |s: &u32| rows.contains(s) || self.trigger == Some(*s);
+        self.items.retain(|s, _| keep(s));
+        self.backoff.retain(|s, _| keep(s));
         self.historical.retain(|s| rows.contains(s));
+    }
+
+    /// Whether a new high-water trigger may be proposed now: none in flight, and the rate limit passed.
+    pub fn trigger_ready(&self, now: Instant) -> bool {
+        self.trigger.is_none() && self.trigger_next.is_none_or(|t| now >= t)
+    }
+
+    /// Pool the trigger's R-b (kind 4) at the escrow Sequence `p` it proves.
+    pub fn offer_trigger(&mut self, p: u32, blob: Vec<u8>, now: Instant) -> SettleOffered {
+        if !self.trigger_ready(now) {
+            return SettleOffered::BackingOff;
+        }
+        let o = self.offer(p, WD_ROLLBACK_EXPIRED, blob, now);
+        if matches!(o, SettleOffered::New | SettleOffered::Replaced) {
+            self.trigger = Some(p);
+            self.trigger_next = Some(now + TRIGGER_EVERY);
+        }
+        o
     }
 
     /// Whether the landed Payment at S must be proven by the historical kind (its ledger is below the
@@ -492,6 +517,9 @@ impl SettlePool {
                 self.items.remove(&sequence);
                 self.backoff.insert(sequence, now + DROP_BACKOFF);
             }
+        }
+        if self.trigger == Some(sequence) && !self.items.contains_key(&sequence) {
+            self.trigger = None;
         }
         v
     }

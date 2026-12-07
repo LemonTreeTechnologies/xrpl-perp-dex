@@ -3856,6 +3856,7 @@ async fn main() -> Result<()> {
                     perp.clone(),
                     pool,
                     buffer.clone(),
+                    log_client::LogClient::new(&cli.enclave_url)?,
                 ));
                 info!("log withdrawal sweep ENABLED — E6 settle proofs pooled for the leader (every member)");
                 None

@@ -1188,6 +1188,124 @@ async fn consumed_slot_proof(
     Ok((kind, proof.blob))
 }
 
+/// The ledger an `XSPV` R-b proof is at: magic 4 | version 1 | header_len u16 | header, whose first
+/// field is the ledger sequence, big-endian (spv_proof::build_xspv_blob; the enclave's header_seq,
+/// perp_withdraw_spv.cpp:7).
+pub fn xspv_ledger_seq(blob: &[u8]) -> Option<u32> {
+    if blob.get(..4)? != crate::spv_proof::XSPV_MAGIC {
+        return None;
+    }
+    let b = blob.get(7..11)?;
+    Some(u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+}
+
+/// The high-water trigger's condition (enclave feat/225-wd-gaps: after a verified, fresh R-b with no
+/// pending row at S >= P, high_water := P - 1). It is due when the enclave's high-water is at or above
+/// the escrow's next Sequence P (so a new withdrawal would be reserved above a slot that can never be
+/// consumed) and no pending row is at or above P (a live row there keeps the high-water where it is).
+pub fn hw_trigger_due(high_water: u32, escrow_seq: u32, rows: &[u32]) -> bool {
+    high_water >= escrow_seq && !rows.iter().any(|s| *s >= escrow_seq)
+}
+
+/// A trigger proof below the log's R-c watermark would apply as a no-op (the enclave runs the rule
+/// only at or above it): it is not proposed.
+pub fn rb_is_fresh(proof_ledger: u32, watermark: u64) -> bool {
+    u64::from(proof_ledger) >= watermark
+}
+
+/// The log's R-c watermark (`GET /v1/perp/log/trust` → proven_ledger).
+#[async_trait::async_trait]
+pub trait LogWatermark: Send + Sync {
+    async fn proven_ledger(&self) -> Result<u64>;
+}
+
+#[async_trait::async_trait]
+impl LogWatermark for crate::log_client::LogClient {
+    async fn proven_ledger(&self) -> Result<u64> {
+        self.trust()
+            .await
+            .map_err(|e| anyhow::anyhow!("reading the log trust section: {e}"))?
+            .map(|s| s.proven_ledger)
+            .context("the log trust section is not seeded")
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TriggerOutcome {
+    NotDue,
+    /// one in flight, or within the rate limit
+    Waiting,
+    /// the fresh proof's ledger is below the watermark: not proposed
+    Stale {
+        proof: u32,
+        watermark: u64,
+    },
+    Proposed {
+        sequence: u32,
+        ledger: u32,
+    },
+    Failed(String),
+}
+
+/// The high-water trigger: when [`hw_trigger_due`], pool an R-b (kind 4) with a FRESH AccountRoot
+/// proof, at most one in flight and one per `log_withdraw::TRIGGER_EVERY`. The leader carries it as
+/// E6 like any other settle; the enclave answers OK when it moved the high-water.
+pub async fn hw_trigger<F, FF, W>(
+    pool: &crate::log_withdraw::SharedSettlePool,
+    high_water: u32,
+    escrow_seq: u32,
+    rows: &[u32],
+    fetch: F,
+    watermark: &W,
+    now: std::time::Instant,
+) -> TriggerOutcome
+where
+    F: FnOnce() -> FF,
+    FF: std::future::Future<Output = Result<Vec<u8>>>,
+    W: LogWatermark + ?Sized,
+{
+    if !hw_trigger_due(high_water, escrow_seq, rows) {
+        return TriggerOutcome::NotDue;
+    }
+    if !pool
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .trigger_ready(now)
+    {
+        return TriggerOutcome::Waiting;
+    }
+    let blob = match fetch().await {
+        Ok(b) => b,
+        Err(e) => return TriggerOutcome::Failed(format!("R-b XSPV bundle fetch failed: {e:#}")),
+    };
+    let Some(ledger) = xspv_ledger_seq(&blob) else {
+        return TriggerOutcome::Failed("the R-b proof is not an XSPV bundle".into());
+    };
+    let wm = match watermark.proven_ledger().await {
+        Ok(w) => w,
+        Err(e) => return TriggerOutcome::Failed(format!("{e:#}")),
+    };
+    if !rb_is_fresh(ledger, wm) {
+        return TriggerOutcome::Stale {
+            proof: ledger,
+            watermark: wm,
+        };
+    }
+    let o = pool
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .offer_trigger(escrow_seq, blob, now);
+    match o {
+        crate::log_withdraw::SettleOffered::New | crate::log_withdraw::SettleOffered::Replaced => {
+            TriggerOutcome::Proposed {
+                sequence: escrow_seq,
+                ledger,
+            }
+        }
+        _ => TriggerOutcome::Waiting,
+    }
+}
+
 /// One pass in log mode, on EVERY member: the enclave's own rows (the replicated E5 reserves) are the
 /// work list; each decidable row gets a fresh SPV proof in the settle pool, which the producing
 /// leader carries as E6. Nothing here calls a settle ecall (they are refused under the log). A row
@@ -1198,10 +1316,11 @@ pub async fn reconcile_sweep_log(
     http: &reqwest::Client,
     pool: &crate::log_withdraw::SharedSettlePool,
     buffer: &Arc<Mutex<ValidationBuffer>>,
+    watermark: &dyn LogWatermark,
 ) -> SweepSummary {
     let mut summary = SweepSummary::default();
-    let rows = match perp.list_pending_withdrawals().await {
-        Ok(Some(p)) => p.rows,
+    let (rows, high_water) = match perp.list_pending_withdrawals().await {
+        Ok(Some(p)) => (p.rows, p.high_water),
         Ok(None) => {
             warn!("log withdrawal sweep: the enclave has no pending-withdrawal listing");
             return summary;
@@ -1215,7 +1334,7 @@ pub async fn reconcile_sweep_log(
     pool.lock()
         .unwrap_or_else(|e| e.into_inner())
         .retain_rows(&seqs);
-    if rows.is_empty() {
+    if rows.is_empty() && high_water == 0 {
         return summary;
     }
     let escrow = cfg.rb_fetch.escrow_account.clone();
@@ -1295,6 +1414,31 @@ pub async fn reconcile_sweep_log(
             }
         }
     }
+    let t = hw_trigger(
+        pool,
+        high_water,
+        escrow_seq,
+        &seqs,
+        || fetch_spv_bundle(&cfg.rb_fetch),
+        watermark,
+        std::time::Instant::now(),
+    )
+    .await;
+    match t {
+        TriggerOutcome::Proposed { sequence, ledger } => info!(
+            sequence,
+            ledger,
+            high_water,
+            "log withdrawal sweep: high-water above the escrow Sequence with no row there; R-b pooled"
+        ),
+        TriggerOutcome::Stale { proof, watermark } => warn!(
+            proof,
+            watermark,
+            "log withdrawal sweep: the trigger's R-b proof is below the R-c watermark; not proposed"
+        ),
+        TriggerOutcome::Failed(why) => warn!(reason = %why, "log withdrawal sweep: trigger deferred"),
+        TriggerOutcome::NotDue | TriggerOutcome::Waiting => {}
+    }
     summary
 }
 
@@ -1304,6 +1448,7 @@ pub async fn run_withdrawal_reconcile_log(
     perp: PerpClient,
     pool: crate::log_withdraw::SharedSettlePool,
     buffer: Arc<Mutex<ValidationBuffer>>,
+    watermark: crate::log_client::LogClient,
 ) {
     let http = reqwest::Client::new();
     let period = std::time::Duration::from_secs(cfg.interval_secs.max(1));
@@ -1312,7 +1457,7 @@ pub async fn run_withdrawal_reconcile_log(
         "log withdrawal sweep started (E6 settle proofs for the replicated log)"
     );
     loop {
-        let s = reconcile_sweep_log(&cfg, &perp, &http, &pool, &buffer).await;
+        let s = reconcile_sweep_log(&cfg, &perp, &http, &pool, &buffer, &watermark).await;
         if s != SweepSummary::default() {
             info!(
                 pending = s.pending,
@@ -1382,6 +1527,212 @@ mod tests {
     }
 
     // ── classify: exhaustive decision table ────────────────────────────────
+
+    // ── the high-water trigger ──
+
+    struct Wm(u64);
+    #[async_trait::async_trait]
+    impl LogWatermark for Wm {
+        async fn proven_ledger(&self) -> Result<u64> {
+            Ok(self.0)
+        }
+    }
+
+    /// An XSPV bundle at `ledger`, built by the real builder (the header's first field is the seq).
+    fn rb_proof(ledger: u32) -> Vec<u8> {
+        let mut h = [0x55u8; crate::spv_proof::HEADER_LEN];
+        h[..4].copy_from_slice(&ledger.to_be_bytes());
+        crate::spv_proof::build_xspv_blob(&h, &[], &[]).unwrap()
+    }
+
+    fn fetch_counting(
+        n: &std::sync::atomic::AtomicU32,
+        ledger: u32,
+    ) -> impl FnOnce() -> std::future::Ready<Result<Vec<u8>>> + '_ {
+        move || {
+            n.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            std::future::ready(Ok(rb_proof(ledger)))
+        }
+    }
+
+    #[test]
+    fn the_rb_proofs_ledger_is_read_from_the_xspv_header() {
+        assert_eq!(xspv_ledger_seq(&rb_proof(0x0102_0304)), Some(0x0102_0304));
+        assert_eq!(
+            xspv_ledger_seq(b"XDEP\x01\x00\x76\x00\x00\x00\x01"),
+            None,
+            "not XSPV"
+        );
+        assert_eq!(xspv_ledger_seq(b"XSPV"), None, "short");
+    }
+
+    /// (a) S0 finalized, the high-water stays at the escrow's next Sequence and no row is left: the
+    /// trigger pools an R-b with a fresh proof and the leader's next E6 carries it, no withdrawal needed.
+    #[tokio::test]
+    async fn finalize_wedge_trigger_proposes_a_fresh_rb_and_the_e6_follows() {
+        use crate::log_entry::WD_ROLLBACK_EXPIRED;
+        let pool: crate::log_withdraw::SharedSettlePool = Default::default();
+        let n = std::sync::atomic::AtomicU32::new(0);
+        let now = std::time::Instant::now();
+        let t = hw_trigger(
+            &pool,
+            101,
+            101,
+            &[],
+            fetch_counting(&n, 2000),
+            &Wm(1500),
+            now,
+        )
+        .await;
+        assert_eq!(
+            t,
+            TriggerOutcome::Proposed {
+                sequence: 101,
+                ledger: 2000
+            }
+        );
+        let b = pool.lock().unwrap().for_batch(now, 16);
+        assert_eq!(b.len(), 1);
+        assert_eq!((b[0].sequence, b[0].kind), (101, WD_ROLLBACK_EXPIRED));
+        assert_eq!(
+            b[0].entry,
+            crate::log_entry::encode_wd_settle(WD_ROLLBACK_EXPIRED, &rb_proof(2000)).unwrap()
+        );
+        // a sweep meanwhile (no row) does not drop it, and a second trigger is not fetched
+        pool.lock().unwrap().retain_rows(&[]);
+        assert_eq!(pool.lock().unwrap().for_batch(now, 16).len(), 1);
+        let t = hw_trigger(
+            &pool,
+            101,
+            101,
+            &[],
+            fetch_counting(&n, 2001),
+            &Wm(1500),
+            now,
+        )
+        .await;
+        assert_eq!(t, TriggerOutcome::Waiting, "one in flight");
+        assert_eq!(n.load(std::sync::atomic::Ordering::SeqCst), 1);
+        // the enclave moved the high-water (an hw-only settle is OK): carried, the trigger is free
+        let v = pool
+            .lock()
+            .unwrap()
+            .answer(101, WD_ROLLBACK_EXPIRED, Ok(()), now);
+        assert_eq!(v, crate::log_withdraw::SettleVerdict::Carried);
+        assert!(pool.lock().unwrap().for_batch(now, 16).is_empty());
+        // rate limit: not again at once, only after TRIGGER_EVERY while the condition still holds
+        let t = hw_trigger(
+            &pool,
+            101,
+            101,
+            &[],
+            fetch_counting(&n, 2002),
+            &Wm(1500),
+            now,
+        )
+        .await;
+        assert_eq!(t, TriggerOutcome::Waiting);
+        let later = now + crate::log_withdraw::TRIGGER_EVERY;
+        let t = hw_trigger(
+            &pool,
+            101,
+            101,
+            &[],
+            fetch_counting(&n, 2003),
+            &Wm(1500),
+            later,
+        )
+        .await;
+        assert!(matches!(t, TriggerOutcome::Proposed { .. }), "{t:?}");
+    }
+
+    /// (b) the enclave runs the rule only on a proof at or above the R-c watermark; the host does not
+    /// propose a trigger below it (it would be a no-op that changes nothing).
+    #[tokio::test]
+    async fn a_stale_trigger_proof_is_not_proposed() {
+        let pool: crate::log_withdraw::SharedSettlePool = Default::default();
+        let n = std::sync::atomic::AtomicU32::new(0);
+        let now = std::time::Instant::now();
+        let t = hw_trigger(
+            &pool,
+            101,
+            101,
+            &[],
+            fetch_counting(&n, 2000),
+            &Wm(2001),
+            now,
+        )
+        .await;
+        assert_eq!(
+            t,
+            TriggerOutcome::Stale {
+                proof: 2000,
+                watermark: 2001
+            }
+        );
+        assert!(pool.lock().unwrap().for_batch(now, 16).is_empty());
+        assert!(
+            pool.lock().unwrap().trigger_ready(now),
+            "a stale proof takes no slot"
+        );
+        assert!(rb_is_fresh(2000, 2000), "at the watermark is fresh");
+        assert!(!rb_is_fresh(1999, 2000));
+        let t = hw_trigger(
+            &pool,
+            101,
+            101,
+            &[],
+            fetch_counting(&n, 2000),
+            &Wm(2000),
+            now,
+        )
+        .await;
+        assert!(matches!(t, TriggerOutcome::Proposed { .. }), "{t:?}");
+    }
+
+    /// (c) a pending row at or above the escrow Sequence keeps the high-water: no trigger.
+    #[tokio::test]
+    async fn no_trigger_while_a_row_holds_the_escrow_sequence_or_above() {
+        assert!(!hw_trigger_due(105, 101, &[101]));
+        assert!(!hw_trigger_due(105, 101, &[99, 104]));
+        assert!(
+            hw_trigger_due(105, 101, &[99, 100]),
+            "rows below P do not hold it"
+        );
+        let pool: crate::log_withdraw::SharedSettlePool = Default::default();
+        let n = std::sync::atomic::AtomicU32::new(0);
+        let now = std::time::Instant::now();
+        let t = hw_trigger(
+            &pool,
+            105,
+            101,
+            &[103],
+            fetch_counting(&n, 2000),
+            &Wm(0),
+            now,
+        )
+        .await;
+        assert_eq!(t, TriggerOutcome::NotDue);
+        assert_eq!(
+            n.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "nothing fetched"
+        );
+        assert!(pool.lock().unwrap().for_batch(now, 16).is_empty());
+    }
+
+    /// (d) high-water below the escrow Sequence: a new withdrawal already lands at P; no trigger.
+    #[tokio::test]
+    async fn no_trigger_when_the_high_water_is_below_the_escrow_sequence() {
+        assert!(!hw_trigger_due(100, 101, &[]));
+        assert!(hw_trigger_due(101, 101, &[]), "at P it is due");
+        let pool: crate::log_withdraw::SharedSettlePool = Default::default();
+        let n = std::sync::atomic::AtomicU32::new(0);
+        let now = std::time::Instant::now();
+        let t = hw_trigger(&pool, 100, 101, &[], fetch_counting(&n, 2000), &Wm(0), now).await;
+        assert_eq!(t, TriggerOutcome::NotDue);
+        assert_eq!(n.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
 
     #[test]
     fn log_mode_classifies_a_slot_ahead_of_the_escrow_as_pending_until_l_then_stranded() {
