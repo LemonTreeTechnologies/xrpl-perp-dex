@@ -16,6 +16,14 @@
 //! `add` with "already credited" (-1002, the dedup ring), so it never reaches a batch, and it is then
 //! settled here too.
 //!
+//! Liveness. The scanner proves each ledger once (validations are only available live), so a pooled
+//! proof is the only copy: it is never dropped for a refusal that may pass. A proof the enclave
+//! refused for such a reason (not armed, ring, pin window, latch, no genesis) stays pooled, whatever
+//! its age, and is tried again every [`RETRY_AFTER`] until the enclave answers it for good. A proof no
+//! enclave has answered yet (a follower's copy) is kept past [`TTL`] too, and is evicted only to make
+//! room for a new one, oldest first; so a member that becomes the leader still carries what the
+//! previous leader parked, and its own enclave settles what was already credited (-1002).
+//!
 //! Order. Proofs go out in ledger order: the log accepts a deposit only down to the credited watermark
 //! minus `PERP_DEPOSIT_LOG_LAG_LEDGERS`, so an older ledger proposed after a much newer one may be
 //! refused as stale (-1086).
@@ -39,10 +47,12 @@ pub mod rc {
     pub const TRUST_UNSET: i64 = -74;
 }
 
-/// At most this many proofs are pooled; a full pool refuses a new one (the scanner logs it).
+/// At most this many proofs are pooled. A full pool evicts the oldest proof no enclave has answered
+/// that is older than [`TTL`]; if there is none it refuses the new one (the scanner then does not
+/// advance, and scans the ledger again).
 pub const MAX_POOLED: usize = 64;
-/// A proof no leader could carry within this time is dropped (by then the watermark has long passed
-/// its ledger: the enclave would refuse it as stale anyway, and it needs reconciliation).
+/// A proof no enclave has answered within this time may be evicted to make room. A proof refused for
+/// a reason that may pass is never evicted.
 pub const TTL: Duration = Duration::from_secs(1800);
 /// How long a proof the enclave refused for a reason that may pass waits before it is tried again.
 pub const RETRY_AFTER: Duration = Duration::from_secs(60);
@@ -115,14 +125,13 @@ pub struct Lead {
 
 impl DepositPool {
     pub fn offer(&mut self, tx_id: [u8; 32], ledger: u32, blob: Vec<u8>, now: Instant) -> Offered {
-        self.expire(now);
         if self.settled.contains(&tx_id) {
             return Offered::Settled;
         }
         if self.items.keys().any(|(_, t)| *t == tx_id) {
             return Offered::Known;
         }
-        if self.items.len() >= MAX_POOLED {
+        if self.items.len() >= MAX_POOLED && !self.evict_one(now) {
             return Offered::Full;
         }
         self.items.insert(
@@ -136,9 +145,22 @@ impl DepositPool {
         Offered::New
     }
 
-    fn expire(&mut self, now: Instant) {
-        self.items
-            .retain(|_, i| now.saturating_duration_since(i.at) < TTL);
+    /// Make room: drop the oldest proof that no enclave has answered and that is older than TTL.
+    /// A proof refused for a reason that may pass (`retry_at` set) is never the one dropped.
+    fn evict_one(&mut self, now: Instant) -> bool {
+        let victim = self
+            .items
+            .iter()
+            .filter(|(_, i)| i.retry_at.is_none() && now.saturating_duration_since(i.at) >= TTL)
+            .min_by_key(|(_, i)| i.at)
+            .map(|(k, _)| *k);
+        match victim {
+            Some(k) => {
+                self.items.remove(&k);
+                true
+            }
+            None => false,
+        }
     }
 
     #[cfg(test)]
@@ -148,14 +170,13 @@ impl DepositPool {
 
     /// Whether a proof is ready to be carried now (the producer cuts a batch for it).
     pub fn has_ready(&self, now: Instant) -> bool {
-        self.items.values().any(|i| {
-            i.retry_at.is_none_or(|t| now >= t) && now.saturating_duration_since(i.at) < TTL
-        })
+        self.items
+            .values()
+            .any(|i| i.retry_at.is_none_or(|t| now >= t))
     }
 
     /// At most `max` proofs for the next batch, oldest ledger first, skipping those waiting to retry.
     pub fn for_batch(&mut self, now: Instant, max: usize) -> Vec<Lead> {
-        self.expire(now);
         self.items
             .iter()
             .filter(|(_, i)| i.retry_at.is_none_or(|t| now >= t))
@@ -289,15 +310,76 @@ mod tests {
     }
 
     #[test]
-    fn the_pool_is_bounded_in_size_and_time() {
+    fn a_full_pool_evicts_only_an_unanswered_proof_older_than_the_ttl() {
         let now = Instant::now();
         let mut p = DepositPool::default();
         for i in 0..MAX_POOLED {
             assert_eq!(p.offer([i as u8; 32], i as u32, vec![1], now), Offered::New);
         }
-        assert_eq!(p.offer([0xFF; 32], 1, vec![1], now), Offered::Full);
-        assert!(p.for_batch(now + TTL, 16).is_empty(), "expired");
+        assert_eq!(
+            p.offer([0xFF; 32], 1, vec![1], now),
+            Offered::Full,
+            "all fresh"
+        );
+        // every proof refused for now (parked): never evicted, however old
+        for i in 0..MAX_POOLED {
+            p.answer(&[i as u8; 32], Err(rc::ABOVE_WINDOW), now);
+        }
+        let old = now + TTL + TTL;
+        assert_eq!(p.offer([0xFF; 32], 1, vec![1], old), Offered::Full);
+        assert_eq!(p.len(), MAX_POOLED);
+        // one unanswered and old: that one makes room
+        p.answer(&[0; 32], Ok(()), now);
+        assert_eq!(p.offer([0xFE; 32], 1, vec![1], now), Offered::New);
+        assert_eq!(
+            p.offer([0xFF; 32], 1, vec![1], now),
+            Offered::Full,
+            "it is still fresh"
+        );
+        assert_eq!(p.offer([0xFF; 32], 1, vec![1], now + TTL), Offered::New);
+        assert_eq!(p.len(), MAX_POOLED);
+        assert_eq!(
+            p.offer([0xFE; 32], 1, vec![1], now + TTL),
+            Offered::Full,
+            "evicted (not Known), and the newest one is too fresh to make room"
+        );
+    }
+
+    /// The auditor's liveness rule: a deposit the enclave refused for a reason that may pass is still
+    /// proposed later, past the TTL, until the enclave answers it for good.
+    #[test]
+    fn a_deposit_refused_for_now_is_still_proposed_after_the_ttl() {
+        let now = Instant::now();
+        let mut p = DepositPool::default();
+        p.offer(tx(1), 10, vec![1], now);
+        let mut t = now;
+        for _ in 0..3 {
+            assert_eq!(p.for_batch(t, 16).len(), 1, "proposed");
+            assert_eq!(p.answer(&tx(1), Err(rc::ABOVE_WINDOW), t), Verdict::Retry);
+            t += TTL;
+        }
+        // the E2 re-anchor moved the window: the enclave now credits it
+        let b = p.for_batch(t, 16);
+        assert_eq!(
+            b.len(),
+            1,
+            "still proposed, {} s after it was pooled",
+            (t - now).as_secs()
+        );
+        assert!(p.has_ready(t));
+        assert_eq!(p.answer(&tx(1), Ok(()), t), Verdict::Carried);
         assert_eq!(p.len(), 0);
+    }
+
+    /// A follower's unanswered copy outlives the TTL: if this member becomes the leader it carries it.
+    #[test]
+    fn an_unanswered_proof_outlives_the_ttl_while_there_is_room() {
+        let now = Instant::now();
+        let mut p = DepositPool::default();
+        p.offer(tx(1), 10, vec![1], now);
+        let later = now + TTL + TTL;
+        assert_eq!(p.offer(tx(2), 11, vec![2], later), Offered::New);
+        assert_eq!(p.for_batch(later, 16).len(), 2);
     }
 
     #[test]

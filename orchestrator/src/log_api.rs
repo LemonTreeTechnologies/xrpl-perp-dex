@@ -10,6 +10,10 @@
 //!     the producing leader (D6: 503 otherwise, never forwarded);
 //!   - answers 503 on every other trading route (D7: the legacy order paths are unreachable; reads come
 //!     in 10d-1d);
+//!   - serves `POST /v1/deposit-binding` from a binder-signed body (`PERP_BIND_AUTH_v1`, crate::bind_auth),
+//!     framed as the E3 entry and its side blob, on the same leader rule;
+//!   - serves `POST /v1/withdraw` from a user-signed body (`PERP_WITHDRAW_AUTH_v1`) as an E5
+//!     WITHDRAW_RESERVE, on the same leader rule, and hands the committed Payment to the payout;
 //!   - serves `GET /v1/log/batch/{seq}` from this node's store (10d-1d F2: is a batch final here);
 //!   - serves the reads (10d-1d R1-R3) from this node's enclave: `GET /v1/markets/{m}/orderbook`,
 //!     `GET /v1/orders?user_id=`, `GET /v1/account/balance?user_id=`, each with the enclave seq it was
@@ -49,6 +53,8 @@ pub struct LogApi {
     pub reads: Arc<dyn LogReads>,
     /// R2/R3: this node's log status (halted, final seq, the highest seq seen).
     pub health: Arc<crate::log_node::LogHealth>,
+    /// E5: the withdrawal parts (None: `POST /v1/withdraw` is refused before anything is reserved).
+    pub withdraw: Option<crate::log_withdraw::LogWithdraw>,
 }
 
 /// 10d-1d R1: what the reads take from this node's enclave.
@@ -136,7 +142,6 @@ pub async fn log_mode_gate(
     if !is_trading_path(&path) {
         return next.run(request).await;
     }
-    let headers = request.headers().clone();
     let body = match axum::body::to_bytes(request.into_body(), 64 * 1024).await {
         Ok(b) => b,
         Err(_) => return bad("unreadable body"),
@@ -148,10 +153,13 @@ pub async fn log_mode_gate(
         };
     }
     if method == Method::POST && path == "/v1/deposit-binding" {
-        return match parse_binding(&headers, &body) {
+        return match parse_binding(&body, (api.wall_ripple_secs)()) {
             Ok((entry, blob)) => submit(api, Req::Bind { entry, blob }).await,
             Err(m) => bad(m),
         };
+    }
+    if method == Method::POST && path == "/v1/withdraw" {
+        return serve_withdraw(api, &body).await;
     }
     if method == Method::DELETE {
         if let Some(id) = path.strip_prefix("/v1/orders/") {
@@ -170,32 +178,64 @@ pub async fn log_mode_gate(
     )
 }
 
-async fn submit(api: &LogApi, req: Req) -> Response {
-    let binding = matches!(req, Req::Bind { .. });
-    let not_leader = || {
-        answer(
-            StatusCode::SERVICE_UNAVAILABLE,
-            json!({"status": "error", "message": "this node is not the log leader; send it to the leader"}),
-        )
-    };
+fn not_leader() -> Response {
+    answer(
+        StatusCode::SERVICE_UNAVAILABLE,
+        json!({"status": "error", "message": "this node is not the log leader; send it to the leader"}),
+    )
+}
+
+/// Queue one request for the producer and wait for its batch to be durable.
+async fn enqueue(api: &LogApi, req: Req) -> Result<Reply, Response> {
     let leader = api.leadership.borrow().clone();
     if !leader.producing {
-        return not_leader();
+        return Err(not_leader());
     }
     let (tx, rx) = oneshot::channel();
     if api.queue.try_send(Pending { req, reply: tx }).is_err() {
-        return answer(
+        return Err(answer(
             StatusCode::SERVICE_UNAVAILABLE,
             json!({"status": "error", "message": "the producer queue is full; retry"}),
-        );
+        ));
     }
     match tokio::time::timeout(api.reply_timeout, rx).await {
-        Ok(Ok(Reply::Committed {
+        Ok(Ok(r)) => Ok(r),
+        Ok(Err(_)) | Err(_) => Err(answer(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"status": "error", "message": "no answer from the producer; the request may or may not be in the log"}),
+        )),
+    }
+}
+
+/// The answer to a reply that is not a commit.
+fn not_committed(r: Reply) -> Response {
+    match r {
+        Reply::Refused(code) => answer(
+            StatusCode::CONFLICT,
+            json!({"status": "refused", "code": code}),
+        ),
+        Reply::NotLeader => not_leader(),
+        Reply::Failed(m) => answer(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"status": "error", "message": m}),
+        ),
+        Reply::Committed { .. } => answer(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            json!({"status": "error", "message": "unexpected commit"}),
+        ),
+    }
+}
+
+async fn submit(api: &LogApi, req: Req) -> Response {
+    let binding = matches!(req, Req::Bind { .. });
+    match enqueue(api, req).await {
+        Err(resp) => resp,
+        Ok(Reply::Committed {
             seq,
             term,
             chain_hash,
             ..
-        })) if binding => answer(
+        }) if binding => answer(
             StatusCode::OK,
             json!({
                 "status": "committed",
@@ -204,12 +244,12 @@ async fn submit(api: &LogApi, req: Req) -> Response {
                 "chain_hash": hex::encode(chain_hash),
             }),
         ),
-        Ok(Ok(Reply::Committed {
+        Ok(Reply::Committed {
             order_id,
             seq,
             term,
             chain_hash,
-        })) => answer(
+        }) => answer(
             StatusCode::OK,
             json!({
                 "status": "committed",
@@ -219,19 +259,76 @@ async fn submit(api: &LogApi, req: Req) -> Response {
                 "chain_hash": hex::encode(chain_hash),
             }),
         ),
-        Ok(Ok(Reply::Refused(code))) => answer(
-            StatusCode::CONFLICT,
-            json!({"status": "refused", "code": code}),
-        ),
-        Ok(Ok(Reply::NotLeader)) => not_leader(),
-        Ok(Ok(Reply::Failed(m))) => answer(
+        Ok(r) => not_committed(r),
+    }
+}
+
+/// E5: `POST /v1/withdraw` from the user-signed body (`PERP_WITHDRAW_AUTH_v1`, the legacy route's
+/// body). The leader builds the Payment, proposes the reserve, and once it is durable hands the
+/// Payment to the payout (sign-only co-signatures, submit). Refused before anything is reserved when
+/// this node has no payout configured.
+async fn serve_withdraw(api: &LogApi, body: &[u8]) -> Response {
+    let Some(w) = api.withdraw.as_ref() else {
+        return answer(
             StatusCode::SERVICE_UNAVAILABLE,
-            json!({"status": "error", "message": m}),
-        ),
-        Ok(Err(_)) | Err(_) => answer(
-            StatusCode::SERVICE_UNAVAILABLE,
-            json!({"status": "error", "message": "no answer from the producer; the order may or may not be in the log"}),
-        ),
+            json!({"status": "error", "message": "withdrawals are not configured on this node (signers, signing relay)"}),
+        );
+    };
+    let req: crate::withdrawal::WithdrawRequest = match serde_json::from_slice(body) {
+        Ok(r) => r,
+        Err(e) => return bad(format!("bad withdrawal body: {e}")),
+    };
+    if !api.leadership.borrow().producing {
+        return not_leader();
+    }
+    let chain = match w.chain.read().await {
+        Ok(c) => c,
+        Err(e) => {
+            return answer(
+                StatusCode::SERVICE_UNAVAILABLE,
+                json!({"status": "error", "message": format!("cannot read the escrow / ledger: {e:#}")}),
+            )
+        }
+    };
+    let p = match crate::log_withdraw::prepare(
+        &req,
+        &w.escrow,
+        w.quorum,
+        chain.account_seq,
+        chain.high_water,
+        chain.validated,
+    ) {
+        Ok(p) => p,
+        Err(m) => return bad(m),
+    };
+    let req = Req::Withdraw {
+        entry: p.entry.clone(),
+        blob: p.blob.clone(),
+    };
+    match enqueue(api, req).await {
+        Err(resp) => resp,
+        Ok(Reply::Committed {
+            seq,
+            term,
+            chain_hash,
+            ..
+        }) => {
+            let (sequence, last_ledger) = (p.sequence, p.last_ledger);
+            w.payout.pay(p).await;
+            answer(
+                StatusCode::OK,
+                json!({
+                    "status": "committed",
+                    "seq": seq,
+                    "term": term,
+                    "chain_hash": hex::encode(chain_hash),
+                    "escrow_sequence": sequence,
+                    "last_ledger_sequence": last_ledger,
+                    "message": "reserved in the log; the Payment is being signed and submitted",
+                }),
+            )
+        }
+        Ok(r) => not_committed(r),
     }
 }
 
@@ -580,70 +677,30 @@ fn parse_cancel(body: &[u8], order_id: u64) -> Result<Cancel, String> {
     })
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct BindingBody {
-    sender_addr: String,
-    dest_tag: u32,
-    probe_tx_hash: String,
-    /// optional, as on the legacy route; when given it must be the signer's own address
-    #[serde(default)]
-    user_id: Option<String>,
-}
-
-/// E3: the same request the legacy `/v1/deposit-binding` route takes — the JSON body and the
-/// `X-XRPL-Signature` / `X-XRPL-PublicKey` headers — framed exactly as the legacy route hands it to the
-/// enclave: signed_body = the raw body, the binder = the signing key's address. Shape only: the enclave
-/// verifies the signature (SHA-256 of the body), the binder, the probe and everything stateful at apply.
-fn parse_binding(
-    headers: &axum::http::HeaderMap,
-    body: &[u8],
-) -> Result<(Vec<u8>, Vec<u8>), String> {
-    let hdr = |k: &str| {
-        headers
-            .get(k)
-            .and_then(|v| v.to_str().ok())
-            .ok_or_else(|| format!("{k}: header required"))
-    };
-    let pk = hex::decode(hdr("x-xrpl-publickey")?)
-        .map_err(|_| "x-xrpl-publickey: hex required".to_string())?;
-    let signer_pubkey: [u8; 33] = pk.try_into().map_err(|_| {
-        "x-xrpl-publickey: a 33-byte compressed secp256k1 key is required".to_string()
-    })?;
-    if !matches!(signer_pubkey[0], 0x02 | 0x03) {
-        return Err("x-xrpl-publickey: the enclave verifies a binding under secp256k1 only".into());
-    }
-    let signature = hex::decode(hdr("x-xrpl-signature")?)
-        .map_err(|_| "x-xrpl-signature: hex required".to_string())?;
-    if signature.len() != crate::log_entry::BIND_SIG_LEN {
-        return Err(format!(
-            "x-xrpl-signature: the enclave's binding field is exactly {} bytes, got {}",
-            crate::log_entry::BIND_SIG_LEN,
-            signature.len()
-        ));
-    }
-    let b: BindingBody = serde_json::from_slice(body).map_err(|e| format!("body: {e}"))?;
-    let probe = hex::decode(&b.probe_tx_hash)
-        .ok()
-        .and_then(|v| <[u8; 32]>::try_from(v).ok())
-        .ok_or_else(|| "probe_tx_hash: 64 hex chars required".to_string())?;
-    let user_id = crate::membership_projection::account_id_to_r_address(
-        &crate::auth::pubkey_to_account_id(&signer_pubkey),
-    );
-    if b.user_id.as_ref().is_some_and(|u| *u != user_id) {
-        return Err("user_id: must be the signing key's own address".into());
+/// E3: the binder's PERP_BIND_AUTH_v1 authorisation (`crate::bind_auth`) — the same JSON body the
+/// legacy `/v1/deposit-binding` route takes — framed as the enclave's E3 side blob. Shape only, plus
+/// the one cheap liveness filter the order route has: an authorisation whose expiry certainly passed
+/// never reaches a batch. The enclave rebuilds the statement (its escrow, the binder from the key, the
+/// entry's probe), checks the expiry against t_batch and verifies the signature at apply.
+fn parse_binding(body: &[u8], wall_now: u64) -> Result<(Vec<u8>, Vec<u8>), String> {
+    let r = crate::bind_auth::parse_request(body)?;
+    if r.expiry.saturating_add(EXPIRED_SLACK_SECS) < wall_now {
+        return Err("expiry: already passed".into());
     }
     let req = crate::log_entry::Binding {
-        probe_tx_hash: probe,
-        signed_body: body.to_vec(),
-        signature,
-        signer_pubkey,
-        user_id,
-        sender_addr: user(&b.sender_addr)?,
-        dest_tag: b.dest_tag,
+        probe_tx_hash: r.probe_tx_hash,
+        user_id: r.user_id,
+        pubkey: r.pubkey,
+        sig: r.sig,
+        sender_account_id: r.sender_account_id,
+        dest_tag: r.dest_tag,
+        expiry: r.expiry,
     };
     let blob = crate::log_entry::binding_blob(&req).map_err(|e| format!("{e:#}"))?;
-    Ok((crate::log_entry::encode_binding(&probe, &blob), blob))
+    Ok((
+        crate::log_entry::encode_binding(&r.probe_tx_hash, &blob),
+        blob,
+    ))
 }
 
 #[cfg(test)]
@@ -684,6 +741,16 @@ mod tests {
         set: bool,
         answer_with: Option<Reply>,
     ) -> (Router, Arc<std::sync::Mutex<Vec<String>>>) {
+        app_with(store_dir, producing, set, answer_with, None)
+    }
+
+    fn app_with(
+        store_dir: &std::path::Path,
+        producing: bool,
+        set: bool,
+        answer_with: Option<Reply>,
+        withdraw: Option<crate::log_withdraw::LogWithdraw>,
+    ) -> (Router, Arc<std::sync::Mutex<Vec<String>>>) {
         let cell: LogApiCell = Arc::new(OnceLock::new());
         let (tx, mut rx) = mpsc::channel::<Pending>(8);
         let (_lt, lr) = watch::channel(Leadership {
@@ -700,6 +767,7 @@ mod tests {
                 store_dir: store_dir.into(),
                 reads: Arc::new(FakeReads::default()),
                 health: Arc::new(crate::log_node::LogHealth::new("follow")),
+                withdraw,
             });
         }
         let seen = Arc::new(std::sync::Mutex::new(vec![]));
@@ -740,63 +808,216 @@ mod tests {
         (st, b)
     }
 
-    fn bind_headers(pk: &[u8; 33], sig: &[u8]) -> axum::http::HeaderMap {
-        let mut h = axum::http::HeaderMap::new();
-        h.insert("x-xrpl-publickey", hex::encode(pk).parse().unwrap());
-        h.insert("x-xrpl-signature", hex::encode(sig).parse().unwrap());
-        h
+    /// A PERP_BIND_AUTH_v1 body (the orchestrator checks shape only; the enclave verifies the signature).
+    fn bind_body(pk: &[u8; 33], sig_len: usize, expiry: u64) -> String {
+        let me = crate::auth::pubkey_to_xrpl_address(pk);
+        json!({
+            "sender_addr": me, "dest_tag": 42,
+            "probe_tx_hash": "01".repeat(32),
+            "expiry": expiry,
+            "pubkey": hex::encode(pk),
+            "sig": "30".repeat(sig_len),
+        })
+        .to_string()
     }
-
-    const BIND_BODY: &str = r#"{"sender_addr":"rSender","dest_tag":42,"probe_tx_hash":"0101010101010101010101010101010101010101010101010101010101010101"}"#;
-
-    #[test]
-    fn a_binding_request_becomes_the_e3_entry_and_blob_the_legacy_route_would_send() {
+    fn secp_pk() -> [u8; 33] {
         let mut pk = [0x11u8; 33];
         pk[0] = 0x02;
-        let (entry, blob) =
-            parse_binding(&bind_headers(&pk, &[0x22; 64]), BIND_BODY.as_bytes()).unwrap();
-        // the binder is the signing key's address (derived independently: auth's test helper)
+        pk
+    }
+
+    #[test]
+    fn a_binding_request_becomes_the_e3_entry_and_blob() {
+        let pk = secp_pk();
+        let body = bind_body(&pk, 71, NOW + 10);
+        let (entry, blob) = parse_binding(body.as_bytes(), NOW).unwrap();
+        // the binder is the signing key's address (derived independently: auth's helper)
         let user = crate::auth::pubkey_to_xrpl_address(&pk);
         let want = crate::log_entry::binding_blob(&crate::log_entry::Binding {
             probe_tx_hash: [1; 32],
-            signed_body: BIND_BODY.as_bytes().to_vec(),
-            signature: vec![0x22; 64],
-            signer_pubkey: pk,
             user_id: user.clone(),
-            sender_addr: "rSender".into(),
+            pubkey: pk,
+            sig: vec![0x30; 71],
+            sender_account_id: crate::auth::pubkey_to_account_id(&pk),
             dest_tag: 42,
+            expiry: NOW + 10,
         })
         .unwrap();
-        assert_eq!(blob, want, "signed_body is the raw request body");
+        assert_eq!(blob, want, "the blob carries exactly the signed fields");
         assert_eq!(entry, crate::log_entry::encode_binding(&[1; 32], &blob));
         // a user_id in the body must be the signer's
-        let other = BIND_BODY.replacen('{', r#"{"user_id":"rSomeoneElse","#, 1);
-        assert!(parse_binding(&bind_headers(&pk, &[0x22; 64]), other.as_bytes()).is_err());
-        let same = BIND_BODY.replacen('{', &format!(r#"{{"user_id":"{user}","#), 1);
-        assert!(parse_binding(&bind_headers(&pk, &[0x22; 64]), same.as_bytes()).is_ok());
+        let mut v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        v["user_id"] = json!("rPT1Sjq2YGrBMTttX4GZHjKu9dyfzbpAYe");
+        assert!(parse_binding(v.to_string().as_bytes(), NOW).is_err());
+        v["user_id"] = json!(user);
+        assert!(parse_binding(v.to_string().as_bytes(), NOW).is_ok());
+        // ed25519 binders too
+        let mut ed = [0x33u8; 33];
+        ed[0] = 0xED;
+        assert!(parse_binding(bind_body(&ed, 64, NOW + 10).as_bytes(), NOW).is_ok());
     }
 
     #[test]
     fn a_binding_the_enclave_cannot_read_is_refused_here() {
-        let mut pk = [0x11u8; 33];
-        pk[0] = 0x02;
-        let b = BIND_BODY.as_bytes();
+        let pk = secp_pk();
         assert!(
-            parse_binding(&bind_headers(&pk, &[0x30; 71]), b).is_err(),
-            "a 71-byte DER does not fit the enclave's 64-byte field"
+            parse_binding(bind_body(&pk, 73, NOW + 10).as_bytes(), NOW).is_err(),
+            "a signature over 72 bytes"
+        );
+        assert!(
+            parse_binding(bind_body(&pk, 7, NOW + 10).as_bytes(), NOW).is_err(),
+            "a signature under 8 bytes"
         );
         let mut ed = pk;
         ed[0] = 0xED;
         assert!(
-            parse_binding(&bind_headers(&ed, &[0x22; 64]), b).is_err(),
-            "ed25519"
+            parse_binding(bind_body(&ed, 70, NOW + 10).as_bytes(), NOW).is_err(),
+            "ed25519 is exactly 64"
         );
         assert!(
-            parse_binding(&axum::http::HeaderMap::new(), b).is_err(),
-            "no headers"
+            parse_binding(bind_body(&pk, 70, 1).as_bytes(), NOW).is_err(),
+            "expiry certainly passed"
         );
-        let short = BIND_BODY.replacen("0101", "01", 1);
-        assert!(parse_binding(&bind_headers(&pk, &[0x22; 64]), short.as_bytes()).is_err());
+        assert!(
+            parse_binding(bind_body(&pk, 70, NOW - EXPIRED_SLACK_SECS).as_bytes(), NOW).is_ok(),
+            "inside the slack the enclave decides"
+        );
+        let short = bind_body(&pk, 70, NOW + 10).replacen("0101", "01", 1);
+        assert!(parse_binding(short.as_bytes(), NOW).is_err());
+        assert!(parse_binding(b"{}", NOW).is_err(), "no fields");
+    }
+
+    /// Counts reads: a node that is not the leader must not even read the chain.
+    #[derive(Default)]
+    struct FixedChain(std::sync::atomic::AtomicU32);
+    #[async_trait::async_trait]
+    impl crate::log_withdraw::WithdrawChain for Arc<FixedChain> {
+        async fn read(&self) -> anyhow::Result<crate::log_withdraw::ChainRead> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(crate::log_withdraw::ChainRead {
+                account_seq: 100,
+                validated: 1000,
+                high_water: 100,
+            })
+        }
+    }
+    #[derive(Default)]
+    struct SeenPayout(std::sync::Mutex<Vec<u32>>);
+    #[async_trait::async_trait]
+    impl crate::log_withdraw::WithdrawPayout for Arc<SeenPayout> {
+        async fn pay(&self, p: crate::log_withdraw::Prepared) {
+            self.0.lock().unwrap().push(p.sequence);
+        }
+    }
+
+    fn wd_body() -> serde_json::Value {
+        json!({
+            "user_id": "rPT1Sjq2YGrBMTttX4GZHjKu9dyfzbpAYe",
+            "amount": "5",
+            "destination": "rPT1Sjq2YGrBMTttX4GZHjKu9dyfzbpAYe",
+            "user_pubkey": format!("02{}", "ab".repeat(32)),
+            "user_sig": "30".repeat(70),
+            "auth_nonce": "1",
+            "max_ledger": 5000,
+        })
+    }
+
+    fn wd_parts(seen: &Arc<SeenPayout>) -> crate::log_withdraw::LogWithdraw {
+        wd_parts_with(seen, &Arc::new(FixedChain::default()))
+    }
+
+    fn wd_parts_with(
+        seen: &Arc<SeenPayout>,
+        chain: &Arc<FixedChain>,
+    ) -> crate::log_withdraw::LogWithdraw {
+        crate::log_withdraw::LogWithdraw {
+            escrow: "rsYxPK8SyEeozagj6CiLKAdi1NAi1Y2Bh7".into(),
+            quorum: 2,
+            chain: Arc::new(chain.clone()),
+            payout: Arc::new(seen.clone()),
+        }
+    }
+
+    #[tokio::test]
+    async fn in_log_mode_a_withdrawal_is_reserved_then_paid_out() {
+        let d = tempfile::tempdir().unwrap();
+        let paid = Arc::new(SeenPayout::default());
+        let committed = Reply::Committed {
+            order_id: 0,
+            seq: 9,
+            term: 1,
+            chain_hash: [3; 32],
+        };
+        let (r, seen) = app_with(d.path(), true, true, Some(committed), Some(wd_parts(&paid)));
+        let (st, b) = call(&r, "POST", "/v1/withdraw", wd_body()).await;
+        assert_eq!(st, StatusCode::OK, "{b}");
+        let v: serde_json::Value = serde_json::from_str(&b).unwrap();
+        assert_eq!(v["seq"], 9);
+        assert_eq!(v["escrow_sequence"], 101, "above the in-flight slot 100");
+        assert_eq!(v["last_ledger_sequence"], 1040);
+        assert_eq!(*seen.lock().unwrap(), vec!["Withdr".to_string()]);
+        assert_eq!(
+            *paid.0.lock().unwrap(),
+            vec![101],
+            "paid out once committed"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refused_withdrawal_is_answered_with_the_code_and_never_paid() {
+        let d = tempfile::tempdir().unwrap();
+        let paid = Arc::new(SeenPayout::default());
+        let (r, _) = app_with(
+            d.path(),
+            true,
+            true,
+            Some(Reply::Refused(-2004)),
+            Some(wd_parts(&paid)),
+        );
+        let (st, b) = call(&r, "POST", "/v1/withdraw", wd_body()).await;
+        assert_eq!(st, StatusCode::CONFLICT);
+        assert!(b.contains("-2004"), "{b}");
+        assert!(paid.0.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_withdrawal_is_never_reserved_without_a_payout_or_off_the_leader() {
+        let d = tempfile::tempdir().unwrap();
+        let committed = Reply::Committed {
+            order_id: 0,
+            seq: 9,
+            term: 1,
+            chain_hash: [3; 32],
+        };
+        let (r, seen) = app_with(d.path(), true, true, Some(committed.clone()), None);
+        let (st, _) = call(&r, "POST", "/v1/withdraw", wd_body()).await;
+        assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
+        let paid = Arc::new(SeenPayout::default());
+        let chain = Arc::new(FixedChain::default());
+        let (r2, seen2) = app_with(
+            d.path(),
+            false,
+            true,
+            Some(committed),
+            Some(wd_parts_with(&paid, &chain)),
+        );
+        let (st, b) = call(&r2, "POST", "/v1/withdraw", wd_body()).await;
+        assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(b.contains("not the log leader"), "{b}");
+        assert_eq!(
+            chain.0.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "off the leader nothing is read or built"
+        );
+        let mut bad = wd_body();
+        bad["max_ledger"] = json!(1001);
+        let (r3, seen3) = app_with(d.path(), true, true, None, Some(wd_parts(&paid)));
+        let (st, _) = call(&r3, "POST", "/v1/withdraw", bad).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "a deadline that cannot be met");
+        assert!(seen.lock().unwrap().is_empty());
+        assert!(seen2.lock().unwrap().is_empty());
+        assert!(seen3.lock().unwrap().is_empty());
+        assert!(paid.0.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -818,9 +1039,7 @@ mod tests {
         pk[0] = 0x03;
         let resp = reqwest::Client::new()
             .post(format!("http://{a}/v1/deposit-binding"))
-            .header("x-xrpl-publickey", hex::encode(pk))
-            .header("x-xrpl-signature", "22".repeat(64))
-            .body(BIND_BODY)
+            .body(bind_body(&pk, 70, NOW + 10))
             .send()
             .await
             .unwrap();
@@ -1127,6 +1346,7 @@ mod tests {
             store_dir: "/nonexistent/log-store".into(),
             reads: Arc::new(reads),
             health: health.clone(),
+            withdraw: None,
         });
         let r = Router::new()
             .route("/v1/account/balance", get(|| async { "legacy" }))

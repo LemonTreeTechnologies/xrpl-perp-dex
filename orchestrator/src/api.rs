@@ -428,13 +428,10 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/v1/account/trades", get(get_user_trade_history))
         .route("/v1/account/funding", get(get_user_funding_history))
         .route("/v1/withdraw", post(withdraw))
-        // REQ-20-impl R2 commit 2 — POST /v1/deposit-binding
-        // User claims (sender_addr, dest_tag, probe_tx_hash) for their
-        // own user_id. Auth via existing signed-body middleware: the
-        // OrderSignatureBinding's signer_address IS the user_id; this
-        // handler computes the 20-byte AccountID from signer_pubkey_hex
-        // and forwards everything to the enclave's register_deposit_binding
-        // ecall for the actual validation + atomic move.
+        // REQ-20 — POST /v1/deposit-binding. The body carries the binder's
+        // PERP_BIND_AUTH_v1 authorisation (crate::bind_auth); the handler checks its
+        // shape and forwards exactly the signed fields to the enclave, which supplies
+        // the escrow and the time and decides.
         .route("/v1/deposit-binding", post(register_deposit_binding))
         .route("/v1/markets/{market}/orderbook", get(get_orderbook))
         .route("/v1/markets/{market}/ticker", get(get_ticker))
@@ -795,81 +792,32 @@ async fn openapi_spec() -> impl IntoResponse {
 
 // ── Handlers ────────────────────────────────────────────────────
 
-/* REQ-20-impl R2 commit 2 — POST /v1/deposit-binding handler.
+/* REQ-20 — POST /v1/deposit-binding handler.
  *
- * Auth: existing signed-body middleware. The OrderSignatureBinding's
- * signer_address IS the user_id (no separate user_id field in the
- * request body — derived from auth).
- *
- * Body schema:
+ * Body: the binder's PERP_BIND_AUTH_v1 authorisation (crate::bind_auth, docs/frontend-api-guide.md §4a):
  *   {
- *     "sender_addr":    "rXXX",        // XRPL r-address of the probe sender
- *     "dest_tag":       42,            // u32 DestinationTag
- *     "probe_tx_hash":  "ABCDEF...32B" // hex of the probe XRPL tx hash
+ *     "sender_addr":   "rXXX",          // the probe's sender (classic address), as signed
+ *     "dest_tag":      42,              // the probe's DestinationTag, as signed
+ *     "probe_tx_hash": "ABCDEF...32B",  // the probe's tx hash (hex), as signed
+ *     "expiry":        800000000,       // ripple-epoch seconds, as signed
+ *     "pubkey":        "02.../ED...",   // 33 bytes hex
+ *     "sig":           "3045..."        // DER (8..72 bytes) or ed25519 (64), hex
+ *     "user_id":       "rXXX"           // optional; must be the key's own address
  *   }
- *
- * Returns whatever the enclave server returned (the enclave's
- * DB_* result code is encoded in the response payload). Status mapping
- * to HTTP codes is left simple for now; the response body always carries
- * the structured outcome for client parsing. */
-#[derive(serde::Deserialize)]
-struct RegisterDepositBindingRequest {
-    sender_addr: String,
-    dest_tag: u32,
-    probe_tx_hash: String,
-}
-
+ * The binder is the key's address. The orchestrator checks shape only; the enclave rebuilds the
+ * statement from its own escrow and the proven probe, checks the expiry against its attested clock,
+ * verifies the signature and returns the DB_* outcome in `result_code` (passed through verbatim). */
 async fn register_deposit_binding(
     State(state): State<Arc<AppState>>,
-    binding_ext: Option<axum::extract::Extension<crate::auth::OrderSignatureBinding>>,
-    Json(req): Json<RegisterDepositBindingRequest>,
+    body: axum::body::Bytes,
 ) -> impl IntoResponse {
-    let Some(binding) = binding_ext.map(|e| e.0) else {
-        return err(StatusCode::UNAUTHORIZED, "signature binding required").into_response();
+    let req = match crate::bind_auth::parse_request(&body) {
+        Ok(r) => r,
+        Err(m) => return err(StatusCode::BAD_REQUEST, &m).into_response(),
     };
+    let probe_hex = hex::encode(req.probe_tx_hash);
 
-    // Validate body shape (delegate the heavy lifting to enclave).
-    if req.sender_addr.is_empty() || req.sender_addr.len() >= 36 {
-        return err(StatusCode::BAD_REQUEST, "invalid sender_addr").into_response();
-    }
-    if req.probe_tx_hash.len() != 64 || !req.probe_tx_hash.chars().all(|c| c.is_ascii_hexdigit()) {
-        return err(
-            StatusCode::BAD_REQUEST,
-            "probe_tx_hash must be 64 hex chars",
-        )
-        .into_response();
-    }
-
-    // Derive 20-byte AccountID from signer pubkey via the centralised
-    // helper (auth::pubkey_to_account_id). Same shape as the enclave's
-    // compute_account_id_from_pubkey; the enclave's ct_memcmp will match
-    // against this orchestrator-supplied value.
-    // O-R2-1 (RESP PR #22 Info nit): signer_pubkey_hex flows in from the
-    // auth header chain, so it is client-controlled. A bad value is a
-    // client error, not a server failure — map to BAD_REQUEST so
-    // monitoring doesn't spuriously trip the 5xx alarm and clients can
-    // tell their input is the problem.
-    let pubkey_bytes = match hex::decode(&binding.signer_pubkey_hex) {
-        Ok(b) if b.len() == 33 => b,
-        _ => return err(StatusCode::BAD_REQUEST, "signer pubkey not 33 bytes").into_response(),
-    };
-    let account_id = crate::auth::pubkey_to_account_id(&pubkey_bytes);
-    let account_id_hex = hex::encode(account_id);
-
-    match state
-        .perp
-        .register_deposit_binding(
-            &binding.signer_address,
-            &account_id_hex,
-            &req.sender_addr,
-            req.dest_tag,
-            &req.probe_tx_hash,
-            &binding.signed_body_hex,
-            &binding.signature_hex,
-            &binding.signer_pubkey_hex,
-        )
-        .await
-    {
+    match state.perp.register_deposit_binding(&req).await {
         Ok(v) => {
             // REQ-20-impl R2 commit 3 — on DB_OK (result_code 0), mirror
             // the binding into PG for operator dashboards / audit cross-
@@ -891,7 +839,7 @@ async fn register_deposit_binding(
                         Some(v) if v > 0 => v,
                         _ => {
                             warn!(
-                                user_id = %binding.signer_address,
+                                user_id = %req.user_id,
                                 sender_addr = %req.sender_addr,
                                 dest_tag = req.dest_tag,
                                 "enclave DB_OK but bound_at_ms missing/zero — possible response-schema drift; mirroring row with bound_at_ms=0"
@@ -900,11 +848,11 @@ async fn register_deposit_binding(
                         }
                     };
                     db.insert_deposit_binding(
-                        &binding.signer_address,
+                        &req.user_id,
                         &req.sender_addr,
                         req.dest_tag,
                         bound_at_ms,
-                        &req.probe_tx_hash,
+                        &probe_hex,
                     )
                     .await;
                 }

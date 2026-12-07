@@ -121,41 +121,27 @@ impl PerpClient {
         self.post("/perp/deposit-xrp", body).await
     }
 
-    /// REQ-20-impl R2 commit 2 — register a deposit binding via the
-    /// enclave's `ecall_perp_register_deposit_binding`.
+    /// REQ-20 — forward the binder's PERP_BIND_AUTH_v1 authorisation to the enclave's
+    /// `ecall_perp_register_deposit_binding`, exactly as signed. The enclave supplies the escrow
+    /// (sealed SignerList) and the time (attested clock), derives the binder from the key and
+    /// checks the signed probe against its proven deposit log.
     ///
-    /// All identity material flows through the existing
-    /// `OrderSignatureBinding` auth surface; the orchestrator computes
-    /// the 20-byte AccountID from the signer pubkey and passes it
-    /// alongside the r-address — the enclave re-derives + constant-time
-    /// compares per design choice (b) of issue #45.
-    ///
-    /// Returns the JSON response from the enclave server, which carries
-    /// the structured DB_* result code via `result_code`/`code` field
-    /// and an optional `bound_at_ms` on success.
-    #[allow(clippy::too_many_arguments)]
+    /// Returns the JSON response from the enclave server, which carries the structured DB_*
+    /// result code in `result_code` and `bound_at_ms` on success.
     pub async fn register_deposit_binding(
         &self,
-        user_id: &str,
-        user_account_id_hex: &str,
-        sender_addr: &str,
-        dest_tag: u32,
-        probe_tx_hash_hex: &str,
-        signed_body_hex: &str,
-        signature_hex: &str,
-        signer_pubkey_hex: &str,
+        req: &crate::bind_auth::BindRequest,
     ) -> Result<Value> {
         self.post(
             "/perp/deposit-binding",
             serde_json::json!({
-                "user_id": user_id,
-                "user_account_id_hex": user_account_id_hex,
-                "sender_addr": sender_addr,
-                "dest_tag": dest_tag,
-                "probe_tx_hash_hex": probe_tx_hash_hex,
-                "signed_body_hex": signed_body_hex,
-                "signature_hex": signature_hex,
-                "signer_pubkey_hex": signer_pubkey_hex,
+                "user_id": req.user_id,
+                "sender_account_id_hex": hex::encode(req.sender_account_id),
+                "dest_tag": req.dest_tag,
+                "probe_tx_hash_hex": hex::encode(req.probe_tx_hash),
+                "expiry": req.expiry,
+                "signer_pubkey_hex": hex::encode(req.pubkey),
+                "signature_hex": hex::encode(&req.sig),
             }),
         )
         .await

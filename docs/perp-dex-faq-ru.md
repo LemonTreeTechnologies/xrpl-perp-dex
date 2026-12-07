@@ -496,7 +496,7 @@ A: Hyperliquid — свой L1, мы используем существующи
 **Self-deposit с тегом** — когда вы отправляете Payment **со своего кошелька** в escrow с `DestinationTag`:
 
 1. Первый deposit с (your_addr, your_tag) попадает во внутренний bucket `__unclaimed__` (не теряется, просто «pending attribution»).
-2. Вы делаете `POST /v1/deposit-binding` с signed body `{sender_addr, dest_tag, probe_tx_hash}`. Эндпоинт аутентифицируется тем же XRPL ECDSA signature, что и остальные authenticated endpoints.
+2. Вы делаете `POST /v1/deposit-binding` с телом `{sender_addr, dest_tag, probe_tx_hash, expiry, pubkey, sig}`. `sig` — подпись вашим ключом кошелька под утверждением `PERP_BIND_AUTH_v1` (121 байт, little-endian): `"PERP_BIND_AUTH_v1"` ‖ escrow AccountID (20) ‖ sender AccountID (20) ‖ dest_tag u32 ‖ probe_tx_hash (32) ‖ ваш AccountID (20) ‖ expiry u64 (секунды от эпохи ripple). Подписывается `SHA-256(утверждения)` или `SHA-512Half` от него (так подписывают XRPL-кошельки, например Crossmark); ключ secp256k1 (DER, 8–72 байта) или ed25519 (64 байта). Зачисляется всегда на адрес ключа `pubkey`. Enclave сам подставляет свой escrow, сверяет sender, tag и tx hash с уже доказанным on-ledger probe (сумма берётся из probe, не из подписи) и проверяет `expiry` по своим ledger-часам — ставьте expiry на несколько минут вперёд, но не дальше чем на 3600 с от часов enclave (более поздний expiry отклоняется). Полная спецификация и тест-векторы — `frontend-api-guide.md` §4a и `docs/vectors/bind-auth-v1.json`.
 3. На success биндинг регистрируется, probe credit атомарно переезжает из `__unclaimed__` в ваш `user_id`. Все последующие deposit'ы с `(your_addr, your_tag)` идут напрямую вам.
 
 ### 9.2 Что НЕ работает в v1

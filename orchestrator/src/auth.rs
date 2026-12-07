@@ -396,11 +396,8 @@ fn verify_request_with(
 ///
 /// Used by:
 /// - `pubkey_to_xrpl_address` (DRY — base58check encodes this)
-/// - The deposit-binding handler in api.rs to compute the
-///   `user_account_id_hex` claim sent to the enclave's
-///   `ecall_perp_register_deposit_binding`. The enclave re-derives
-///   from the same pubkey and constant-time compares (X-IMPL-2
-///   design (b)).
+/// - crate::bind_auth, to derive the binder's address from the key that
+///   signed PERP_BIND_AUTH_v1 (a shape check; the enclave derives it again).
 pub fn pubkey_to_account_id(pubkey_bytes: &[u8]) -> [u8; 20] {
     let sha256_hash = Sha256::digest(pubkey_bytes);
     let ripemd_hash = Ripemd160::digest(sha256_hash);

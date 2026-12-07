@@ -102,15 +102,53 @@ The deposit scanner reads the XRPL `DestinationTag` field. v1 attribution rules 
 If you send a Payment FROM YOUR OWN wallet TO the escrow WITH a `DestinationTag`, the deposit lands in an internal `__unclaimed__` holding bucket on first arrival. To claim it and bind the (sender, tag) pair to your `user_id` for all future deposits with the same pair:
 
 1. Send a small probe `Payment` from your wallet to escrow with your chosen tag. Note the `tx_hash`.
-2. Call `POST /v1/deposit-binding` (authenticated, signed body) with:
+2. Sign a `PERP_BIND_AUTH_v1` statement with your wallet key (below) and call `POST /v1/deposit-binding` with:
    ```json
    {
      "sender_addr": "<your-XRPL-address>",
      "dest_tag": <your-tag>,
-     "probe_tx_hash": "<probe-tx-hash>"
+     "probe_tx_hash": "<probe-tx-hash, 64 hex>",
+     "expiry": <ripple-epoch seconds>,
+     "pubkey": "<your 33-byte public key, hex>",
+     "sig": "<signature, hex>"
    }
    ```
+   An optional `"user_id"` may be included; it must be the address of `pubkey`. Your account (the one credited) is
+   always the address of `pubkey`. Outside replicated-log mode the endpoint also takes the usual request
+   authentication (signed headers or a session token), like every other authenticated endpoint.
 3. On success the binding registers and the probe credit atomically moves from `__unclaimed__` to your `user_id`. All subsequent deposits with `(your-address, your-tag)` credit your account directly.
+
+#### The binding authorisation: `PERP_BIND_AUTH_v1`
+
+The enclave accepts a binding only with your signature over this exact statement. All integers are
+little-endian.
+
+```
+statement (121 bytes) =
+    "PERP_BIND_AUTH_v1"        17 bytes ASCII (no length prefix, no terminator)
+    escrow AccountID           20 bytes  (the cluster's escrow account, decoded from its r-address)
+    sender AccountID           20 bytes  (the probe's sender, decoded from sender_addr)
+    dest_tag                   u32
+    probe_tx_hash              32 bytes  (the probe Payment's transaction hash)
+    binder AccountID           20 bytes  (RIPEMD-160(SHA-256(pubkey)): your own account)
+    expiry                     u64       (seconds since the ripple epoch = unix − 946684800)
+
+digest = SHA-256(statement)
+```
+
+- Sign either `digest` or `SHA-512Half(digest)` (the first 32 bytes of SHA-512 of the digest, which is what XRPL
+  wallets such as Crossmark sign). The enclave accepts both forms over the same statement and nothing else.
+- Keys: secp256k1 (`02`/`03` + 32 bytes; DER signature of 8–72 bytes, low-S or high-S) or ed25519 (`ED` + 32
+  bytes; signature exactly 64 bytes).
+- `escrow` is the deposit address from `/v1/system/status`. A statement signed for another deployment is refused.
+- `expiry` is checked against the enclave's ledger clock (XRPL close time), which trails wall time by up to about
+  20 s: set it a few minutes ahead (for example, wall clock + 300 s, in ripple-epoch seconds). It may be at most
+  3600 s past the enclave's clock; a later expiry is refused. Once it has passed, sign a new statement.
+- The signature only routes a deposit the enclave has already proven on-ledger: the amount comes from the proven
+  probe, and the signed sender, tag and tx hash must match it. A signature for one probe cannot bind another.
+- Test vectors: [`vectors/bind-auth-v1.json`](vectors/bind-auth-v1.json) (public test keys; never fund them).
+  `perp-dex-orchestrator sign-deposit-binding --seed-file … --escrow … --dest-tag … --probe-tx-hash …` prints a
+  signed request body (offline).
 
 #### Exchange-withdrawal with tag (NOT supported in v1)
 
@@ -133,7 +171,10 @@ Withdrawals from custodial exchanges (Binance, Bitstamp, Kraken, …) to the esc
 |---|---|
 | `DB_OK` | Binding registered, probe credit moved. |
 | `DB_IDEMPOTENT_OK` | Binding already exists for the same (user, probe). No-op. |
-| `DB_USER_ID_MISMATCH` | Request signer ≠ claimed user_id. |
+| `DB_USER_ID_MISMATCH` | `user_id` is not the address of `pubkey`. |
+| `DB_SIG_INVALID` (−12) | The signature does not verify over the `PERP_BIND_AUTH_v1` statement (any signed field differs, or another escrow). |
+| `DB_AUTH_EXPIRED` (−14) | `expiry` is before the enclave's ledger clock. Sign a new statement. |
+| `DB_AUTH_MALFORMED` (−15) | Signature length outside 8–72 bytes, or a key that is neither secp256k1 nor ed25519. |
 | `DB_PROBE_NOT_FOUND` | Probe `tx_hash` not in deposit log (mis-paste, replay, or out of retention window). |
 | `DB_PROBE_SENDER_MISMATCH` / `DB_PROBE_TAG_MISMATCH` | Probe data doesn't match request. |
 | `DB_SENDER_NOT_SIGNER` | Exchange-deposit case — probe sender ≠ request signer. Use the workaround above or wait for REQ-21. |
@@ -142,6 +183,9 @@ Withdrawals from custodial exchanges (Binance, Bitstamp, Kraken, …) to the esc
 | `DB_CAP_REACHED` | Sealed-state cap reached (very rare; contact support). |
 | `DB_RESERVED_NAME` | Attempted to use a reserved internal identifier. |
 | `DB_INVARIANT_VIOLATION` | Internal state inconsistency — unrecoverable; contact support immediately. |
+
+In replicated-log mode the same outcome comes back as `−300 + code` (for example −312 for `DB_SIG_INVALID`,
+−314 for `DB_AUTH_EXPIRED`); a request whose shape cannot be read is answered `400` before it reaches the enclave.
 
 ---
 
