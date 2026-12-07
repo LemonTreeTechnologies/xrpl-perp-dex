@@ -301,6 +301,22 @@ async fn serve_withdraw(api: &LogApi, body: &[u8]) -> Response {
         Ok(p) => p,
         Err(m) => return bad(m),
     };
+    // As late as possible before the reserve: a Payment that would be included but fail (tec*)
+    // consumes the escrow Sequence and delivers nothing.
+    let dest = match w.chain.dest(&req.destination).await {
+        Ok(d) => d,
+        Err(e) => {
+            return answer(
+                StatusCode::SERVICE_UNAVAILABLE,
+                json!({"status": "error", "message": format!("cannot read the destination account: {e:#}")}),
+            )
+        }
+    };
+    if let Some(m) =
+        crate::log_withdraw::dest_refusal(&dest, req.destination_tag.is_some(), p.amount_fp8 / 100)
+    {
+        return bad(m);
+    }
     let req = Req::Withdraw {
         entry: p.entry.clone(),
         blob: p.blob.clone(),
@@ -898,6 +914,14 @@ mod tests {
                 account_seq: 100,
                 validated: 1000,
                 high_water: 100,
+            })
+        }
+        async fn dest(&self, _d: &str) -> anyhow::Result<crate::log_withdraw::DestRead> {
+            Ok(crate::log_withdraw::DestRead {
+                exists: true,
+                flags: 0,
+                reserve_base_drops: 1_000_000,
+                escrow_authorized: true,
             })
         }
     }

@@ -31,7 +31,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use async_trait::async_trait;
 
 use crate::log_entry::{WD_FINALIZE, WD_ROLLBACK_EXPIRED, WD_ROLLBACK_STOLEN};
@@ -160,9 +160,63 @@ pub struct ChainRead {
     pub high_water: u32,
 }
 
+/// What the destination account says, read just before the reserve. A Payment the ledger would
+/// include but fail (tec*) still consumes an escrow Sequence and delivers nothing, so the known
+/// destination-side causes are refused here, before anything is reserved, with a clear message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DestRead {
+    /// the destination AccountRoot exists in the validated ledger
+    pub exists: bool,
+    /// its AccountRoot Flags (0 when it does not exist)
+    pub flags: u32,
+    /// the base account reserve in drops (validated ledger)
+    pub reserve_base_drops: u64,
+    /// `deposit_authorized(escrow -> destination)`: false only when DepositAuth blocks the escrow
+    pub escrow_authorized: bool,
+}
+
+/// lsfRequireDestTag
+pub const LSF_REQUIRE_DEST_TAG: u32 = 0x0002_0000;
+/// lsfDepositAuth
+pub const LSF_DEPOSIT_AUTH: u32 = 0x0100_0000;
+
+/// Why a Payment of `drops` to this destination would be included but fail, or None (pure).
+/// Covers tecNO_DST_INSUF_XRP, tecDST_TAG_NEEDED and tecNO_PERMISSION (DepositAuth). It is a
+/// mitigation: a destination can still change between this read and the landing, and an
+/// under-funded escrow (tecUNFUNDED_PAYMENT) is not a destination property.
+pub fn dest_refusal(d: &DestRead, has_tag: bool, drops: u64) -> Option<String> {
+    if !d.exists {
+        if drops < d.reserve_base_drops {
+            return Some(format!(
+                "the destination account does not exist and {drops} drops is below the {} drops \
+                 account reserve needed to create it: the Payment would fail (tecNO_DST_INSUF_XRP)",
+                d.reserve_base_drops
+            ));
+        }
+        return None;
+    }
+    if d.flags & LSF_REQUIRE_DEST_TAG != 0 && !has_tag {
+        return Some(
+            "the destination requires a destination tag and none was given: the Payment would \
+             fail (tecDST_TAG_NEEDED)"
+                .into(),
+        );
+    }
+    if d.flags & LSF_DEPOSIT_AUTH != 0 && !d.escrow_authorized {
+        return Some(
+            "the destination has DepositAuth and has not preauthorised the escrow: the Payment \
+             would fail (tecNO_PERMISSION)"
+                .into(),
+        );
+    }
+    None
+}
+
 #[async_trait]
 pub trait WithdrawChain: Send + Sync {
     async fn read(&self) -> Result<ChainRead>;
+    /// The destination's state for `dest_refusal`; an error refuses the withdrawal (fail closed).
+    async fn dest(&self, destination: &str) -> Result<DestRead>;
 }
 
 /// After E5 is durable: collect the signatures and submit (it owns its retries).
@@ -206,6 +260,80 @@ impl WithdrawChain for XrplChain {
             high_water,
         })
     }
+
+    async fn dest(&self, destination: &str) -> Result<DestRead> {
+        read_dest(&self.xrpl_url, &self.escrow, destination).await
+    }
+}
+
+async fn xrpl_rpc(
+    xrpl_url: &str,
+    method: &str,
+    params: serde_json::Value,
+) -> Result<serde_json::Value> {
+    let http = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(15))
+        .build()?;
+    let resp: serde_json::Value = http
+        .post(xrpl_url)
+        .json(&serde_json::json!({"method": method, "params": [params]}))
+        .send()
+        .await
+        .with_context(|| format!("{method} request"))?
+        .json()
+        .await
+        .with_context(|| format!("{method} response"))?;
+    Ok(resp["result"].clone())
+}
+
+/// The destination's AccountRoot, the base reserve and DepositAuth for the escrow, all at the
+/// validated ledger. "Account not found" is an answer (exists=false); any other failure is an error.
+pub async fn read_dest(xrpl_url: &str, escrow: &str, destination: &str) -> Result<DestRead> {
+    let st = xrpl_rpc(xrpl_url, "server_state", serde_json::json!({})).await?;
+    let reserve_base_drops = st["state"]["validated_ledger"]["reserve_base"]
+        .as_u64()
+        .context("server_state has no validated_ledger.reserve_base")?;
+    let ai = xrpl_rpc(
+        xrpl_url,
+        "account_info",
+        serde_json::json!({"account": destination, "ledger_index": "validated"}),
+    )
+    .await?;
+    if ai["error"].as_str() == Some("actNotFound") {
+        return Ok(DestRead {
+            exists: false,
+            flags: 0,
+            reserve_base_drops,
+            escrow_authorized: true,
+        });
+    }
+    if let Some(e) = ai["error"].as_str() {
+        anyhow::bail!("account_info for the destination failed: {e}");
+    }
+    let flags = ai["account_data"]["Flags"]
+        .as_u64()
+        .and_then(|f| u32::try_from(f).ok())
+        .context("account_info has no Flags")?;
+    let escrow_authorized = if flags & LSF_DEPOSIT_AUTH != 0 {
+        let da = xrpl_rpc(
+            xrpl_url,
+            "deposit_authorized",
+            serde_json::json!({"source_account": escrow, "destination_account": destination,
+                               "ledger_index": "validated"}),
+        )
+        .await?;
+        da["deposit_authorized"]
+            .as_bool()
+            .context("deposit_authorized has no answer")?
+    } else {
+        true
+    };
+    Ok(DestRead {
+        exists: true,
+        flags,
+        reserve_base_drops,
+        escrow_authorized,
+    })
 }
 
 /// The p2p co-sign relay (every member, this one included, signs through its own enclave's
@@ -552,6 +680,42 @@ mod tests {
             "max_ledger": max_ledger,
         }))
         .unwrap()
+    }
+
+    fn dr(exists: bool, flags: u32, auth: bool) -> DestRead {
+        DestRead {
+            exists,
+            flags,
+            reserve_base_drops: 1_000_000,
+            escrow_authorized: auth,
+        }
+    }
+
+    #[test]
+    fn a_payment_that_would_be_included_but_fail_is_refused_before_the_reserve() {
+        // tecNO_DST_INSUF_XRP: a new account needs at least the base reserve
+        assert!(dest_refusal(&dr(false, 0, true), false, 999_999).is_some());
+        assert!(
+            dest_refusal(&dr(false, 0, true), false, 1_000_000).is_none(),
+            "exactly the reserve creates it"
+        );
+        // tecDST_TAG_NEEDED
+        let tagged = dr(true, LSF_REQUIRE_DEST_TAG, true);
+        assert!(dest_refusal(&tagged, false, 5).is_some());
+        assert!(
+            dest_refusal(&tagged, true, 5).is_none(),
+            "a tag satisfies RequireDest"
+        );
+        // tecNO_PERMISSION: DepositAuth without a preauth for the escrow
+        assert!(dest_refusal(&dr(true, LSF_DEPOSIT_AUTH, false), true, 5).is_some());
+        assert!(
+            dest_refusal(&dr(true, LSF_DEPOSIT_AUTH, true), true, 5).is_none(),
+            "preauthorised"
+        );
+        // an ordinary existing account, any amount
+        assert!(dest_refusal(&dr(true, 0, true), false, 1).is_none());
+        // the reserve rule is for a NEW account only
+        assert!(dest_refusal(&dr(true, 0, true), false, 10).is_none());
     }
 
     #[test]
