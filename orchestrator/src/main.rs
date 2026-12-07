@@ -882,8 +882,11 @@ struct RunArgs {
     #[arg(long, default_value_t = 0)]
     priority: u8,
 
-    /// PostgreSQL connection URL (optional — history disabled if not set)
-    #[arg(long)]
+    /// PostgreSQL connection URL (optional — history disabled if not set).
+    /// Prefer the `PERP_DATABASE_URL` environment variable (e.g. a systemd
+    /// `EnvironmentFile=` with mode 0600): a password passed as a command-line
+    /// argument is readable by every local user through the process list.
+    #[arg(long, env = "PERP_DATABASE_URL", hide_env_values = true)]
     database_url: Option<String>,
 
     /// Path to signers config JSON for multisig withdrawals. The file must
@@ -4580,5 +4583,47 @@ mod replica_tests {
             }
             _ => panic!("wrong variant"),
         }
+    }
+}
+
+#[cfg(test)]
+mod database_url_env_tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    /// The database URL carries a password. It must be settable from the environment (so it never
+    /// has to appear in argv, which every local user can read), and clap must never echo its value
+    /// (in --help or an error message).
+    #[test]
+    fn the_database_url_comes_from_the_environment_and_is_never_echoed() {
+        let cmd = Cli::command();
+        let arg = cmd
+            .get_arguments()
+            .find(|a| a.get_id() == "database_url")
+            .expect("--database-url exists");
+        assert_eq!(
+            arg.get_env().and_then(|e| e.to_str()),
+            Some("PERP_DATABASE_URL")
+        );
+        assert!(
+            arg.is_hide_env_values_set(),
+            "the env value must not be shown in --help"
+        );
+        let help = cmd.clone().render_long_help().to_string();
+        assert!(help.contains("PERP_DATABASE_URL"));
+    }
+
+    #[test]
+    fn an_explicit_flag_still_reaches_run_args() {
+        let flag = Cli::try_parse_from([
+            "perp-dex-orchestrator",
+            "--database-url",
+            "postgres://u@localhost/db",
+        ])
+        .expect("parses");
+        assert_eq!(
+            flag.run.database_url.as_deref(),
+            Some("postgres://u@localhost/db")
+        );
     }
 }

@@ -1,0 +1,31 @@
+# gitleaks: exact fingerprints (file:rule:line) of triaged findings that are NOT secrets.
+# Each entry was checked by hand. A fingerprint is tied to its line: if the line moves, the
+# scan fails again and the entry must be re-triaged and updated (fail-closed by design).
+# Never add a real secret here: rotate it instead.
+
+# Example key in the frontend guide. Its ETH address has zero balance and zero nonce on
+# Ethereum, Base and both Sepolias; the example XRPL seed derives accounts that do not exist.
+docs/frontend-api-guide.md:generic-api-key:475
+
+# Public validator master key inside a recorded XRPL validation frame (test vector).
+orchestrator/src/deposit_spv.rs:generic-api-key:1052
+
+# PEM "BEGIN ... PRIVATE KEY" marker constant used by the parser; no key material.
+orchestrator/src/sign_descriptor.rs:private-key:56
+
+# Test-corpus value, not a live key.
+orchestrator/src/upgrade_corpus.rs:generic-api-key:588
+
+# Session keys of retired enclave test accounts (verified by sha256 comparison: none equals
+# a live session key).
+tests/test_invariants.py:generic-api-key:483
+tests/test_invariants.py:generic-api-key:506
+tests/test_operator_failure.py:generic-api-key:26
+tests/test_operator_failure.py:generic-api-key:34
+tests/test_operator_failure.py:generic-api-key:42
+docs/path-a-prg3-deploy-log.md:generic-api-key:935
+docs/path-a-prg3-deploy-log.md:generic-api-key:979
+docs/path-a-prg3-deploy-log.md:generic-api-key:1023
+
+# Public key shown in a recorded terminal demo.
+presentation/demo.cast:generic-api-key:15
