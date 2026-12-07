@@ -9,6 +9,8 @@
 //! - no batch builder is open;
 //! - the head batch is stored AND certified on that node (stored seq == final seq == enclave seq);
 //! - it holds no E8/E9 proposal (nothing would be carried into the first batch after the upgrade);
+//! - it is not amnesic: its orchestrator's own probe saw the enclave answer "not amnesic" (rejoined
+//!   since it started), recently. A missing, unreadable or stale amnesia state fails;
 //! - and across the members: the same seq, the same chain hash and the same view digest.
 //!
 //! `log-allowlist-check` reads the same status and passes when every member reports the same
@@ -57,6 +59,48 @@ pub struct MemberLog {
     pub proposals_held: usize,
     pub cut: Option<CutJson>,
     pub allowlist: Option<AllowJson>,
+    /// Read as raw JSON so that a missing or garbage value is a named failure of this member (it
+    /// counts as amnesic), never a parse error of the whole section and never a default `false`.
+    pub amnesic: Option<serde_json::Value>,
+    pub amnesic_age_ms: Option<serde_json::Value>,
+}
+
+/// The amnesia condition on one member: `None` when it reports `amnesic: false` from a probe no
+/// older than `max_age_ms`, else why it counts as amnesic. Fail-closed: only an explicit JSON
+/// `false` with a readable, fresh age passes.
+pub fn amnesia_failure(n: &str, m: &MemberLog, max_age_ms: u64) -> Option<String> {
+    match m.amnesic.as_ref() {
+        None => {
+            return Some(format!(
+                "{n}: reports no amnesia state (an orchestrator without it): counted as amnesic"
+            ))
+        }
+        Some(serde_json::Value::Bool(false)) => {}
+        Some(serde_json::Value::Bool(true)) => {
+            return Some(format!(
+                "{n}: amnesic (its enclave has not rejoined since it started): wait for the rejoin"
+            ))
+        }
+        Some(v) => {
+            return Some(format!(
+                "{n}: its amnesia state is unreadable ({v}): counted as amnesic"
+            ))
+        }
+    }
+    match m
+        .amnesic_age_ms
+        .as_ref()
+        .and_then(serde_json::Value::as_u64)
+    {
+        Some(a) if a <= max_age_ms => None,
+        Some(a) => Some(format!(
+            "{n}: its amnesia state is {a} ms old (max {max_age_ms}): counted as amnesic"
+        )),
+        None => Some(format!(
+            "{n}: the age of its amnesia state is missing or unreadable ({:?}): counted as amnesic",
+            m.amnesic_age_ms
+        )),
+    }
 }
 
 /// A cut read older than this is not trusted (it refreshes every few seconds while quiesced).
@@ -111,6 +155,7 @@ pub fn cut_verdict(
                 "{n}: not quiesced (POST /v1/admin/log/quiesce on its log admin listener)"
             ));
         }
+        f.extend(amnesia_failure(n, m, max_age_ms));
         if m.proposals_held > 0 {
             f.push(format!(
                 "{n}: holds {} E8/E9 proposal(s); let the leader carry them (or let them expire) first",
@@ -360,6 +405,8 @@ mod tests {
                 digest: "a".repeat(64),
                 age_ms: 1_000,
             }),
+            amnesic: Some(serde_json::json!(false)),
+            amnesic_age_ms: Some(serde_json::json!(1_000)),
             ..Default::default()
         }
     }
@@ -485,6 +532,74 @@ mod tests {
         );
     }
 
+    /// Amnesia is fail-closed: only an explicit `false` from a fresh probe passes. Missing,
+    /// `true`, garbage of any JSON type, and a missing, garbage or stale age each fail, and the
+    /// section still parses (a garbage value is not a read error that hides which member).
+    #[test]
+    fn amnesia_fails_closed() {
+        use serde_json::json;
+        fails_with(|m| m[1].1.amnesic = None, "n2: reports no amnesia state");
+        fails_with(|m| m[1].1.amnesic = Some(json!(true)), "n2: amnesic (");
+        for garbage in [json!("false"), json!(0), json!(null), json!([]), json!({})] {
+            fails_with(
+                |m| m[0].1.amnesic = Some(garbage.clone()),
+                "n1: its amnesia state is unreadable",
+            );
+        }
+        fails_with(
+            |m| m[2].1.amnesic_age_ms = None,
+            "n3: the age of its amnesia state",
+        );
+        fails_with(
+            |m| m[2].1.amnesic_age_ms = Some(json!("1")),
+            "n3: the age of its amnesia state",
+        );
+        fails_with(
+            |m| m[2].1.amnesic_age_ms = Some(json!(-1)),
+            "n3: the age of its amnesia state",
+        );
+        fails_with(
+            |m| m[2].1.amnesic_age_ms = Some(json!(MAX_CUT_AGE_MS + 1)),
+            "n3: its amnesia state is",
+        );
+        // through the wire: garbage parses and fails as amnesic, it is not a read error
+        let mut v = serde_json::to_value(good_json(40)).unwrap();
+        v["amnesic"] = json!("no");
+        let parsed: MemberLog = serde_json::from_value(v).unwrap();
+        let m = vec![("a".into(), parsed), ("b".into(), good(40))];
+        let e = cut_verdict(&m, MAX_CUT_AGE_MS).unwrap_err();
+        assert_eq!(e.len(), 1, "{e:?}");
+        assert!(e[0].contains("a: its amnesia state is unreadable"), "{e:?}");
+    }
+
+    /// `good` as the status JSON an orchestrator serves.
+    fn good_json(seq: u64) -> serde_json::Value {
+        serde_json::json!({
+            "mode": "follow", "on": true, "enclave_seq": seq, "stored_seq": seq, "final_seq": seq,
+            "quiesced": true, "proposals_held": 0,
+            "cut": {"seq": seq, "chain_hash": "c".repeat(64), "view_digest": "d".repeat(64),
+                    "builder_open": false, "fenced": false, "read_while_quiesced": true, "age_ms": 1000},
+            "allowlist": {"epoch": 2, "digest": "a".repeat(64), "age_ms": 1000},
+            "amnesic": false, "amnesic_age_ms": 1000
+        })
+    }
+
+    #[test]
+    fn the_status_json_passes_and_an_amnesic_one_does_not() {
+        let ok: MemberLog = serde_json::from_value(good_json(40)).unwrap();
+        let m = vec![("a".into(), ok.clone()), ("b".into(), ok)];
+        assert!(cut_verdict(&m, MAX_CUT_AGE_MS).is_ok());
+        let mut v = good_json(40);
+        v.as_object_mut().unwrap().remove("amnesic");
+        let missing: MemberLog = serde_json::from_value(v).unwrap();
+        let m = vec![("a".into(), missing), ("b".into(), good(40))];
+        let e = cut_verdict(&m, MAX_CUT_AGE_MS).unwrap_err();
+        assert!(
+            e.iter().any(|x| x.contains("a: reports no amnesia state")),
+            "{e:?}"
+        );
+    }
+
     #[test]
     fn an_orchestrator_without_the_tooling_fails() {
         let old: MemberLog = serde_json::from_value(serde_json::json!({
@@ -494,6 +609,10 @@ mod tests {
         let m = vec![("a".into(), old.clone()), ("b".into(), old)];
         let e = cut_verdict(&m, MAX_CUT_AGE_MS).unwrap_err();
         assert!(e.iter().any(|x| x.contains("not quiesced")), "{e:?}");
+        assert!(
+            e.iter().any(|x| x.contains("reports no amnesia state")),
+            "{e:?}"
+        );
     }
 
     #[test]

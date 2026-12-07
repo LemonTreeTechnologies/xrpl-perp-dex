@@ -2291,7 +2291,8 @@ impl P2PNode {
                     | crate::log_wire::LogGossip::ElectBeat { .. }
                     | crate::log_wire::LogGossip::ElectAck { .. }
                     | crate::log_wire::LogGossip::ElectTimeoutNow { .. }
-                    | crate::log_wire::LogGossip::Propose { .. } => self.log_topic.clone(),
+                    | crate::log_wire::LogGossip::Propose { .. }
+                    | crate::log_wire::LogGossip::Caps { .. } => self.log_topic.clone(),
                     crate::log_wire::LogGossip::Applied { .. }
                     | crate::log_wire::LogGossip::View { .. }
                     | crate::log_wire::LogGossip::ShareRequest { .. } => {

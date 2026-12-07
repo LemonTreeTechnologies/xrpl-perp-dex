@@ -119,7 +119,16 @@ impl LogOutcome {
             | rc::REJOIN_ALLOW_FORK => LogOutcome::Halted(code),
             rc::OFF => LogOutcome::Off,
             rc::NOT_RUN => LogOutcome::NotRun,
-            other => LogOutcome::Refused(other),
+            // the incremental sealed-state store: a save that aborted before its commit point
+            // moved nothing and may be retried; a latched save or a state that does not load
+            // stops this node until an operator acts
+            other => match crate::enclave_store_codes::lookup(other).map(|c| c.class) {
+                Some(crate::enclave_store_codes::StoreClass::SaveAborted) => {
+                    LogOutcome::Transient(other)
+                }
+                Some(_) => LogOutcome::Halted(other),
+                None => LogOutcome::Refused(other),
+            },
         }
     }
 }
@@ -1055,6 +1064,20 @@ mod tests {
         Json, Router,
     };
     use std::collections::HashMap;
+
+    /// The incremental sealed-state store's codes on a log route: a clean save abort is a retry,
+    /// a latched save or a state that does not load halts; none is a bare `Refused`.
+    #[test]
+    fn the_store_codes_land_in_their_class() {
+        for c in [-237, -238] {
+            assert_eq!(LogOutcome::from_rc(c), LogOutcome::Transient(c), "code {c}");
+        }
+        for c in [-230, -231, -232, -233, -234, -235, -236, -239, -240, -241] {
+            assert_eq!(LogOutcome::from_rc(c), LogOutcome::Halted(c), "code {c}");
+        }
+        assert_eq!(LogOutcome::from_rc(-229), LogOutcome::Refused(-229));
+        assert_eq!(LogOutcome::from_rc(-242), LogOutcome::Refused(-242));
+    }
 
     #[test]
     fn every_code_lands_in_its_class() {

@@ -93,6 +93,14 @@ pub enum LogGossip {
         kind: u8,
         blob: String,
     },
+    /// Upgrade tooling: "my enclave settles withdrawal kind 5 (R-f)", from its own `/version`
+    /// `capabilities.wd_settle_kind5`, read within the last few seconds. A leader offers kind 5 only
+    /// when every member said true recently (`log_withdraw::MemberCaps`). `n` numbers the sender's
+    /// messages (gossipsub drops a repeat of an identical one).
+    Caps {
+        wd_settle_kind5: bool,
+        n: u64,
+    },
 }
 
 fn hex32(s: &str, what: &str) -> Result<[u8; 32]> {
@@ -141,6 +149,10 @@ pub enum Parsed {
     Propose {
         kind: u8,
         blob: Vec<u8>,
+    },
+    /// A member's capability claim (see [`LogGossip::Caps`]).
+    Caps {
+        wd_settle_kind5: bool,
     },
 }
 
@@ -242,6 +254,38 @@ pub fn parse_gossip(data: &[u8]) -> Result<Parsed> {
             let blob = hex::decode(&blob).context("blob is not hex")?;
             crate::log_propose::check_blob(kind, &blob)?;
             Ok(Parsed::Propose { kind, blob })
+        }
+        LogGossip::Caps {
+            wd_settle_kind5,
+            n: _,
+        } => Ok(Parsed::Caps { wd_settle_kind5 }),
+    }
+}
+
+#[cfg(test)]
+mod caps_tests {
+    use super::*;
+
+    #[test]
+    fn a_caps_claim_round_trips_and_is_parsed_strictly() {
+        for cap in [true, false] {
+            let b = serde_json::to_vec(&LogGossip::Caps {
+                wd_settle_kind5: cap,
+                n: 3,
+            })
+            .unwrap();
+            assert!(
+                matches!(parse_gossip(&b).unwrap(), Parsed::Caps { wd_settle_kind5 } if wd_settle_kind5 == cap)
+            );
+        }
+        for bad in [
+            r#"{"type":"caps","wd_settle_kind5":"true","n":1}"#,
+            r#"{"type":"caps","wd_settle_kind5":1,"n":1}"#,
+            r#"{"type":"caps","n":1}"#,
+            r#"{"type":"caps","wd_settle_kind5":true}"#,
+            r#"{"type":"caps","wd_settle_kind5":true,"n":1,"extra":0}"#,
+        ] {
+            assert!(parse_gossip(bad.as_bytes()).is_err(), "{bad}");
         }
     }
 }

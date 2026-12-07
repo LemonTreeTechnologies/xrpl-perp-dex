@@ -90,13 +90,23 @@ fn check_status(env: &ResponseEnvelope, route: &str) -> Result<()> {
     }
     let code = env.code.unwrap_or(0);
     let msg = env.message.as_deref().unwrap_or("(no message)");
-    let hint = path_a_log_code_hint(code)
+    let hint = path_a_code_hint(code)
         .map(|h| format!(" — {h}"))
         .unwrap_or_default();
     Err(anyhow!(
         "enclave {route} returned status={} code={code} message={msg}{hint}",
         env.status
     ))
+}
+
+/// What the operator does next after a Path-A refusal: the log-mode codes (`PathA.h`) and the
+/// incremental sealed-state store codes (`perp_state_manifest.h`, -230..-241; on an export
+/// they are the manifest set failing its verified read, on an import -236 is a NEW dir that
+/// already holds a manifest).
+pub fn path_a_code_hint(code: i32) -> Option<String> {
+    path_a_log_code_hint(code)
+        .map(str::to_string)
+        .or_else(|| crate::enclave_store_codes::hint(i64::from(code)))
 }
 
 /// The log-mode Path-A refusals (`PathA.h`) and what the operator does next.
@@ -579,6 +589,204 @@ mod tests {
             None,
             "a rejoin code, not an export's"
         );
+    }
+
+    /// The incremental sealed-state store codes on a Path-A route name what they are and the
+    /// next step; -236 on an import tells the operator to reset the NEW dir.
+    #[test]
+    fn the_store_refusals_name_the_code_and_the_next_step() {
+        for code in -241..=-230 {
+            let env = ResponseEnvelope {
+                status: "error".to_string(),
+                code: Some(code),
+                message: Some("refused".to_string()),
+            };
+            let msg = check_status(&env, "export-state").unwrap_err().to_string();
+            let c = crate::enclave_store_codes::lookup(i64::from(code)).unwrap();
+            assert!(
+                msg.contains(c.name) && msg.contains(c.next_step),
+                "{code}: {msg}"
+            );
+        }
+        let env = ResponseEnvelope {
+            status: "error".to_string(),
+            code: Some(-236),
+            message: Some("import refused".to_string()),
+        };
+        let msg = check_status(&env, "import-state").unwrap_err().to_string();
+        assert!(msg.contains("PATH_A_ERR_IMPORT_MANIFEST_PRESENT"), "{msg}");
+        assert!(msg.contains("Reset the NEW dir"), "{msg}");
+        assert_eq!(path_a_code_hint(-229), None);
+        assert_eq!(path_a_code_hint(-242), None);
+    }
+
+    // ── OLD's log head reader (GET /v1/perp/log/head) over a local fake server ──
+
+    /// A fake OLD: answers every connection with `raw` (status line, headers and body exactly as
+    /// given) and closes it. Returns the base URL the ceremony is given (`http://addr`).
+    async fn raw_old(raw: Vec<u8>) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                let raw = raw.clone();
+                tokio::spawn(async move {
+                    let mut req = Vec::new();
+                    let mut buf = [0u8; 1024];
+                    while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match sock.read(&mut buf).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => req.extend_from_slice(&buf[..n]),
+                        }
+                    }
+                    assert!(
+                        req.starts_with(b"GET /v1/perp/log/head "),
+                        "{}",
+                        String::from_utf8_lossy(&req)
+                    );
+                    let _ = sock.write_all(&raw).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    /// A complete 200 answer with `body` and its true Content-Length.
+    fn ok_with(body: &str) -> Vec<u8> {
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .into_bytes()
+    }
+
+    fn head_json(on: bool, chain_hash: &str) -> String {
+        format!(
+            r#"{{"status":"success","seq":40,"t_batch":7,"chain_hash":"{chain_hash}","term":3,"fenced":false,"on":{on},"builder_open":false}}"#
+        )
+    }
+
+    /// One read, bounded: a reader that hangs is a failure of the test, not a hung probe.
+    async fn read_old(raw: Vec<u8>) -> Result<Option<OldLogHead>> {
+        let base = raw_old(raw).await;
+        let api = HttpEnclaveApi::with_client(reqwest::Client::new());
+        tokio::time::timeout(Duration::from_secs(10), api.old_log_head(&base))
+            .await
+            .expect("the head read did not finish within 10 s")
+    }
+
+    #[tokio::test]
+    async fn old_log_head_reads_a_head_and_a_legacy_old() {
+        let h = read_old(ok_with(&head_json(true, &"ab".repeat(32))))
+            .await
+            .unwrap()
+            .expect("a log-mode OLD has a head");
+        assert_eq!(
+            h,
+            OldLogHead {
+                seq: 40,
+                chain_hash: [0xab; 32],
+                builder_open: false,
+                fenced: false,
+            }
+        );
+        let open = head_json(true, &"ab".repeat(32))
+            .replace(r#""builder_open":false"#, r#""builder_open":true"#)
+            .replace(r#""fenced":false"#, r#""fenced":true"#);
+        let h = read_old(ok_with(&open)).await.unwrap().unwrap();
+        assert!(h.builder_open && h.fenced);
+        // the log is not on: a legacy-mode OLD, no head
+        assert_eq!(
+            read_old(ok_with(&head_json(false, &"00".repeat(32))))
+                .await
+                .unwrap(),
+            None
+        );
+    }
+
+    /// Every malformed answer is a refusal (Err), never a head and never "no log" (None).
+    #[tokio::test]
+    async fn old_log_head_refuses_every_malformed_answer() {
+        let good = head_json(true, &"ab".repeat(32));
+        let mut cases: Vec<(&str, Vec<u8>)> = Vec::new();
+        // truncated body: the JSON stops half-way, with a Content-Length that matches what is sent
+        cases.push(("truncated body", ok_with(&good[..good.len() / 2])));
+        // garbage body
+        cases.push(("garbage body", ok_with("\u{1}\u{2}not json at all")));
+        cases.push(("binary body", {
+            let mut v = b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\n".to_vec();
+            v.extend_from_slice(&[0xff, 0xfe, 0x00, 0x01, 0x80, 0x81, 0x7f, 0x00]);
+            v
+        }));
+        // short read: Content-Length promises more than the server sends before it closes
+        cases.push(("short read", {
+            let mut v = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                good.len() + 40
+            )
+            .into_bytes();
+            v.extend_from_slice(good.as_bytes());
+            v
+        }));
+        // wrong length on the wire: Content-Length shorter than the body (the reader stops there)
+        cases.push(("content-length short of the body", {
+            let mut v = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                good.len() - 10
+            )
+            .into_bytes();
+            v.extend_from_slice(good.as_bytes());
+            v
+        }));
+        // wrong length of a field: the chain hash is 31 or 33 bytes, or not hex
+        cases.push((
+            "chain hash 31 bytes",
+            ok_with(&head_json(true, &"ab".repeat(31))),
+        ));
+        cases.push((
+            "chain hash 33 bytes",
+            ok_with(&head_json(true, &"ab".repeat(33))),
+        ));
+        cases.push((
+            "chain hash not hex",
+            ok_with(&head_json(true, &"zz".repeat(32))),
+        ));
+        // a field missing or of the wrong type is not defaulted
+        cases.push((
+            "no builder_open",
+            ok_with(&good.replace(r#","builder_open":false"#, "")),
+        ));
+        cases.push((
+            "seq as a string",
+            ok_with(&good.replace(r#""seq":40"#, r#""seq":"40""#)),
+        ));
+        cases.push(("no on", ok_with(&good.replace(r#","on":true"#, ""))));
+        cases.push(("empty object", ok_with("{}")));
+        cases.push(("empty body", ok_with("")));
+        // the server's fallback for a route it does not know, and an HTTP error
+        cases.push((
+            "route not found",
+            ok_with(r#"{"status":"error","message":"Not found"}"#),
+        ));
+        cases.push((
+            "HTTP 500",
+            b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 2\r\n\r\n{}".to_vec(),
+        ));
+        cases.push(("closed without an answer", Vec::new()));
+        for (what, raw) in cases {
+            match read_old(raw).await {
+                Err(e) => assert!(
+                    e.to_string().contains("read OLD's log head"),
+                    "{what}: {e:#}"
+                ),
+                Ok(v) => panic!("{what}: read as {v:?}, not refused"),
+            }
+        }
     }
 
     #[test]

@@ -507,10 +507,87 @@ pub fn settle_verdict(kind: u8, answer: Result<(), i64>) -> SettleVerdict {
 /// enclave refuses as not succeeded (the Payment was included with a tec result) is NOT flipped to
 /// R-f: it is dropped and backs off, exactly as before R-f existed, and the row waits for an operator.
 /// Everything else is the ungated verdict.
-/// Kind 5 is used only when the operator turned it on (`--log-wd-kind5`) AND this node's enclave
-/// reports the capability. Either one missing keeps the pre-R-f handling.
+/// The operator flag (`--log-wd-kind5`) AND this node's enclave capability. Necessary, not
+/// sufficient: [`SettlePool::kind5`] also requires every other member verified capable
+/// ([`MemberCaps`]). Either one missing keeps the pre-R-f handling.
 pub fn kind5_enabled(flag: bool, enclave_capable: bool) -> bool {
     flag && enclave_capable
+}
+
+/// How often a node re-reads its own enclave's `/version` capability and gossips it to the members.
+pub const CAPS_EVERY: Duration = Duration::from_secs(10);
+
+/// A capability claim older than this is unknown, so kind 5 is off. Three claim periods
+/// ([`CAPS_EVERY`]): two lost gossip messages or two failed `/version` reads in a row do not turn
+/// kind 5 off, a third does. It also bounds how long a member whose enclave was swapped for one
+/// without R-f can still be believed capable: at most this plus one read period (40 s). A wrong
+/// "capable" costs liveness, not state: an enclave without R-f refuses a kind-5 settle entry as
+/// MALFORMED (it never fences on it, `perp_log.cpp` `wd_kind_ok`), so that member stops applying
+/// until the batch is replaced; it does not diverge.
+pub const CAPS_MAX_AGE: Duration = Duration::from_secs(30);
+
+/// Why kind 5 may not be offered across the members, or `Ok` when every other member said it is
+/// capable within [`CAPS_MAX_AGE`].
+///
+/// The claim is each member orchestrator's report of its own enclave's `/version`
+/// `capabilities.wd_settle_kind5`, gossiped over the member-authenticated log transport (only a
+/// configured member's PeerId is heard). The 234-byte (PERPLOG3) head reports were considered and
+/// not used: they carry no capability bit (their length is the allowlist pin, `perp_log.h`), so
+/// "a v3 report implies R-f" holds only because the enclave commit that introduced v3 reports
+/// descends from the one that introduced kind 5 — a fact of history that a later build could break
+/// without changing the report; and a member collects peers' reports only while it rejoins, so in
+/// steady state there is no recent report to read.
+#[derive(Debug, Default, Clone)]
+pub struct MemberCaps {
+    /// The other members (this node's own capability is checked separately). Empty until set: no
+    /// member set known means no kind 5.
+    members: Vec<libp2p::PeerId>,
+    seen: HashMap<libp2p::PeerId, (bool, Instant)>,
+}
+
+impl MemberCaps {
+    pub fn set_members(&mut self, members: Vec<libp2p::PeerId>) {
+        self.seen.retain(|p, _| members.contains(p));
+        self.members = members;
+    }
+
+    /// A claim from `author`; one from outside the members is ignored. Returns whether it was taken.
+    pub fn record(&mut self, author: libp2p::PeerId, capable: bool, now: Instant) -> bool {
+        if !self.members.contains(&author) {
+            return false;
+        }
+        self.seen.insert(author, (capable, now));
+        true
+    }
+
+    /// `Ok` only when the member set is known and every member's latest claim is `true` and no
+    /// older than [`CAPS_MAX_AGE`]; otherwise the first reason it is not.
+    pub fn all_capable(&self, now: Instant) -> std::result::Result<(), String> {
+        if self.members.is_empty() {
+            return Err("the member set is not known".into());
+        }
+        for m in &self.members {
+            match self.seen.get(m) {
+                None => return Err(format!("member {m} has not reported its capability")),
+                Some((false, _)) => {
+                    return Err(format!(
+                        "member {m} reports its enclave cannot settle kind 5"
+                    ))
+                }
+                Some((true, at)) => {
+                    let age = now.saturating_duration_since(*at);
+                    if age > CAPS_MAX_AGE {
+                        return Err(format!(
+                            "member {m}'s capability report is {}s old (max {}s)",
+                            age.as_secs(),
+                            CAPS_MAX_AGE.as_secs()
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 pub fn settle_verdict_gated(kind: u8, answer: Result<(), i64>, kind5: bool) -> SettleVerdict {
@@ -559,8 +636,12 @@ pub struct SettlePool {
     kind5: bool,
     /// Whether this node's enclave says it settles kind 5 (`/version` `capabilities.wd_settle_kind5`;
     /// a missing key is false). Kind 5 is used only with the flag AND this, so a flag turned on ahead
-    /// of the enclave swap stays inert until the enclave can apply it. Re-read periodically.
+    /// of the enclave swap stays inert until the enclave can apply it. Re-read every [`CAPS_EVERY`].
     enclave_kind5: bool,
+    /// When `enclave_kind5` was last read; older than [`CAPS_MAX_AGE`] it counts as false.
+    enclave_kind5_at: Option<Instant>,
+    /// The other members' claims: kind 5 is offered only when all of them are capable.
+    peers: MemberCaps,
     items: BTreeMap<u32, SettleItem>,
     backoff: HashMap<u32, Instant>,
     historical: std::collections::HashSet<u32>,
@@ -579,24 +660,75 @@ impl SettlePool {
         }
     }
 
-    /// Kind 5 is in use: the operator flag AND the enclave capability ([`kind5_enabled`]).
+    /// Kind 5 is in use now ([`Self::kind5_at`]).
     pub fn kind5(&self) -> bool {
-        kind5_enabled(self.kind5, self.enclave_kind5)
+        self.kind5_at(Instant::now())
+    }
+
+    /// Kind 5 is in use: the operator flag, this node's enclave capability read within
+    /// [`CAPS_MAX_AGE`], and every other member verified capable ([`MemberCaps::all_capable`]).
+    /// Fail-closed: an unknown, stale or missing member, or a stale own read, turns it off.
+    pub fn kind5_at(&self, now: Instant) -> bool {
+        self.kind5_blocker(now).is_none()
+    }
+
+    /// Why kind 5 is off at `now`, or `None` when it is on.
+    pub fn kind5_blocker(&self, now: Instant) -> Option<String> {
+        if !self.kind5 {
+            return Some("the flag is off (--log-wd-kind5)".into());
+        }
+        if !self.own_claim(now) {
+            return Some("this node's enclave has not reported wd_settle_kind5 recently".into());
+        }
+        self.members_verified(now).err()
+    }
+
+    /// What this node gossips to the members: its enclave's capability, if read recently.
+    pub fn own_claim(&self, now: Instant) -> bool {
+        self.enclave_kind5
+            && self
+                .enclave_kind5_at
+                .is_some_and(|t| now.saturating_duration_since(t) <= CAPS_MAX_AGE)
     }
 
     /// Record what this node's enclave reported; returns whether [`Self::kind5`] changed.
     pub fn set_enclave_kind5(&mut self, capable: bool) -> bool {
-        let before = self.kind5();
+        self.set_enclave_kind5_at(capable, Instant::now())
+    }
+
+    pub fn set_enclave_kind5_at(&mut self, capable: bool, now: Instant) -> bool {
+        let before = self.kind5_at(now);
         self.enclave_kind5 = capable;
-        before != self.kind5()
+        self.enclave_kind5_at = Some(now);
+        before != self.kind5_at(now)
+    }
+
+    /// The other members, whose capability claims kind 5 waits for.
+    pub fn set_members(&mut self, members: Vec<libp2p::PeerId>) {
+        self.peers.set_members(members);
+    }
+
+    /// Whether every other member is verified capable at `now` ([`MemberCaps::all_capable`]).
+    pub fn members_verified(&self, now: Instant) -> std::result::Result<(), String> {
+        self.peers.all_capable(now)
+    }
+
+    /// A member's capability claim (gossip); one from outside the members is ignored.
+    pub fn record_member_caps(
+        &mut self,
+        author: libp2p::PeerId,
+        capable: bool,
+        now: Instant,
+    ) -> bool {
+        self.peers.record(author, capable, now)
     }
 
     pub fn offer(&mut self, sequence: u32, kind: u8, blob: Vec<u8>, now: Instant) -> SettleOffered {
-        if kind == WD_ROLLBACK_FAILED && !self.kind5() {
+        if kind == WD_ROLLBACK_FAILED && !self.kind5_at(now) {
             tracing::warn!(
                 sequence,
-                "log withdrawals: a kind-5 (R-f) settle is not pooled: kind 5 is off on this node \
-                 (--log-wd-kind5)"
+                why = self.kind5_blocker(now).unwrap_or_default(),
+                "log withdrawals: a kind-5 (R-f) settle is not pooled: kind 5 is off"
             );
             return SettleOffered::Gated;
         }
@@ -666,9 +798,13 @@ impl SettlePool {
     }
 
     pub fn for_batch(&self, now: Instant, max: usize) -> Vec<SettleLead> {
+        // a kind-5 proof pooled while kind 5 was on stays pooled, but goes into a batch only while it
+        // is still on: a member may have turned unknown or incapable since
+        let kind5 = self.kind5_at(now);
         self.items
             .iter()
             .filter(|(_, i)| i.retry_at.is_none_or(|t| now >= t))
+            .filter(|(_, i)| i.kind != WD_ROLLBACK_FAILED || kind5)
             .filter_map(|(s, i)| {
                 let entry = crate::log_entry::encode_wd_settle(i.kind, &i.blob).ok()?;
                 Some(SettleLead {
@@ -690,7 +826,7 @@ impl SettlePool {
         answer: Result<(), i64>,
         now: Instant,
     ) -> SettleVerdict {
-        let kind5 = self.kind5();
+        let kind5 = self.kind5_at(now);
         let v = settle_verdict_gated(kind, answer, kind5);
         if !kind5 && kind == WD_FINALIZE && answer == Err(rc::TX_FAILED) {
             tracing::warn!(
@@ -1035,6 +1171,109 @@ mod tests {
         }
     }
 
+    /// Two other members, both reporting a capable enclave at `now`.
+    fn members_capable(p: &mut SettlePool, now: Instant) -> [libp2p::PeerId; 2] {
+        let m = [libp2p::PeerId::random(), libp2p::PeerId::random()];
+        p.set_members(m.to_vec());
+        for x in m {
+            assert!(p.record_member_caps(x, true, now));
+        }
+        m
+    }
+
+    /// The cross-member gate: kind 5 is offered only when the flag is on, this node's enclave
+    /// reported the capability recently, and EVERY other member reported a capable enclave within
+    /// CAPS_MAX_AGE. An unknown, incapable or stale member, an unknown member set, or a stale own
+    /// read each turn it off; a claim from outside the members does not count.
+    #[test]
+    fn kind5_is_offered_only_when_every_member_is_verified_capable() {
+        let t0 = Instant::now();
+        let on = |p: &SettlePool, t: Instant| p.kind5_at(t);
+        let mut p = SettlePool::new(true);
+        p.set_enclave_kind5_at(true, t0);
+        assert!(!on(&p, t0), "no member set known");
+        assert!(p.kind5_blocker(t0).unwrap().contains("member set"));
+        let [a, b] = [libp2p::PeerId::random(), libp2p::PeerId::random()];
+        p.set_members(vec![a, b]);
+        assert!(!on(&p, t0), "no member has reported");
+        p.record_member_caps(a, true, t0);
+        assert!(!on(&p, t0), "b unknown");
+        assert!(p.kind5_blocker(t0).unwrap().contains("has not reported"));
+        // b runs an enclave without R-f (one that still emits the 194-byte head report)
+        p.record_member_caps(b, false, t0);
+        assert!(!on(&p, t0), "b incapable");
+        assert!(p
+            .kind5_blocker(t0)
+            .unwrap()
+            .contains("cannot settle kind 5"));
+        // a non-member's claim is not taken and does not stand in for b
+        assert!(!p.record_member_caps(libp2p::PeerId::random(), true, t0));
+        assert!(!on(&p, t0));
+        // all three capable: on
+        p.record_member_caps(b, true, t0);
+        assert!(on(&p, t0), "{:?}", p.kind5_blocker(t0));
+        assert!(on(&p, t0 + CAPS_MAX_AGE));
+        // a stale member report: off
+        let late = t0 + CAPS_MAX_AGE + Duration::from_secs(1);
+        p.set_enclave_kind5_at(true, late);
+        p.record_member_caps(a, true, late);
+        assert!(!on(&p, late), "b's report is stale");
+        assert!(p.kind5_blocker(late).unwrap().contains("old"));
+        p.record_member_caps(b, true, late);
+        assert!(on(&p, late));
+        // this node's own read gone stale: off, and it claims nothing to the members
+        let later = late + CAPS_MAX_AGE + Duration::from_secs(1);
+        p.record_member_caps(a, true, later);
+        p.record_member_caps(b, true, later);
+        assert!(!on(&p, later), "own read stale");
+        assert!(!p.own_claim(later));
+        assert!(p.own_claim(late));
+        // the flag off: off whatever the members say
+        let mut q = SettlePool::new(false);
+        q.set_members(vec![a, b]);
+        q.set_enclave_kind5_at(true, t0);
+        q.record_member_caps(a, true, t0);
+        q.record_member_caps(b, true, t0);
+        assert!(!q.kind5_at(t0));
+    }
+
+    /// A kind-5 proof pooled while every member was capable is not put in a batch once one is not.
+    #[test]
+    fn a_pooled_kind5_waits_while_a_member_is_not_verified() {
+        let t0 = Instant::now();
+        let mut p = SettlePool::new(true);
+        p.set_enclave_kind5_at(true, t0);
+        let [a, b] = members_capable(&mut p, t0);
+        assert_eq!(
+            p.offer(7, WD_ROLLBACK_FAILED, vec![5], t0),
+            SettleOffered::New
+        );
+        p.offer(8, WD_FINALIZE, vec![6], t0);
+        let kinds = |p: &SettlePool, t| {
+            p.for_batch(t, 16)
+                .iter()
+                .map(|l| l.kind)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(kinds(&p, t0), vec![WD_ROLLBACK_FAILED, WD_FINALIZE]);
+        p.record_member_caps(b, false, t0);
+        assert_eq!(kinds(&p, t0), vec![WD_FINALIZE], "b incapable");
+        p.record_member_caps(b, true, t0);
+        let stale = t0 + CAPS_MAX_AGE + Duration::from_secs(1);
+        p.set_enclave_kind5_at(true, stale);
+        p.record_member_caps(a, true, stale);
+        assert_eq!(kinds(&p, stale), vec![WD_FINALIZE], "b stale");
+        p.record_member_caps(b, true, stale);
+        assert_eq!(kinds(&p, stale), vec![WD_ROLLBACK_FAILED, WD_FINALIZE]);
+        // and a tec-failed finalize is not flipped to R-f while a member is not verified
+        p.record_member_caps(b, false, stale);
+        p.offer(9, WD_FINALIZE, vec![7], stale);
+        assert_eq!(
+            p.answer(9, WD_FINALIZE, Err(rc::TX_FAILED), stale),
+            SettleVerdict::Dropped
+        );
+    }
+
     /// Kind 5 needs the flag AND the enclave capability: the flag alone (an orch ahead of its enclave)
     /// or the capability alone (an enclave ahead of the operator) leaves R-f out of the pool.
     #[test]
@@ -1048,6 +1287,7 @@ mod tests {
         ] {
             assert_eq!(kind5_enabled(flag, cap), on, "flag {flag} cap {cap}");
             let mut p = SettlePool::new(flag);
+            members_capable(&mut p, now);
             assert!(!p.kind5(), "no capability is read yet: off");
             assert_eq!(p.set_enclave_kind5(cap), on, "the change is reported");
             assert_eq!(p.kind5(), on);
@@ -1060,6 +1300,7 @@ mod tests {
         }
         // an enclave swapped back to one without the capability turns it off again
         let mut p = SettlePool::new(true);
+        members_capable(&mut p, now);
         p.set_enclave_kind5(true);
         assert!(p.set_enclave_kind5(false));
         assert!(!p.kind5());
@@ -1115,6 +1356,7 @@ mod tests {
     fn a_finalize_on_a_failed_tx_becomes_r_f_and_the_sweep_does_not_undo_it() {
         let now = Instant::now();
         let mut p = SettlePool::new(true);
+        members_capable(&mut p, now);
         p.set_enclave_kind5(true);
         p.offer(5, WD_FINALIZE, vec![9], now);
         assert_eq!(
@@ -1142,6 +1384,7 @@ mod tests {
     fn the_sweeps_r_f_replaces_a_pooled_finalize() {
         let now = Instant::now();
         let mut p = SettlePool::new(true);
+        members_capable(&mut p, now);
         p.set_enclave_kind5(true);
         p.offer(5, WD_FINALIZE, vec![1], now);
         assert_eq!(

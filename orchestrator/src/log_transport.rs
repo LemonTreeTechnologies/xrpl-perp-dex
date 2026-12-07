@@ -127,6 +127,10 @@ impl Outgoing {
             blob: hex::encode(blob),
         })
     }
+    /// This node's capability claim (upgrade tooling), numbered `n` by its sender.
+    pub fn caps(wd_settle_kind5: bool, n: u64) -> Self {
+        Self(crate::log_wire::LogGossip::Caps { wd_settle_kind5, n })
+    }
     /// An election message (10d-1b), numbered by its sender.
     pub fn election(m: &crate::log_election::Msg, n: u64) -> Self {
         Self(crate::log_wire::election(m, n))

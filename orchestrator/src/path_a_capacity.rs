@@ -125,6 +125,14 @@ pub mod limits {
     /// β23 = β22 + 8 — CURRENT. One u64 appended (`price_publisher_restrict_seq`).
     /// The enclave `static_assert(sizeof(PerpMeta) == 248)`; this mirror follows.
     pub const PERP_META_B23_LEN: u64 = 248;
+
+    // ── The incremental sealed-state store (enclave perp_state_manifest.h) ──
+    /// `PERP_MANIFEST_V1_PLAIN_LEN` (`perp_state_sections.h`, static_assert == 14356): the
+    /// plaintext of `s<shard>_perp_manifest.sealed`, which carries PerpMeta and the log snapshot
+    /// inline plus one 56-byte entry per chunk. After an enclave on this store has saved once,
+    /// the legacy `s<shard>_perp_meta.sealed` is removed (its S8 cleanup), so the manifest is the
+    /// meta carrier. Mirrored by `scripts/check-meta-sizes-vs-enclave.sh`.
+    pub const PERP_MANIFEST_V1_PLAIN_LEN: u64 = 14356;
 }
 
 /// One limit check with the numbers behind the verdict.
@@ -161,13 +169,18 @@ impl CapacityCheck {
 #[derive(Debug, Clone)]
 pub struct CapacityReport {
     pub total_sealed_bytes: u64,
+    /// LOGICAL files: what the export composite and the manifest carry. A store chunk held in
+    /// two slots (`.a` / `.b`) is one logical file; a store manifest is two (meta and log).
     pub total_files: u64,
+    /// Files on disk (slots counted one by one). Shown, never checked: the limits apply to what
+    /// the migration carries.
+    pub physical_files: u64,
     /// Conservative plaintext estimate = sealed − files×overhead (the export
     /// buffer holds plaintext; using the on-disk sealed size as an upper bound
     /// if the subtraction underflows).
     pub est_payload_bytes: u64,
     pub est_heap_peak_bytes: u64,
-    /// shard_id → number of perp-state sealed files in that shard.
+    /// shard_id → number of LOGICAL perp-state files in that shard.
     pub perp_files_by_shard: BTreeMap<u32, u64>,
     pub checks: Vec<CapacityCheck>,
     /// AC-E1-3: per-shard perp-meta schema findings (β7 88B / β8 120B / β9 128B →
@@ -245,6 +258,11 @@ pub enum MetaSchema {
     LegacyB22,
     /// == 248: the β23 schema. Already current — nothing to upgrade.
     AlreadyB23,
+    /// `s<shard>_perp_manifest.sealed` with plaintext == `PERP_MANIFEST_V1_PLAIN_LEN`: the
+    /// incremental store's manifest v1, which carries the current PerpMeta inline. The export
+    /// reads meta, log and every chunk through it (verified against the manifest), so this is
+    /// the meta carrier of the shard and any legacy meta file beside it is ignored.
+    ManifestV1,
     /// Any other length, an unreadable header, or a size that doesn't reconcile with the
     /// file. The current enclave load HARD-FAILS this (AC-CHUNK3-3) — so promoting a node
     /// in this state would strand it. STOP before the point of no return.
@@ -344,13 +362,78 @@ fn is_perp_meta_file(name: &str) -> bool {
     name.starts_with('s') && name.ends_with("_perp_meta.sealed")
 }
 
+/// The shard of `s<shard>_perp_manifest.sealed` (digits only), else None.
+pub fn manifest_shard(name: &str) -> Option<u32> {
+    let digits = name
+        .strip_prefix('s')?
+        .strip_suffix("_perp_manifest.sealed")?;
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok()
+}
+
+/// The incremental store's section that the legacy layout sealed as ONE record (`single` in the
+/// enclave's `kPerpStateSections`): its slot is `s<sh>_perp_vaults_0.a.sealed`, its logical name
+/// `s<sh>_perp_vaults.sealed`.
+const STORE_SINGLE_SECTIONS: &[&str] = &["perp_vaults"];
+
+/// The LOGICAL state names a file on disk stands for (the enclave's `psm_logical_name`, the names
+/// the Path-A composite carries):
+/// - a store slot `s<sh>_<base>_<idx>.a.sealed` / `.b.sealed` → `s<sh>_<base>_<idx>.sealed`
+///   (`s<sh>_<base>.sealed` for a single-record section);
+/// - the store manifest `s<sh>_perp_manifest.sealed` → `s<sh>_perp_meta.sealed` and
+///   `s<sh>_perp_log.sealed`, which it carries inline;
+/// - anything else → itself.
+pub fn logical_names(name: &str) -> Vec<String> {
+    if let Some(sh) = manifest_shard(name) {
+        return vec![
+            format!("s{sh}_perp_meta.sealed"),
+            format!("s{sh}_perp_log.sealed"),
+        ];
+    }
+    let stem = name
+        .strip_suffix(".a.sealed")
+        .or_else(|| name.strip_suffix(".b.sealed"));
+    if let (Some(stem), Some(_)) = (stem, perp_shard_of(name)) {
+        // `s<sh>_<base>_<idx>`: the index is the digits after the last '_'
+        if let Some((head, idx)) = stem.rsplit_once('_') {
+            if !idx.is_empty() && idx.bytes().all(|b| b.is_ascii_digit()) {
+                if let Some((sh, base)) = head.split_once('_') {
+                    if STORE_SINGLE_SECTIONS.contains(&base) {
+                        return vec![format!("{sh}_{base}.sealed")];
+                    }
+                }
+                return vec![format!("{stem}.sealed")];
+            }
+        }
+    }
+    vec![name.to_string()]
+}
+
+/// The logical state of a directory listing: every name mapped through [`logical_names`], once.
+pub fn logical_set<'a>(
+    names: impl IntoIterator<Item = &'a String>,
+) -> std::collections::BTreeSet<String> {
+    names.into_iter().flat_map(|n| logical_names(n)).collect()
+}
+
+/// Classify a store manifest by its exact plaintext length.
+fn classify_manifest(payload_len: Option<u64>) -> MetaSchema {
+    match payload_len {
+        Some(limits::PERP_MANIFEST_V1_PLAIN_LEN) => MetaSchema::ManifestV1,
+        _ => MetaSchema::Unknown,
+    }
+}
+
 /// Walk `accounts_dir`, tally sealed state, and run every capacity check.
 /// Read-only; touches nothing.
 pub fn assess_accounts_dir(accounts_dir: &Path) -> Result<CapacityReport> {
     let mut total_sealed_bytes: u64 = 0;
-    let mut total_files: u64 = 0;
-    let mut perp_files_by_shard: BTreeMap<u32, u64> = BTreeMap::new();
+    let mut physical_files: u64 = 0;
     let mut perp_meta_findings: Vec<MetaSchemaFinding> = Vec::new();
+    // (name, size, path) of every sealed migration input on disk
+    let mut files: Vec<(String, u64, std::path::PathBuf)> = Vec::new();
 
     let entries = std::fs::read_dir(accounts_dir)
         .with_context(|| format!("read accounts dir {}", accounts_dir.display()))?;
@@ -366,19 +449,54 @@ pub fn assess_accounts_dir(accounts_dir: &Path) -> Result<CapacityReport> {
         if !(name.ends_with(".sealed") || name.ends_with(".account")) {
             continue;
         }
-        total_files += 1;
-        total_sealed_bytes += meta.len();
-        if let Some(shard) = perp_shard_of(&name) {
-            *perp_files_by_shard.entry(shard).or_insert(0) += 1;
+        physical_files = physical_files.saturating_add(1);
+        total_sealed_bytes = total_sealed_bytes.saturating_add(meta.len());
+        files.push((name, meta.len(), entry.path()));
+    }
+    // A shard with a store manifest: the manifest is its only authority (the enclave ignores
+    // legacy names beside it), so it is the meta carrier and a leftover legacy meta is not read.
+    let manifest_shards: std::collections::BTreeSet<u32> = files
+        .iter()
+        .filter_map(|(n, _, _)| manifest_shard(n))
+        .collect();
+    // Payload carriers: one per logical chunk (the larger of its slots: both hold a chunk of
+    // the same plaintext length, only one is referenced), one per manifest (meta + log inline),
+    // one per other file. Two slots on disk would otherwise double the estimate.
+    let mut carriers: BTreeMap<String, u64> = BTreeMap::new();
+    for (name, len, path) in &files {
+        if manifest_shard(name).is_some() {
+            let payload_len = read_sealed_payload_len(path);
+            perp_meta_findings.push(MetaSchemaFinding {
+                file: name.clone(),
+                payload_len,
+                schema: classify_manifest(payload_len),
+            });
+            carriers.insert(name.clone(), *len);
+            continue;
         }
         // AC-E1-3: classify each perp-meta section by its exact plaintext length.
-        if is_perp_meta_file(&name) {
-            let payload_len = read_sealed_payload_len(&entry.path());
+        if is_perp_meta_file(name)
+            && !perp_shard_of(name).is_some_and(|sh| manifest_shards.contains(&sh))
+        {
+            let payload_len = read_sealed_payload_len(path);
             perp_meta_findings.push(MetaSchemaFinding {
                 file: name.clone(),
                 payload_len,
                 schema: classify_perp_meta(payload_len),
             });
+        }
+        for l in logical_names(name) {
+            let c = carriers.entry(l).or_insert(0);
+            *c = (*c).max(*len);
+        }
+    }
+    let logical = logical_set(files.iter().map(|(n, _, _)| n));
+    let total_files = logical.len() as u64;
+    let mut perp_files_by_shard: BTreeMap<u32, u64> = BTreeMap::new();
+    for l in &logical {
+        if let Some(shard) = perp_shard_of(l) {
+            let c = perp_files_by_shard.entry(shard).or_insert(0);
+            *c = c.saturating_add(1);
         }
     }
     // Sort for deterministic output (multi-shard nodes).
@@ -388,14 +506,15 @@ pub fn assess_accounts_dir(accounts_dir: &Path) -> Result<CapacityReport> {
         .filter(|f| f.schema == MetaSchema::Unknown)
         .count() as u64;
 
-    let overhead = total_files.saturating_mul(limits::SEAL_OVERHEAD_BYTES);
+    let carrier_bytes = carriers.values().fold(0u64, |a, b| a.saturating_add(*b));
+    let overhead = (carriers.len() as u64).saturating_mul(limits::SEAL_OVERHEAD_BYTES);
     // Conservative: never claim the plaintext is *smaller* than a floor of 0,
     // and if overhead somehow exceeds sealed bytes, fall back to sealed bytes.
-    let est_payload_bytes = total_sealed_bytes.saturating_sub(overhead).max(
+    let est_payload_bytes = carrier_bytes.saturating_sub(overhead).max(
         // guard: if subtraction underflowed to 0 on a real (non-empty) state,
         // use sealed bytes as the conservative upper bound.
-        if total_sealed_bytes > 0 && total_sealed_bytes <= overhead {
-            total_sealed_bytes
+        if carrier_bytes > 0 && carrier_bytes <= overhead {
+            carrier_bytes
         } else {
             0
         },
@@ -443,6 +562,7 @@ pub fn assess_accounts_dir(accounts_dir: &Path) -> Result<CapacityReport> {
     Ok(CapacityReport {
         total_sealed_bytes,
         total_files,
+        physical_files,
         est_payload_bytes,
         est_heap_peak_bytes,
         perp_files_by_shard,
@@ -460,9 +580,10 @@ pub fn render(report: &CapacityReport) -> String {
     let mut out = String::new();
     out.push_str("Path A migration — pre-flight capacity check (REQ-β4.2)\n");
     out.push_str(&format!(
-        "  sealed state: {} files, {:.2} MiB on disk (≈ {:.2} MiB payload, \
+        "  sealed state: {} logical files ({} on disk), {:.2} MiB on disk (≈ {:.2} MiB payload, \
          {:.2} MiB export peak)\n",
         report.total_files,
+        report.physical_files,
         mib(report.total_sealed_bytes),
         mib(report.est_payload_bytes),
         mib(report.est_heap_peak_bytes),
@@ -507,6 +628,7 @@ pub fn render(report: &CapacityReport) -> String {
                 MetaSchema::LegacyB21 => "β21 (232B) → upgrades to β22 (240B): zero-fills bad_debt (no shortfall booked yet)",
                 MetaSchema::LegacyB22 => "β22 (240B) → upgrades to β23 (248B): zero-fills the appended trailing u64",
                 MetaSchema::AlreadyB23 => "β23 (248B) → already current schema (no-op)",
+                MetaSchema::ManifestV1 => "incremental-store manifest v1 (14356B) → meta carrier; PerpMeta and the log ride inline, the export reads them through it",
                 MetaSchema::Unknown => {
                     "UNKNOWN size → NON-migratable — current load HARD-FAILS (STOP)"
                 }
@@ -729,6 +851,7 @@ mod tests {
         assert_eq!(limits::PERP_META_B21_LEN, 232);
         assert_eq!(limits::PERP_META_B22_LEN, 240);
         assert_eq!(limits::PERP_META_B23_LEN, 248);
+        assert_eq!(limits::PERP_MANIFEST_V1_PLAIN_LEN, 14356);
         // Each bump appends whole u64 fields, so the sizes must be strictly increasing and
         // 8-aligned. A new entry that breaks either is a transcription error, not a schema.
         let all = [
@@ -1086,5 +1209,155 @@ mod tests {
         assert!(!buf.ok, "payload should exceed the 16 MiB buffer");
         let heap = r.checks.iter().find(|c| c.axis.contains("heap")).unwrap();
         assert!(!heap.ok, "peak should exceed the 64 MiB heap");
+    }
+
+    // ── the incremental sealed-state store (enclave #275) ────────────────────
+
+    /// The store's manifest seals PerpMeta + the log inline, with a 24-byte AAD
+    /// (`psm_man_aad_t`).
+    const MANIFEST_AAD: u64 = 24;
+
+    /// A store-format shard as an upgraded enclave leaves it: the manifest, every chunk in its
+    /// `.a` slot and, for `with_b` of them, a `.b` slot too; no legacy meta / log / chunk names.
+    fn write_store_shard(d: &Path, shard: u32, chunks: u32, with_b: u32, chunk_bytes: usize) {
+        write_sealed_meta_aad(
+            d,
+            &format!("s{shard}_perp_manifest.sealed"),
+            limits::PERP_MANIFEST_V1_PLAIN_LEN,
+            MANIFEST_AAD,
+        );
+        write_file(d, &format!("s{shard}_perp_vaults_0.a.sealed"), 2000);
+        for i in 0..chunks {
+            write_file(d, &format!("s{shard}_perp_users_{i}.a.sealed"), chunk_bytes);
+            if i < with_b {
+                write_file(d, &format!("s{shard}_perp_users_{i}.b.sealed"), chunk_bytes);
+            }
+        }
+    }
+
+    #[test]
+    fn logical_names_follow_the_enclave_naming() {
+        let one = |n: &str| logical_names(n);
+        assert_eq!(
+            one("s0_perp_users_3.a.sealed"),
+            vec!["s0_perp_users_3.sealed"]
+        );
+        assert_eq!(
+            one("s0_perp_users_3.b.sealed"),
+            vec!["s0_perp_users_3.sealed"]
+        );
+        assert_eq!(
+            one("s12_perp_pending_wd_2.b.sealed"),
+            vec!["s12_perp_pending_wd_2.sealed"]
+        );
+        // the single-record section: slot carries an index, the logical name does not
+        assert_eq!(
+            one("s0_perp_vaults_0.a.sealed"),
+            vec!["s0_perp_vaults.sealed"]
+        );
+        assert_eq!(
+            one("s0_perp_manifest.sealed"),
+            vec!["s0_perp_meta.sealed", "s0_perp_log.sealed"]
+        );
+        // legacy and non-state names are themselves
+        for n in [
+            "s0_perp_users_3.sealed",
+            "s0_perp_meta.sealed",
+            "signer_list.sealed",
+            "0xabc.account",
+            "other.a.sealed",
+            "sx_perp_manifest.sealed",
+        ] {
+            assert_eq!(one(n), vec![n.to_string()], "{n}");
+        }
+    }
+
+    #[test]
+    fn a_store_manifest_is_the_meta_carrier() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = tmp.path();
+        write_file(d, "signer_list.sealed", 2256);
+        write_store_shard(d, 0, 4, 0, 20560);
+        let r = assess_accounts_dir(d).unwrap();
+        assert!(r.ok(), "a store-format shard must pass: {}", render(&r));
+        assert_eq!(r.perp_meta_findings.len(), 1, "{:?}", r.perp_meta_findings);
+        assert_eq!(r.perp_meta_findings[0].file, "s0_perp_manifest.sealed");
+        assert_eq!(r.perp_meta_findings[0].schema, MetaSchema::ManifestV1);
+        assert_eq!(r.perp_meta_findings[0].payload_len, Some(14356));
+        assert!(render(&r).contains("meta carrier"));
+        assert!(!render(&r).contains("fresh / no perp state"));
+    }
+
+    #[test]
+    fn a_manifest_of_another_length_stops() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = tmp.path();
+        write_sealed_meta_aad(
+            d,
+            "s0_perp_manifest.sealed",
+            limits::PERP_MANIFEST_V1_PLAIN_LEN + 56,
+            MANIFEST_AAD,
+        );
+        let r = assess_accounts_dir(d).unwrap();
+        assert_eq!(r.perp_meta_findings[0].schema, MetaSchema::Unknown);
+        assert!(!meta_check(&r).ok, "an unknown manifest must STOP");
+        assert!(!r.ok());
+    }
+
+    #[test]
+    fn a_leftover_legacy_meta_beside_a_manifest_is_not_the_carrier() {
+        // The enclave loads a manifest shard from the manifest only; a legacy meta its S8
+        // cleanup has not yet removed is ignored there, so it is ignored here.
+        let tmp = tempfile::tempdir().unwrap();
+        let d = tmp.path();
+        write_store_shard(d, 0, 2, 0, 20560);
+        write_sealed_meta(d, "s0_perp_meta.sealed", 999);
+        let r = assess_accounts_dir(d).unwrap();
+        assert!(r.ok(), "{}", render(&r));
+        assert_eq!(r.perp_meta_findings.len(), 1);
+        assert_eq!(r.perp_meta_findings[0].schema, MetaSchema::ManifestV1);
+    }
+
+    #[test]
+    fn store_slots_count_as_logical_files_not_physical() {
+        // Production: 204 chunks. Every chunk in both slots is 408 slot files + 1 manifest =
+        // 409 on disk, against a 216 cap. The migration carries 204 chunks + meta + log = 206.
+        let tmp = tempfile::tempdir().unwrap();
+        let d = tmp.path();
+        write_file(d, "signer_list.sealed", 2256);
+        write_store_shard(d, 0, 203, 203, 1000);
+        let r = assess_accounts_dir(d).unwrap();
+        assert_eq!(r.physical_files, 1 + 1 + 1 + 203 * 2);
+        assert_eq!(r.perp_files_by_shard.get(&0), Some(&206));
+        assert_eq!(r.total_files, 207);
+        assert!(r.ok(), "{}", render(&r));
+        let per_shard = r
+            .checks
+            .iter()
+            .find(|c| c.axis.contains("per shard"))
+            .unwrap();
+        assert_eq!(per_shard.usage, 206);
+        // and a real overflow of LOGICAL files still stops
+        write_store_shard(d, 0, 215, 0, 1000);
+        let r = assess_accounts_dir(d).unwrap();
+        assert_eq!(r.perp_files_by_shard.get(&0), Some(&218));
+        assert!(!r.ok());
+    }
+
+    #[test]
+    fn the_payload_is_estimated_from_logical_sizes() {
+        // 100 chunks of 100 000 B sealed, both slots: 20 MB on disk, ~10 MB carried.
+        let tmp = tempfile::tempdir().unwrap();
+        let d = tmp.path();
+        write_store_shard(d, 0, 100, 100, 100_000);
+        let r = assess_accounts_dir(d).unwrap();
+        let manifest = 560 + limits::PERP_MANIFEST_V1_PLAIN_LEN + MANIFEST_AAD;
+        let carriers = 100 * 100_000 + 2000 + manifest;
+        assert_eq!(
+            r.est_payload_bytes,
+            carriers - 102 * limits::SEAL_OVERHEAD_BYTES
+        );
+        assert!(r.total_sealed_bytes > limits::EXPORT_CIPHER_BUF_BYTES);
+        assert!(r.ok(), "{}", render(&r));
     }
 }

@@ -249,7 +249,9 @@ value of `--log-propose-listen`, a unix socket at mode 0600 or a loopback port: 
    perp-dex-orchestrator log-cut-preflight --member <API1> --member <API2> --member <API3>
    ```
    PASS (exit 0) means: all quiesced, no batch builder open, the head batch stored AND certified
-   on each (`stored == final == enclave seq`), no E8/E9 proposal held, and the same
+   on each (`stored == final == enclave seq`), no E8/E9 proposal held, none amnesic (each
+   orchestrator reports `log.amnesic: false` from its own probe of its enclave, at most 15 s old;
+   a missing, unreadable or stale value counts as amnesic), and the same
    (seq, chain hash, view digest) on all 3. Otherwise it names each failed condition (exit 1); fix
    and re-run. Do not start step 6 without a PASS. Also confirm no withdrawal is mid-payout
    (an E5 reserved whose Payment is not yet submitted): the co-sign mesh does not span OLD and NEW.
@@ -266,6 +268,10 @@ value of `--log-propose-listen`, a unix socket at mode 0600 or a loopback port: 
    -175 OLD is amnesic → wait for it to rejoin, re-run the preflight, retry;
    -176 a batch is open → quiesce, wait for it to close, re-run the preflight, retry;
    -177 NEW refused the import (the bound cut is not the carried log) → abort, report it.
+   On an enclave with the incremental sealed-state store, -230..-241 are the store's codes: on the
+   export, OLD's manifest set failed its verified read (do not retry; read OLD's enclave log); on
+   the import, -236 means NEW's accounts dir already holds a store manifest: the import refused
+   and deleted nothing; reset the NEW dir (as the dry-run reset does) and run the ceremony again.
 7. **Boot and promote** each node (§3 step 5a dry run, then §5). The promotion restarts the
    orchestrator, which comes up NOT quiesced (the quiesce is never persisted). To hold a node
    until every member is promoted, start its orchestrator with `--log-start-quiesced` and resume it
@@ -276,10 +282,12 @@ value of `--log-propose-listen`, a unix socket at mode 0600 or a loopback port: 
    2-of-3 (`final_seq` advances); C1 agrees (`view_agreed_seq` advances, no `view_hold`).
 9. **Enable kind 5:** restart each orchestrator with `--log-wd-kind5` once ALL 3 run the NEW
    (R-f-capable) enclave. Never before: an OLD member cannot apply a batch carrying kind 5. Kind 5
-   is used only with the flag AND this node's enclave reporting `capabilities.wd_settle_kind5:
-   true` in `/version` (re-read every minute; a missing key is false), so a flag set early stays
-   inert on an OLD enclave, but it cannot see the OTHER members' enclaves: turning it on is the
-   operator's statement that all 3 are NEW.
+   is offered only with the flag AND this node's enclave reporting `capabilities.wd_settle_kind5:
+   true` in `/version` (re-read every 10 s; a missing key is false) AND every other member having
+   reported the same of its own enclave within the last 30 s (each orchestrator gossips its claim
+   to the members every 10 s). An unknown, incapable or stale member, or a member whose
+   orchestrator predates the claim, keeps kind 5 off. A flag set early therefore stays inert until
+   all 3 are NEW.
 10. **Resume:** `perp-dex-orchestrator log-resume --admin <SOCK>` on any node still quiesced, then
     confirm `log.quiesced == false` on all 3.
 

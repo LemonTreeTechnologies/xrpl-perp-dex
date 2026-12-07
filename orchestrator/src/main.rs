@@ -18,6 +18,7 @@ mod deposit_spv; // #131 P3 — assemble SPV deposit proofs for the enclave
 mod dkg_coordinate;
 mod election;
 mod enclave_ready;
+mod enclave_store_codes; // the enclave's incremental sealed-state store codes (-230..-241)
 mod http_helpers;
 mod leader_gate; // O-H3 — validator leader-gate provenance decision (extracted + unit-tested)
 mod log_allowlist; // upgrade tooling: the E9 allowlist proposal (build the descriptor fields; propose with the offline signature)
@@ -3327,7 +3328,7 @@ async fn main() -> Result<()> {
                                     if changed || std::mem::take(&mut first) {
                                         let on = log_withdraw::kind5_enabled(flag, cap);
                                         if on {
-                                            info!("replicated log: kind 5 (R-f) in use: the flag is on and the enclave reports wd_settle_kind5");
+                                            info!("replicated log: the flag is on and this enclave reports wd_settle_kind5; kind 5 (R-f) is offered once every member reports it too");
                                         } else if flag {
                                             warn!("replicated log: --log-wd-kind5 is on but this enclave does not report capabilities.wd_settle_kind5; kind 5 stays off");
                                         } else {
@@ -3336,15 +3337,20 @@ async fn main() -> Result<()> {
                                     }
                                 }
                                 Err(e) => warn!(
-                                    "replicated log: cannot read the enclave's kind-5 capability (kind 5 keeps its last state): {e}"
+                                    "replicated log: cannot read the enclave's kind-5 capability (its last read ages out after {}s, then kind 5 is off): {e}",
+                                    log_withdraw::CAPS_MAX_AGE.as_secs()
                                 ),
                             }
-                            tokio::time::sleep(Duration::from_secs(60)).await;
+                            tokio::time::sleep(log_withdraw::CAPS_EVERY).await;
                         }
                     });
                 }
                 let same_platform = cli.log_xfer_same_platform;
                 let peers = log_node::other_members(&members, &p2p_node.peer_id);
+                // kind 5 also waits for every other member's capability claim (log gossip)
+                if let Ok(mut p) = settle_pool.lock() {
+                    p.set_members(peers.clone());
+                }
                 let follower = log_follower::Follower::new(
                     log_follower::FollowerCfg::default(),
                     log_node::other_members(&members, &p2p_node.peer_id),

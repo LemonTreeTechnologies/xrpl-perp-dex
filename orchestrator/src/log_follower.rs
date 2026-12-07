@@ -634,7 +634,8 @@ impl Follower {
             Parsed::View(_)
             | Parsed::Election(_)
             | Parsed::ShareRequest(_)
-            | Parsed::Propose { .. } => {}
+            | Parsed::Propose { .. }
+            | Parsed::Caps { .. } => {}
             Parsed::Applied(s) => {
                 if self.in_window(s.seq) {
                     return Some(UncheckedShare {

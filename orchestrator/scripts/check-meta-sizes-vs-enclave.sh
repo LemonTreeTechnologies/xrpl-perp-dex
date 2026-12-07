@@ -67,6 +67,22 @@ check "β21" "PerpMetaLegacyB21" "PERP_META_B21_LEN"
 check "β22" "PerpMetaLegacyB22" "PERP_META_B22_LEN"
 check "β23" "PerpMeta"    "PERP_META_B23_LEN"
 
+# The incremental sealed-state store: s<shard>_perp_manifest.sealed carries PerpMeta inline and
+# is the meta carrier once the legacy meta is gone. Its plaintext length is frozen by a
+# static_assert on PERP_MANIFEST_V1_PLAIN_LEN in perp_state_sections.h. A build before the store
+# has no such header: that is a MISSING (fail), so the gate is run against the target enclave.
+SECTIONS_HDR="$ENCLAVE_REPO/EthSignerEnclave/Enclave/perp_state_sections.h"
+checked=$((checked + 1))
+man_e="$( [ -f "$SECTIONS_HDR" ] && grep -oP "static_assert\(PERP_MANIFEST_V1_PLAIN_LEN == \K[0-9]+" "$SECTIONS_HDR" | head -1 || true)"
+man_o="$(orch_size "PERP_MANIFEST_V1_PLAIN_LEN")"
+if [ -z "$man_e" ] || [ -z "$man_o" ]; then
+  echo "  MISSING manifest v1: enclave(PERP_MANIFEST_V1_PLAIN_LEN)='$man_e' orch='$man_o'"; fail=1
+elif [ "$man_e" != "$man_o" ]; then
+  echo "  DRIFT   manifest v1: enclave(PERP_MANIFEST_V1_PLAIN_LEN)=$man_e  !=  orch=$man_o"; fail=1
+else
+  echo "  OK  manifest v1: $man_e"
+fi
+
 
 # ── The CAPACITY limits, same reasoning one axis over ────────────────────────
 #

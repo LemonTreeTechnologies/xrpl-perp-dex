@@ -52,6 +52,10 @@ pub enum ClockOutcome {
     BadBundle,
     /// `-90`: close_time went backwards. A healthy XRPL never produces this.
     TimeWentBackwards,
+    /// `-230..-241`: the advance was checked but its save failed in the enclave's sealed-state
+    /// store (`perp_state_manifest.h`); the clock did not move. The log names the code and the
+    /// next step ([`crate::enclave_store_codes`]).
+    StoreSave,
     /// Anything else, including transport failure.
     Other,
 }
@@ -67,6 +71,7 @@ pub fn classify_clock_rc(rc: i64) -> ClockOutcome {
         -74..=-72 => ClockOutcome::BadBundle,
         -90 => ClockOutcome::TimeWentBackwards,
         rc if spv_cause(rc).is_some() => ClockOutcome::BadBundle,
+        rc if crate::enclave_store_codes::lookup(rc).is_some() => ClockOutcome::StoreSave,
         _ => ClockOutcome::Other,
     }
 }
@@ -741,14 +746,18 @@ pub async fn run_attested_clock(
                         outcome = ?other,
                         // Empty for an enclave old enough to still flatten to -72/-74.
                         // Saying so beats printing "unknown", which reads like a defect.
-                        cause = spv_cause(rc).unwrap_or(if rc == i64::MIN {
+                        cause = spv_cause(rc)
+                            .map(str::to_string)
+                            .or_else(|| crate::enclave_store_codes::hint(rc))
+                            .unwrap_or_else(|| if rc == i64::MIN {
                             // NOT the enclave's silence. i64::MIN means we could not find an
                             // rc in the failure at all, which means the call did not reach a
                             // refusal — the detail field below is the only evidence.
                             "(no rc in the failure — this is not an enclave refusal; read detail)"
                         } else {
                             "(this enclave does not report a cause)"
-                        }),
+                        }
+                        .to_string()),
                         detail = %detail,
                         "attested clock refused"
                     );
@@ -1088,6 +1097,16 @@ mod tests {
                 "ledger_data {bad:?} must not produce a header"
             );
         }
+    }
+
+    /// A clock advance whose save failed in the sealed-state store is named as such, not `Other`.
+    #[test]
+    fn a_store_save_failure_is_classified() {
+        for c in -241..=-230 {
+            assert_eq!(classify_clock_rc(c), ClockOutcome::StoreSave, "{c}");
+        }
+        assert_eq!(classify_clock_rc(-242), ClockOutcome::Other);
+        assert_eq!(classify_clock_rc(-229), ClockOutcome::Other);
     }
 
     #[test]
