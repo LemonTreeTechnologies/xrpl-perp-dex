@@ -12,6 +12,7 @@
 
 use crate::commitment;
 use crate::perp_client::PerpClient;
+use crate::reserves_snapshot;
 use anyhow::{anyhow, Context, Result};
 use serde_json::Value;
 
@@ -29,6 +30,9 @@ pub struct ReservesFigures {
     pub custody_rlusd: i64,
     pub custody_xrp: i64,
     pub epoch: u64,
+    /// The full v3 snapshot behind the published `snapshotHash` — every field needed to
+    /// recompute both the hash and the reserves check. `None` only in tests of the gap figures.
+    pub snapshot: Option<crate::reserves_snapshot::SnapshotV3>,
 }
 
 /// Shared handle: the publisher writes it once per interval, the API reads it.
@@ -126,6 +130,34 @@ pub async fn run_reserves_commit_once(
         // chain — this layer only says which call refused.
         .context("enclave reserves_commit refused")?;
 
+    // Recompute before relaying: the snapshot hash from the returned fields (and the
+    // excluded-sender set this process sent), and the reserves check from those fields alone.
+    // A response that is not v3, does not hash to the returned snapshot_hash, or whose own
+    // figures do not pass the check is not submitted.
+    let excluded_hash = reserves_snapshot::excluded_senders_hash_hex(excluded_account_ids)
+        .context("hash the declared excluded-sender set")?;
+    let snap = reserves_snapshot::SnapshotV3::from_enclave_response(&resp, epoch, excluded_hash)
+        .context("read the v3 reserves snapshot")?;
+    let snapshot = hex32(&resp, "snapshot_hash")?;
+    if snap.hash() != snapshot {
+        return Err(anyhow!(
+            "reserves snapshot_hash does not match the v3 recomputation from the returned fields"
+        ));
+    }
+    if !snap.check_passes() {
+        return Err(anyhow!(
+            "reserves check does not pass on the returned v3 fields; not submitting"
+        ));
+    }
+    tracing::info!(
+        xrp_surplus = snap.xrp_surplus,
+        price = snap.price,
+        price_seq = snap.price_seq,
+        haircut = snap.haircut,
+        surplus_value = snap.surplus_value,
+        "reserves-commit cross-asset figures (FP8)"
+    );
+
     // The figures the enclave actually committed. Logged because the SPV backing gate
     // (AC-BASE-2″) replaces custody with an SPV-PROVEN balance ONE-SHOT and irreversibly:
     // deciding whether proven custody will still cover liabilities has to be a READ of the
@@ -186,11 +218,11 @@ pub async fn run_reserves_commit_once(
                 .and_then(|v| v.as_i64())
                 .unwrap_or(0),
             epoch,
+            snapshot: Some(snap),
         });
     }
 
     let root = hex32(&resp, "root")?;
-    let snapshot = hex32(&resp, "snapshot_hash")?;
     let sig = resp
         .get("signature")
         .ok_or_else(|| anyhow!("response has no `signature`"))?;

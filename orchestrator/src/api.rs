@@ -582,7 +582,11 @@ async fn attestation_commitment(State(state): State<Arc<AppState>>) -> impl Into
                 "custody_xrp_fp8": f.custody_xrp,
                 "custody_minus_liabilities_rlusd_fp8": rlusd_gap,
                 "custody_minus_liabilities_xrp_fp8": xrp_gap,
-                "note": "FP8 (1e8 = 1 unit). custody_minus_liabilities is the ceiling on any operational reconciliation of pre-baseline deposits; null means the figure did not fit and nothing honest can be stated."
+                "note": "FP8 (1e8 = 1 unit). custody_minus_liabilities is the ceiling on any operational reconciliation of pre-baseline deposits; null means the figure did not fit and nothing honest can be stated.",
+                // Every field behind the on-chain snapshotHash (v3), so the hash and the
+                // reserves check can be recomputed from this object alone.
+                "snapshot": f.snapshot.map(|s| s.to_json()),
+                "snapshot_check": "custody_xrp >= xrp_liabilities AND custody_rlusd + surplus_value >= rlusd_liabilities, surplus_value = floor(floor(xrp_surplus * price / 1e8) * haircut / 1e8), xrp_surplus = custody_xrp - xrp_liabilities; price = the replicated log price at price_seq (0 = none, surplus counted 0); snapshot_hash = keccak256(\"PERP-RESERVES-SNAP-v3\" || epoch u64 || rlusd_liabilities i64 || xrp_liabilities i64 || custody_rlusd i64 || custody_xrp i64 || leaf_count u32 || excluded_senders_hash 32 || xrp_surplus i64 || price i64 || price_seq u64 || haircut i64 || surplus_value i64), all big-endian"
             })
         });
 
@@ -613,7 +617,8 @@ async fn attestation_commitment(State(state): State<Arc<AppState>>) -> impl Into
             "1": "Read latestReserves() on the ReservesRegistry (Base-Sepolia)",
             "2": "Verify your account's inclusion via the Q-22 merkle proof against latestRoot",
             "3": "Use /v1/attestation/quote to verify enclave identity (DCAP)",
-            "4": "Check the escrow balance on XRPL yourself — the custody figure is the balance the enclave proved against a validator-attested ledger, not a number we assert"
+            "4": "Check the escrow balance on XRPL yourself — the custody figure is the balance the enclave proved against a validator-attested ledger, not a number we assert",
+            "5": "Recompute snapshot_hash from last_published_figures.snapshot (layout in snapshot_check) and compare it with latestReserves().snapshotHash; then recompute the reserves check from the same fields"
         },
         /* Q-BND-3: the gap, in numbers.
          *
@@ -1745,6 +1750,7 @@ mod attestation_gap_tests {
             custody_rlusd: 0,
             custody_xrp: 10_195_197_600,
             epoch: 7,
+            snapshot: None,
         };
         assert_eq!(gap(&f), (Some(0), Some(195_197_600)));
     }
@@ -1759,6 +1765,7 @@ mod attestation_gap_tests {
             custody_rlusd: 200,
             custody_xrp: 0,
             epoch: 1,
+            snapshot: None,
         };
         assert_eq!(gap(&f).0, Some(-300));
     }
@@ -1773,6 +1780,7 @@ mod attestation_gap_tests {
             custody_rlusd: 1,
             custody_xrp: 0,
             epoch: 1,
+            snapshot: None,
         };
         assert_eq!(gap(&f).0, None);
     }

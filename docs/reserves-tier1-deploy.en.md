@@ -17,7 +17,7 @@
 > for deployment reasons; the name is not the claim.
 >
 > **Operator-capital exclusion is DECLARED, not proven (reserves-input attestation).**
-> The v2 `snapshot` commits a canonical hash of the operator-DECLARED operator-capital
+> The `snapshot` (v2 and later) commits a canonical hash of the operator-DECLARED operator-capital
 > excluded-senders (whose escrow payments count as custody, not liabilities). This is
 > **tamper-EVIDENT** — the exclusion is committed on-chain, unchangeable-after-the-fact
 > and attributable, so a wrongly-excluded user deposit or a silently-changed exclusion
@@ -39,11 +39,34 @@
 ## What it does
 The **sequencer's enclave** — the sole holder of authoritative perp state —
 computes the exhaustive per-asset liabilities merkle root over its sealed state,
-refuses if `custody < liabilities` (per asset), and signs the Gnosis-Safe
+refuses unless the reserves check passes (below), and signs the Gnosis-Safe
 EIP-712 `SafeTxHash` for `ReservesRegistry.publishReserves(epoch, root,
 snapshotHash)` **inside the enclave**. The orchestrator only relays that owner
 signature to the Safe and pays gas — it never computes or forges the root
 (AC-R2-1).
+
+## Reserves check and snapshot v3
+The publish check has two conditions, both required (FP8, 1e8 = 1 unit):
+
+1. **XRP side, on its own:** `custody_xrp >= xrp_liabilities`.
+2. **USD side, which may use only the XRP above that:**
+   `custody_rlusd + surplus_value >= rlusd_liabilities`, where
+   `xrp_surplus = custody_xrp - xrp_liabilities` and
+   `surplus_value = floor(floor(xrp_surplus * price / 1e8) * haircut / 1e8)`.
+
+`price` is the replicated log price of the batch that produced the current state (`price_seq`
+is that batch's sequence number); when no such price is available it is 0 and the surplus
+counts as 0. `haircut` is the enclave's XRP collateral haircut (0.90). Both divisions round
+down.
+
+`snapshotHash` (v3) is `keccak256` over, big-endian:
+`"PERP-RESERVES-SNAP-v3" || epoch u64 || rlusd_liabilities i64 || xrp_liabilities i64 ||
+custody_rlusd i64 || custody_xrp i64 || leaf_count u32 || excluded_senders_hash (32) ||
+xrp_surplus i64 || price i64 || price_seq u64 || haircut i64 || surplus_value i64` (137 bytes).
+The version is the domain prefix, so a v2 hash never matches a v3 recomputation. The
+orchestrator recomputes the hash and the check from the enclave's returned fields before it
+relays (`orchestrator/src/reserves_snapshot.rs`), and the public attestation endpoint
+publishes every field under `last_published_figures.snapshot`.
 
 ## Prerequisites
 - **Sequencer pool EVM address** — the Safe owner. It is `local_signer.address`
@@ -147,7 +170,8 @@ published root* — and a 1-of-1 publisher means one compromised or buggy enclav
 **false** root. That is the real Tier-1/Tier-2 line here and it has nothing to do with custody.
 
 **The proof does not yet say which.** `perp_reserves_snapshot_hash` commits the epoch, the
-liabilities, the custody figures, the leaf count and the excluded-senders hash — **not the
+liabilities, the custody figures, the leaf count, the excluded-senders hash and the reserves
+check inputs — **not the
 owner set and not the threshold** — and the registry read returns `{epoch, root}`. A consumer
 cannot tell a 1-of-1 publisher from a 2-of-3 one by reading the proof.
 
