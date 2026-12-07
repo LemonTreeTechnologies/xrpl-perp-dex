@@ -1513,14 +1513,16 @@ async fn produce_tick(
     for (e, b) in gov {
         leads.push((LeadKind::Gov(e[0], b.clone()), e, b));
     }
-    let n = if has_e8 {
-        0
+    // E3 bindings in the queue take the side-blob slots the lead entries left
+    let reqs = if has_e8 {
+        Vec::new()
     } else {
-        ps.backlog
-            .len()
-            .min(crate::log_producer::MAX_REQS_PER_BATCH)
+        crate::log_producer::take_for_batch(
+            &mut ps.backlog,
+            crate::log_producer::MAX_REQS_PER_BATCH,
+            MAX_SIDE_BLOBS.saturating_sub(leads.len()),
+        )
     };
-    let reqs: Vec<_> = ps.backlog.drain(..n).collect();
     let input = BatchIn {
         term: lead.term,
         market_id: pp.market_id,

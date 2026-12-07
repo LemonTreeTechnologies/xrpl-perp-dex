@@ -150,6 +150,40 @@ pub enum Req {
     /// `order_id` is ignored: the producer assigns it (D5).
     Place(Place),
     Cancel(Cancel),
+    /// E3: a user's signed deposit binding: the DEPOSIT_BINDING entry and its side blob. Answered
+    /// `Committed` with `order_id` 0.
+    Bind { entry: Vec<u8>, blob: Vec<u8> },
+}
+
+impl Req {
+    /// Whether the request carries a side blob (it takes one of the record's PERP_LOG_MAX_BLOBS slots).
+    pub fn has_blob(&self) -> bool {
+        matches!(self, Req::Bind { .. })
+    }
+}
+
+/// The requests for the next batch: at most `max_reqs`, in arrival order, stopping before the first one
+/// whose side blob would not fit the `blob_room` slots the lead entries left (it waits for the next batch).
+pub fn take_for_batch(
+    backlog: &mut std::collections::VecDeque<Pending>,
+    max_reqs: usize,
+    blob_room: usize,
+) -> Vec<Pending> {
+    let mut n = 0;
+    let mut blobs = 0;
+    for p in backlog.iter() {
+        if n == max_reqs {
+            break;
+        }
+        if p.req.has_blob() {
+            if blobs == blob_room {
+                break;
+            }
+            blobs += 1;
+        }
+        n += 1;
+    }
+    backlog.drain(..n).collect()
 }
 
 /// The answer to one request, sent only after the batch is durable.
@@ -470,14 +504,32 @@ pub async fn produce(
             },
         }
     }
-    let side_blobs = match crate::log_entry::frame_side_blobs(&lead_blobs) {
-        Ok(b) => b,
-        Err(e) => return wedge(format!("side blobs: {e:#}"), run, replies, reqs),
-    };
-
     let mut it = reqs.into_iter();
     while let Some(p) = it.next() {
         match p.req {
+            Req::Bind { entry, blob } => {
+                let r = match enc.add(&entry, &blob).await {
+                    Ok(()) => {
+                        lead_blobs.push(blob);
+                        Ok(0)
+                    }
+                    Err(e) => match code_of(&e) {
+                        Some(c) => Err(Reply::Refused(c)),
+                        // unknown: it may be in the batch, and then its blob must be in the record
+                        None => {
+                            let rest: Vec<Pending> = it.collect();
+                            replies.push((p.reply, Err(Reply::Failed(format!("{e}")))));
+                            return wedge(
+                                format!("a binding's outcome is unknown ({e})"),
+                                run,
+                                replies,
+                                rest,
+                            );
+                        }
+                    },
+                };
+                replies.push((p.reply, r));
+            }
             Req::Cancel(c) => {
                 let r = match add_cancel(enc, &c).await {
                     Ok(()) => {
@@ -578,6 +630,12 @@ pub async fn produce(
             }
         }
     }
+
+    // the record's side blobs: those of the lead entries and the bindings the enclave accepted
+    let side_blobs = match crate::log_entry::frame_side_blobs(&lead_blobs) {
+        Ok(b) => b,
+        Err(e) => return wedge(format!("side blobs: {e:#}"), run, replies, vec![]),
+    };
 
     // P5: commit; WITHHELD / UNFUNDED at the taker's end leaves the batch open: re-sync, match the
     // taker again, commit again — once.
@@ -688,6 +746,8 @@ mod tests {
         seq: u64,
         accepted: Vec<String>,
         clock: u64,
+        /// E3: every DEPOSIT_BINDING add is refused with this code
+        bind_refusal: Option<i64>,
     }
 
     struct Fake(Mutex<St>);
@@ -778,11 +838,18 @@ mod tests {
             s.open = true;
             Ok(())
         }
-        async fn add(&self, e: &[u8], _blob: &[u8]) -> Result<(), LogError> {
+        async fn add(&self, e: &[u8], blob: &[u8]) -> Result<(), LogError> {
             let mut s = self.0.lock().unwrap();
             assert!(s.open);
             let b = &e[5..];
             match e[0] {
+                crate::log_entry::TYPE_DEPOSIT_BINDING => {
+                    assert_eq!(&e[37..69], &sha(blob), "the entry names its blob");
+                    if let Some(c) = s.bind_refusal {
+                        return Err(err(c));
+                    }
+                    s.accepted.push(format!("BIND {}", blob.len()));
+                }
                 crate::log_entry::TYPE_PLACE => {
                     let id = be64(b, 0);
                     let user = uid(b, 8);
@@ -1328,6 +1395,76 @@ mod tests {
                 other => panic!("{other:?}"),
             }
         }
+    }
+
+    fn sha(b: &[u8]) -> [u8; 32] {
+        use sha2::Digest;
+        sha2::Sha256::digest(b).into()
+    }
+
+    fn bind(n: usize) -> Req {
+        let blob = vec![0xB0; n];
+        Req::Bind {
+            entry: crate::log_entry::encode_binding(&[7; 32], &blob),
+            blob,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_binding_rides_the_batch_and_its_blob_the_record() {
+        let f = fake(vec![]);
+        let (end, _) = run(
+            &f,
+            vec![bind(3), Req::Place(place("t", 1, 100 * FP, FP, 1)), bind(4)],
+        )
+        .await;
+        let (replies, _) = committed(&end);
+        assert_eq!(replies[0].1, Ok(0), "a binding is answered committed");
+        assert_eq!(replies[2].1, Ok(0));
+        assert_eq!(accepted(&f), vec!["BIND 3", "PLACE 1", "BIND 4"]);
+        let BatchEnd::Committed { side_blobs, .. } = &end else {
+            unreachable!()
+        };
+        assert_eq!(
+            *side_blobs,
+            crate::log_entry::frame_side_blobs(&[vec![0xB0; 3], vec![0xB0; 4]]).unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_refused_binding_is_answered_with_its_code_and_leaves_no_blob() {
+        let f = fake(vec![]);
+        f.0.lock().unwrap().bind_refusal = Some(-312);
+        let (end, _) = run(&f, vec![bind(3)]).await;
+        let (replies, _) = committed(&end);
+        assert_eq!(replies[0].1, Err(Reply::Refused(-312)));
+        let BatchEnd::Committed { side_blobs, .. } = &end else {
+            unreachable!()
+        };
+        assert!(side_blobs.is_empty());
+    }
+
+    #[test]
+    fn bindings_take_only_the_blob_slots_left() {
+        let mut q = std::collections::VecDeque::new();
+        let mut push = |r: Req| {
+            let (tx, _rx) = oneshot::channel();
+            q.push_back(Pending { req: r, reply: tx });
+        };
+        push(Req::Place(place("a", 1, FP, FP, 1)));
+        push(bind(1));
+        push(Req::Place(place("b", 1, FP, FP, 1)));
+        push(bind(2));
+        push(Req::Place(place("c", 1, FP, FP, 1)));
+        let got = take_for_batch(&mut q, 256, 1);
+        assert_eq!(got.len(), 3, "stops before the second binding");
+        assert_eq!(q.len(), 2, "the rest waits, in order");
+        assert!(q[0].req.has_blob());
+        let got = take_for_batch(&mut q, 256, 0);
+        assert!(got.is_empty() && q.len() == 2, "no room: a binding at the head waits");
+        let got = take_for_batch(&mut q, 1, 16);
+        assert_eq!(got.len(), 1, "the request cap");
+        assert!(!q[0].req.has_blob());
     }
 
     #[tokio::test]

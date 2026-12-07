@@ -136,6 +136,7 @@ pub async fn log_mode_gate(
     if !is_trading_path(&path) {
         return next.run(request).await;
     }
+    let headers = request.headers().clone();
     let body = match axum::body::to_bytes(request.into_body(), 64 * 1024).await {
         Ok(b) => b,
         Err(_) => return bad("unreadable body"),
@@ -143,6 +144,12 @@ pub async fn log_mode_gate(
     if method == Method::POST && path == "/v1/orders" {
         return match parse_place(&body, (api.wall_ripple_secs)()) {
             Ok(p) => submit(api, Req::Place(p)).await,
+            Err(m) => bad(m),
+        };
+    }
+    if method == Method::POST && path == "/v1/deposit-binding" {
+        return match parse_binding(&headers, &body) {
+            Ok((entry, blob)) => submit(api, Req::Bind { entry, blob }).await,
             Err(m) => bad(m),
         };
     }
@@ -164,6 +171,7 @@ pub async fn log_mode_gate(
 }
 
 async fn submit(api: &LogApi, req: Req) -> Response {
+    let binding = matches!(req, Req::Bind { .. });
     let not_leader = || {
         answer(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -182,6 +190,20 @@ async fn submit(api: &LogApi, req: Req) -> Response {
         );
     }
     match tokio::time::timeout(api.reply_timeout, rx).await {
+        Ok(Ok(Reply::Committed {
+            seq,
+            term,
+            chain_hash,
+            ..
+        })) if binding => answer(
+            StatusCode::OK,
+            json!({
+                "status": "committed",
+                "seq": seq,
+                "term": term,
+                "chain_hash": hex::encode(chain_hash),
+            }),
+        ),
         Ok(Ok(Reply::Committed {
             order_id,
             seq,
@@ -558,6 +580,70 @@ fn parse_cancel(body: &[u8], order_id: u64) -> Result<Cancel, String> {
     })
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BindingBody {
+    sender_addr: String,
+    dest_tag: u32,
+    probe_tx_hash: String,
+    /// optional, as on the legacy route; when given it must be the signer's own address
+    #[serde(default)]
+    user_id: Option<String>,
+}
+
+/// E3: the same request the legacy `/v1/deposit-binding` route takes — the JSON body and the
+/// `X-XRPL-Signature` / `X-XRPL-PublicKey` headers — framed exactly as the legacy route hands it to the
+/// enclave: signed_body = the raw body, the binder = the signing key's address. Shape only: the enclave
+/// verifies the signature (SHA-256 of the body), the binder, the probe and everything stateful at apply.
+fn parse_binding(
+    headers: &axum::http::HeaderMap,
+    body: &[u8],
+) -> Result<(Vec<u8>, Vec<u8>), String> {
+    let hdr = |k: &str| {
+        headers
+            .get(k)
+            .and_then(|v| v.to_str().ok())
+            .ok_or_else(|| format!("{k}: header required"))
+    };
+    let pk = hex::decode(hdr("x-xrpl-publickey")?)
+        .map_err(|_| "x-xrpl-publickey: hex required".to_string())?;
+    let signer_pubkey: [u8; 33] = pk
+        .try_into()
+        .map_err(|_| "x-xrpl-publickey: a 33-byte compressed secp256k1 key is required".to_string())?;
+    if !matches!(signer_pubkey[0], 0x02 | 0x03) {
+        return Err("x-xrpl-publickey: the enclave verifies a binding under secp256k1 only".into());
+    }
+    let signature = hex::decode(hdr("x-xrpl-signature")?)
+        .map_err(|_| "x-xrpl-signature: hex required".to_string())?;
+    if signature.len() != crate::log_entry::BIND_SIG_LEN {
+        return Err(format!(
+            "x-xrpl-signature: the enclave's binding field is exactly {} bytes, got {}",
+            crate::log_entry::BIND_SIG_LEN,
+            signature.len()
+        ));
+    }
+    let b: BindingBody = serde_json::from_slice(body).map_err(|e| format!("body: {e}"))?;
+    let probe = hex::decode(&b.probe_tx_hash)
+        .ok()
+        .and_then(|v| <[u8; 32]>::try_from(v).ok())
+        .ok_or_else(|| "probe_tx_hash: 64 hex chars required".to_string())?;
+    let user_id = crate::membership_projection::account_id_to_r_address(&crate::auth::pubkey_to_account_id(&signer_pubkey));
+    if b.user_id.as_ref().is_some_and(|u| *u != user_id) {
+        return Err("user_id: must be the signing key's own address".into());
+    }
+    let req = crate::log_entry::Binding {
+        probe_tx_hash: probe,
+        signed_body: body.to_vec(),
+        signature,
+        signer_pubkey,
+        user_id,
+        sender_addr: user(&b.sender_addr)?,
+        dest_tag: b.dest_tag,
+    };
+    let blob = crate::log_entry::binding_blob(&req).map_err(|e| format!("{e:#}"))?;
+    Ok((crate::log_entry::encode_binding(&probe, &blob), blob))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -650,6 +736,98 @@ mod tests {
         let b = resp.text().await.unwrap();
         srv.abort();
         (st, b)
+    }
+
+    fn bind_headers(pk: &[u8; 33], sig: &[u8]) -> axum::http::HeaderMap {
+        let mut h = axum::http::HeaderMap::new();
+        h.insert("x-xrpl-publickey", hex::encode(pk).parse().unwrap());
+        h.insert("x-xrpl-signature", hex::encode(sig).parse().unwrap());
+        h
+    }
+
+    const BIND_BODY: &str = r#"{"sender_addr":"rSender","dest_tag":42,"probe_tx_hash":"0101010101010101010101010101010101010101010101010101010101010101"}"#;
+
+    #[test]
+    fn a_binding_request_becomes_the_e3_entry_and_blob_the_legacy_route_would_send() {
+        let mut pk = [0x11u8; 33];
+        pk[0] = 0x02;
+        let (entry, blob) =
+            parse_binding(&bind_headers(&pk, &[0x22; 64]), BIND_BODY.as_bytes()).unwrap();
+        // the binder is the signing key's address (derived independently: auth's test helper)
+        let user = crate::auth::pubkey_to_xrpl_address(&pk);
+        let want = crate::log_entry::binding_blob(&crate::log_entry::Binding {
+            probe_tx_hash: [1; 32],
+            signed_body: BIND_BODY.as_bytes().to_vec(),
+            signature: vec![0x22; 64],
+            signer_pubkey: pk,
+            user_id: user.clone(),
+            sender_addr: "rSender".into(),
+            dest_tag: 42,
+        })
+        .unwrap();
+        assert_eq!(blob, want, "signed_body is the raw request body");
+        assert_eq!(entry, crate::log_entry::encode_binding(&[1; 32], &blob));
+        // a user_id in the body must be the signer's
+        let other = BIND_BODY.replacen('{', r#"{"user_id":"rSomeoneElse","#, 1);
+        assert!(parse_binding(&bind_headers(&pk, &[0x22; 64]), other.as_bytes()).is_err());
+        let same = BIND_BODY.replacen('{', &format!(r#"{{"user_id":"{user}","#), 1);
+        assert!(parse_binding(&bind_headers(&pk, &[0x22; 64]), same.as_bytes()).is_ok());
+    }
+
+    #[test]
+    fn a_binding_the_enclave_cannot_read_is_refused_here() {
+        let mut pk = [0x11u8; 33];
+        pk[0] = 0x02;
+        let b = BIND_BODY.as_bytes();
+        assert!(
+            parse_binding(&bind_headers(&pk, &[0x30; 71]), b).is_err(),
+            "a 71-byte DER does not fit the enclave's 64-byte field"
+        );
+        let mut ed = pk;
+        ed[0] = 0xED;
+        assert!(
+            parse_binding(&bind_headers(&ed, &[0x22; 64]), b).is_err(),
+            "ed25519"
+        );
+        assert!(
+            parse_binding(&axum::http::HeaderMap::new(), b).is_err(),
+            "no headers"
+        );
+        let short = BIND_BODY.replacen("0101", "01", 1);
+        assert!(parse_binding(&bind_headers(&pk, &[0x22; 64]), short.as_bytes()).is_err());
+    }
+
+    #[tokio::test]
+    async fn in_log_mode_a_binding_goes_to_the_producer() {
+        let (r, seen) = app(
+            true,
+            true,
+            Some(Reply::Committed {
+                order_id: 0,
+                seq: 4,
+                term: 2,
+                chain_hash: [0xcd; 32],
+            }),
+        );
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let a = l.local_addr().unwrap();
+        let srv = tokio::spawn(async move { axum::serve(l, r).await.unwrap() });
+        let mut pk = [0x11u8; 33];
+        pk[0] = 0x03;
+        let resp = reqwest::Client::new()
+            .post(format!("http://{a}/v1/deposit-binding"))
+            .header("x-xrpl-publickey", hex::encode(pk))
+            .header("x-xrpl-signature", "22".repeat(64))
+            .body(BIND_BODY)
+            .send()
+            .await
+            .unwrap();
+        let st = resp.status().as_u16();
+        let b = resp.text().await.unwrap();
+        srv.abort();
+        assert_eq!(st, 200, "{b}");
+        assert!(b.contains("\"seq\":4") && !b.contains("order_id"), "{b}");
+        assert_eq!(*seen.lock().unwrap(), vec!["Bind {".to_string()]);
     }
 
     #[tokio::test]
