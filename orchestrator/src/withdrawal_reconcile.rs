@@ -1613,6 +1613,24 @@ mod tests {
         .await;
         assert_eq!(t, TriggerOutcome::Waiting, "one in flight");
         assert_eq!(n.load(std::sync::atomic::Ordering::SeqCst), 1);
+        // still in flight past the rate limit (no answer yet): still not a second one
+        let past = now + crate::log_withdraw::TRIGGER_EVERY;
+        let t = hw_trigger(
+            &pool,
+            101,
+            101,
+            &[],
+            fetch_counting(&n, 2001),
+            &Wm(1500),
+            past,
+        )
+        .await;
+        assert_eq!(
+            t,
+            TriggerOutcome::Waiting,
+            "dedupe, not only the rate limit"
+        );
+        assert_eq!(n.load(std::sync::atomic::Ordering::SeqCst), 1);
         // the enclave moved the high-water (an hw-only settle is OK): carried, the trigger is free
         let v = pool
             .lock()
