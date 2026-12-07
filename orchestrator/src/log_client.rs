@@ -532,6 +532,31 @@ impl LogClient {
         })
     }
 
+    /// E2: the log's trust section (`GET /v1/perp/log/trust`). `None` before log genesis (unseeded).
+    pub async fn trust(&self) -> Result<Option<crate::unl_e2::Section>, LogError> {
+        let v = self.get("/perp/log/trust").await?;
+        Self::shape(v, |v| {
+            let seeded = v
+                .get("seeded")
+                .and_then(Value::as_bool)
+                .context("missing seeded")?;
+            if !seeded {
+                return Ok(None);
+            }
+            let u32f = |k: &str| -> Result<u32> {
+                u32::try_from(u64f(v, k)?).with_context(|| format!("{k} out of u32 range"))
+            };
+            Ok(Some(crate::unl_e2::Section {
+                unl_epoch: u64f(v, "unl_epoch")?,
+                digest: hex32(v, "digest")?,
+                pinned_ledger_seq: u64f(v, "pinned_ledger_seq")?,
+                quorum_num: u32f("quorum_num")?,
+                quorum_den: u32f("quorum_den")?,
+                proven_ledger: u64f(v, "proven_ledger")?,
+            }))
+        })
+    }
+
     /// The whole book, page by page, with the last order id (10d-1c: the producer's mirror).
     pub async fn book_all(&self) -> Result<BookPage, LogError> {
         let mut all = Vec::new();
@@ -1219,6 +1244,19 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_unseeded_trust_section_reads_as_none() {
+        let app = Router::new().route(
+            "/v1/perp/log/trust",
+            get(|| async { Json(json!({"status":"success","seeded":false,"unl_epoch":0,"digest":"00".repeat(32),"pinned_ledger_seq":0,"quorum_num":0,"quorum_den":0,"proven_ledger":0})) }),
+        );
+        let c = LogClient::new(&serve(app).await).unwrap();
+        assert!(
+            c.trust().await.unwrap().is_none(),
+            "before genesis there is no section to extend"
+        );
+    }
+
+    #[tokio::test]
     async fn routes_carry_the_wire_contract_and_typed_refusals() {
         let app = Router::new()
             .route(
@@ -1228,6 +1266,10 @@ mod tests {
             .route(
                 "/v1/perp/log/view",
                 get(|| async { Json(json!({"status":"success","seq":3,"chain_hash":"ab".repeat(32),"digest":"cd".repeat(32)})) }),
+            )
+            .route(
+                "/v1/perp/log/trust",
+                get(|| async { Json(json!({"status":"success","seeded":true,"unl_epoch":4,"digest":"ef".repeat(32),"pinned_ledger_seq":1000,"quorum_num":5,"quorum_den":6,"proven_ledger":1200})) }),
             )
             .route(
                 "/v1/perp/log/book",
@@ -1301,6 +1343,19 @@ mod tests {
             (3, 9, 6, [0xab; 32], false, true)
         );
         assert_eq!(c.view().await.unwrap().digest, [0xcd; 32]);
+        let t = c.trust().await.unwrap().expect("seeded");
+        assert_eq!(
+            (
+                t.unl_epoch,
+                t.digest,
+                t.pinned_ledger_seq,
+                t.quorum_num,
+                t.quorum_den,
+                t.proven_ledger
+            ),
+            (4, [0xef; 32], 1000, 5, 6, 1200),
+            "the trust read carries every field of the section"
+        );
         assert!(c
             .check_applied(7, 5, &[0xee; 32], &[0x9b; 32], &[1, 2], true)
             .await

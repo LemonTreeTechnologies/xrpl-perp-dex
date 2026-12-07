@@ -1,0 +1,45 @@
+{
+ "domain": "PERP_BIND_AUTH_v1",
+ "layout": "domain 17 ASCII | escrow AccountID 20 | sender AccountID 20 | dest_tag u32 LE | probe_tx_hash 32 | binder AccountID 20 | expiry u64 LE (121 bytes)",
+ "escrow_account_id_hex": "1111111111111111111111111111111111111111",
+ "sender_account_id_hex": "2222222222222222222222222222222222222222",
+ "dest_tag": 7,
+ "probe_tx_hash": "a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebf",
+ "expiry": 800000030,
+ "note": "Public test keys: never fund them. The escrow and sender are examples. In a real binding the sender is the binder's own address (v1 binds self-deposits). Produced by the enclave's encoder (tests/test_perp_deposit.cpp) and reproduced by the orchestrator (src/bind_auth.rs) and an independent Python computation.",
+ "vectors": [
+  {
+   "curve": "secp256k1",
+   "pubkey": "02eec7245d6b7d2ccb30380bfbe2a3648cd7a942653f5aa340edcea1f283686619",
+   "account_id_hex": "c53c82d3357f1f299330d585907b7c64b6b7a5f0",
+   "statement": "504552505f42494e445f415554485f76311111111111111111111111111111111111111111222222222222222222222222222222222222222207000000a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc53c82d3357f1f299330d585907b7c64b6b7a5f01e08af2f00000000",
+   "digest_sha256": "43ef70805f59dce3676f91f762df375bd8e7c2c7f89ffa44b63229287234e6e7",
+   "form": "digest",
+   "test_secret": "secret 0x41 x32",
+   "signed_hash": "43ef70805f59dce3676f91f762df375bd8e7c2c7f89ffa44b63229287234e6e7",
+   "sig": "3045022100abb233f1b0324e2c92398fbdc873473a6bc1b08ba0bdc219d2a42d8a44915bf602202b023ddc317caab58032e97e26dc90864998db0714259c388128adecc26a27a2"
+  },
+  {
+   "curve": "secp256k1",
+   "pubkey": "02eec7245d6b7d2ccb30380bfbe2a3648cd7a942653f5aa340edcea1f283686619",
+   "account_id_hex": "c53c82d3357f1f299330d585907b7c64b6b7a5f0",
+   "statement": "504552505f42494e445f415554485f76311111111111111111111111111111111111111111222222222222222222222222222222222222222207000000a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfc53c82d3357f1f299330d585907b7c64b6b7a5f01e08af2f00000000",
+   "digest_sha256": "43ef70805f59dce3676f91f762df375bd8e7c2c7f89ffa44b63229287234e6e7",
+   "form": "sha512half",
+   "test_secret": "secret 0x41 x32",
+   "signed_hash": "d8111385147f5db8cc10b0d0188bce2a0def5a837252eebaee5dbb6b32712bc1",
+   "sig": "304402207843741574ba31d60dce18b3991ae1ef9c261a23dea464cbeb2c93256aea26bf02204e7c43a673c502e790bfbb29132df58f38cef1c114aeded62ceacdffc3bbc930"
+  },
+  {
+   "curve": "ed25519",
+   "pubkey": "ed2152f8d19b791d24453242e15f2eab6cb7cffa7b6a5ed30097960e069881db12",
+   "account_id_hex": "a4791812a97995aa7e2f253ed0cdf3b7084b4fd1",
+   "statement": "504552505f42494e445f415554485f76311111111111111111111111111111111111111111222222222222222222222222222222222222222207000000a0a1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4b5b6b7b8b9babbbcbdbebfa4791812a97995aa7e2f253ed0cdf3b7084b4fd11e08af2f00000000",
+   "digest_sha256": "c9810741ef6a09b59babebfaf91317fcae72929ae2d6f1586862c5b0818aca60",
+   "form": "digest",
+   "test_secret": "seed 0x42 x32",
+   "signed_hash": "c9810741ef6a09b59babebfaf91317fcae72929ae2d6f1586862c5b0818aca60",
+   "sig": "6035b6ed62d897ebb31f8b0084bdf8aeb0b4436132486e24cb1c922f59e15b64e5ea69d811f65bcdb58278b24f3b5817664811e95518aaa3efb1089e063e540d"
+  }
+ ]
+}

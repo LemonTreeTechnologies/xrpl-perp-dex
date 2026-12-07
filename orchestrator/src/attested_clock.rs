@@ -505,13 +505,24 @@ async fn advance_once(
     perp: &crate::perp_client::PerpClient,
     buffer: &std::sync::Arc<std::sync::Mutex<ValidationBuffer>>,
 ) -> Result<(u64, i64, String)> {
+    let (blob, index) = latest_xclk(http, &cfg.http_urls, buffer).await?;
+    advance_with(perp, blob, index).await
+}
+
+/// The XCLK proof of the newest validated ledger whose validations this node buffered, and that
+/// ledger's sequence. Shared by the clock driver and the #225 E2 producer (the proof of S).
+pub async fn latest_xclk(
+    http: &reqwest::Client,
+    http_urls: &[String],
+    buffer: &std::sync::Arc<std::sync::Mutex<ValidationBuffer>>,
+) -> Result<(Vec<u8>, u64)> {
     // Ask EVERY endpoint, then take the newest that parses. Sequential rather than joined:
     // the list is short, a tick has seconds to spare, and a sequential loop keeps the failure
     // of one endpoint from needing any care beyond being skipped.
     let body = serde_json::json!({"method": "ledger", "params": [
         {"ledger_index": "validated", "binary": true, "transactions": false}]});
     let mut responses: Vec<(String, serde_json::Value)> = Vec::new();
-    for url in &cfg.http_urls {
+    for url in http_urls {
         match http.post(url).json(&body).send().await {
             Ok(r) => match r.json::<serde_json::Value>().await {
                 Ok(j) => responses.push((url.clone(), j)),
@@ -527,7 +538,7 @@ async fn advance_once(
     let Some((src, header, ledger_hash, index)) = newest_parsed(&responses) else {
         bail!(
             "no endpoint returned a usable validated ledger ({} tried)",
-            cfg.http_urls.len()
+            http_urls.len()
         );
     };
     tracing::debug!(source = %src, ledger = index, "clock: newest validated header");
@@ -550,7 +561,14 @@ async fn advance_once(
     // is what made this driver refuse 100% of ledgers with -72; the builder frames them
     // and derives the count from what it framed, so the two cannot disagree.
     let blob = build_xclk_blob(&header, &validations)?;
+    Ok((blob, index))
+}
 
+async fn advance_with(
+    perp: &crate::perp_client::PerpClient,
+    blob: Vec<u8>,
+    index: u64,
+) -> Result<(u64, i64, String)> {
     // CARRY THE ERROR TEXT, not just a sentinel. When the rc could not be parsed this used to
     // return i64::MIN alone, and the driver then logged
     //   rc=-9223372036854775808 cause="(this enclave does not report a cause)"

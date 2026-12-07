@@ -87,7 +87,8 @@ orders**.
 
 In this mode, the other trading routes (`POST /v1/positions/*`, `/v1/account/trades`,
 `/v1/account/funding`, `/v1/markets/{m}/ticker|trades|funding`, `/v1/withdraw`,
-`/v1/deposit-binding`, `DELETE /v1/orders`) answer `503`.
+`DELETE /v1/orders`) answer `503`. `POST /v1/deposit-binding` is served by the leader from a
+binder-signed body (`PERP_BIND_AUTH_v1`, see `frontend-api-guide.md` §4a).
 `/v1/system/status` keeps working.
 
 ## The order body

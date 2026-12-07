@@ -12,9 +12,11 @@
 //! carries none. The enclave decides this itself from its sealed section (`perp_log_trust_owner_required`);
 //! this mirror only keeps an honest producer from framing an entry the enclave would refuse (-117).
 
-// Wired by the 10d-1 producer loop, which waits for the auditor's 10d-1 ruling; until then only the
-// tests use it.
-#![allow(dead_code)]
+//!
+//! The automatic producer (auditor ruling: safe to wire under three conditions) is ANCHOR-ONLY: it
+//! proposes the section's own dials and no owner signature, so it never changes the dials (a dial
+//! change stays owner-manual). The leader collects the member quorum over ONE policy, frames it here
+//! and appends ONE entry that every member applies.
 
 use anyhow::{bail, ensure, Context, Result};
 
@@ -79,6 +81,103 @@ pub fn precheck(s: u64, pin: u64, proven: u64, new_anchor: u64) -> Result<(), E2
 
 /// The trust dials (quorum_num, quorum_den).
 pub type Dials = (u32, u32);
+
+/// When the producer re-anchors: once the newest provable ledger is this far above the pin, half the
+/// C-UNL-2 window. The other half (~10 000 ledgers, ~10 h at ~3.5 s a ledger) is the margin for retries
+/// before E4 deposits above the window are refused (-1081) and a proof S can no longer be framed.
+pub const REANCHOR_AT: u64 = MAX_PIN_WINDOW / 2;
+
+/// What the producer needs of the log's trust section (`sealed_pinned_unl_t` under the log).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Section {
+    pub unl_epoch: u64,
+    /// `compute_pinned_unl_digest` of the section: the next policy's prev_hash.
+    pub digest: [u8; 32],
+    pub pinned_ledger_seq: u64,
+    pub quorum_num: u32,
+    pub quorum_den: u32,
+    /// the head's proven-ledger watermark (R-c)
+    pub proven_ledger: u64,
+}
+
+/// Is a re-anchor due, given the newest ledger S a proof can be had for?
+pub fn due(sec: &Section, s: u64) -> bool {
+    s >= sec.pinned_ledger_seq && s - sec.pinned_ledger_seq >= REANCHOR_AT
+}
+
+/// The new anchor sits this many ledgers below S: every member checks the anchor against ITS OWN
+/// validated ledger (`unl_policy::cosigner_accepts`: anchor <= own), and a member's endpoint may trail
+/// the leader's by a ledger or two. Far inside C3's [S - 256, S].
+pub const ANCHOR_LAG: u64 = 8;
+
+/// The anchor-only step to S: epoch + 1, prev = the section's digest, the anchor S - ANCHOR_LAG (in
+/// [S - 256, S]; never below the pin), and the section's OWN dials.
+pub fn anchor_only_policy(sec: &Section, s: u64) -> Result<crate::log_entry::UnlPolicy> {
+    ensure!(
+        sec.unl_epoch < u64::MAX,
+        "the section's epoch cannot advance"
+    );
+    Ok(crate::log_entry::UnlPolicy {
+        epoch: sec.unl_epoch + 1,
+        prev_hash: sec.digest,
+        pinned_ledger_seq: s.saturating_sub(ANCHOR_LAG).max(sec.pinned_ledger_seq),
+        quorum_num: sec.quorum_num,
+        quorum_den: sec.quorum_den,
+    })
+}
+
+/// `perp_log_trust_policy_hash` (perp_log_trust.cpp): what each member signs for chain L,
+/// SHA-256("PERP_UNL_LOG_POLICY_v1" || epoch u64 LE || prev 32 || pinned u64 LE || num u32 LE ||
+/// den u32 LE). The receiver checks its own enclave's signature against it before answering.
+pub fn log_policy_hash(p: &crate::log_entry::UnlPolicy) -> [u8; 32] {
+    use sha2::Digest;
+    let mut h = sha2::Sha256::new();
+    h.update(b"PERP_UNL_LOG_POLICY_v1");
+    h.update(p.epoch.to_le_bytes());
+    h.update(p.prev_hash);
+    h.update(p.pinned_ledger_seq.to_le_bytes());
+    h.update(p.quorum_num.to_le_bytes());
+    h.update(p.quorum_den.to_le_bytes());
+    h.finalize().into()
+}
+
+/// A member's answer to the log-domain signing request (`[pk33 | u8 len | DER]`, `log_sign_entry`),
+/// checked to be a valid secp256k1 signature over [`log_policy_hash`] of `p` under that key.
+pub fn member_sig_ok(entry: &[u8], p: &crate::log_entry::UnlPolicy) -> Result<([u8; 33], Vec<u8>)> {
+    use k256::ecdsa::{signature::hazmat::PrehashVerifier, Signature, VerifyingKey};
+    let (pk, der) = crate::log_wire::parse_sig_entry(entry)?;
+    let vk = VerifyingKey::from_sec1_bytes(&pk).context("member key")?;
+    let sig = Signature::from_der(&der).context("member signature DER")?;
+    vk.verify_prehash(&log_policy_hash(p), &sig)
+        .map_err(|_| anyhow::anyhow!("the member signature is not over this policy"))?;
+    Ok((pk, der))
+}
+
+/// The E2 lead entry: the member quorum `bundle` over `p`, the XCLK `proof` of S, framed anchor-only
+/// (the section's dials, no owner signature) with every enclave pre-check run first.
+pub fn anchor_only_entry(
+    sec: &Section,
+    p: &crate::log_entry::UnlPolicy,
+    bundle: &[u8],
+    proof: &[u8],
+) -> Result<(Vec<u8>, Vec<u8>)> {
+    let dials = (sec.quorum_num, sec.quorum_den);
+    ensure!(
+        (p.quorum_num, p.quorum_den) == dials,
+        "the automatic E2 is anchor-only: it never changes the dials"
+    );
+    let blob = frame_auth(
+        bundle,
+        proof,
+        &[],
+        sec.pinned_ledger_seq,
+        sec.proven_ledger,
+        p.pinned_ledger_seq,
+        dials,
+        dials,
+    )?;
+    Ok((crate::log_entry::encode_unl_policy(p, &blob), blob))
+}
 
 /// Mirrors the enclave's `perp_log_trust_owner_required`: the owner signs a change of the dials, compared
 /// as an exact pair (5/6 -> 10/12 is a change), and nothing else.
@@ -192,6 +291,116 @@ mod tests {
     }
 
     const D: Dials = (5, 6);
+
+    fn sec() -> Section {
+        Section {
+            unl_epoch: 3,
+            digest: [0xDD; 32],
+            pinned_ledger_seq: 1_000,
+            quorum_num: 5,
+            quorum_den: 6,
+            proven_ledger: 1_050,
+        }
+    }
+
+    /// Cross-language: the preimage laid out by hand from perp_log_trust.cpp put_policy (LE fields) under
+    /// PERP_LOG_UNL_POLICY_DOMAIN (perp_log_trust.h:83), hashed by Python's hashlib, not by this file.
+    #[test]
+    fn the_log_policy_hash_matches_the_enclave() {
+        let p = crate::log_entry::UnlPolicy {
+            epoch: 2,
+            prev_hash: core::array::from_fn(|i| 0xA0 + i as u8),
+            pinned_ledger_seq: 22_637_171,
+            quorum_num: 5,
+            quorum_den: 6,
+        };
+        assert_eq!(
+            hex::encode_upper(log_policy_hash(&p)),
+            "94DE7A18C8063C7C9BCA005DEC5171E07F515AC6AA45A8132E3F8ED59E300824"
+        );
+    }
+
+    #[test]
+    fn a_member_signature_counts_only_over_this_policy() {
+        use k256::ecdsa::{signature::hazmat::PrehashSigner, Signature, SigningKey};
+        let sk = SigningKey::from_slice(&[0x42; 32]).unwrap();
+        let pk: [u8; 33] = sk
+            .verifying_key()
+            .to_encoded_point(true)
+            .as_bytes()
+            .try_into()
+            .unwrap();
+        let p = anchor_only_policy(&sec(), 1_100).unwrap();
+        let sig: Signature = sk.sign_prehash(&log_policy_hash(&p)).unwrap();
+        let der = sig.to_der().as_bytes().to_vec();
+        let mut entry = pk.to_vec();
+        entry.push(der.len() as u8);
+        entry.extend(&der);
+        assert_eq!(member_sig_ok(&entry, &p).unwrap(), (pk, der.clone()));
+        let mut other = p.clone();
+        other.pinned_ledger_seq += 1;
+        assert!(member_sig_ok(&entry, &other).is_err(), "another anchor");
+        // a node-domain signature (the same fields, another domain) does not count
+        let node: Signature = sk
+            .sign_prehash(&crate::unl_policy::unl_policy_message_hash(
+                p.epoch,
+                &p.prev_hash,
+                p.pinned_ledger_seq,
+                p.quorum_num,
+                p.quorum_den,
+            ))
+            .unwrap();
+        let nd = node.to_der().as_bytes().to_vec();
+        let mut e2 = pk.to_vec();
+        e2.push(nd.len() as u8);
+        e2.extend(&nd);
+        assert!(member_sig_ok(&e2, &p).is_err(), "node domain");
+    }
+
+    #[test]
+    fn a_re_anchor_is_due_at_half_the_window() {
+        let s = sec();
+        assert!(!due(&s, 1_000 + REANCHOR_AT - 1));
+        assert!(due(&s, 1_000 + REANCHOR_AT));
+        assert!(
+            !due(&s, 999),
+            "a ledger below the pin (a reset chain) is never due"
+        );
+    }
+
+    #[test]
+    fn the_automatic_step_is_anchor_only() {
+        let p = anchor_only_policy(&sec(), 1_100).unwrap();
+        assert_eq!(p.epoch, 4);
+        assert_eq!(p.prev_hash, [0xDD; 32]);
+        assert_eq!(p.pinned_ledger_seq, 1_100 - ANCHOR_LAG);
+        assert_eq!(
+            anchor_only_policy(&sec(), 1_003).unwrap().pinned_ledger_seq,
+            1_000,
+            "never below the pin"
+        );
+        assert_eq!(
+            (p.quorum_num, p.quorum_den),
+            (5, 6),
+            "the section's own dials"
+        );
+        let proof = proof_of(1_100);
+        let (entry, blob) = anchor_only_entry(&sec(), &p, &[7; 3], &proof).unwrap();
+        assert_eq!(
+            blob,
+            frame_auth(&[7; 3], &proof, &[], 1_000, 1_050, 1_092, D, D).unwrap()
+        );
+        assert_eq!(entry, crate::log_entry::encode_unl_policy(&p, &blob));
+        assert_eq!(blob.len(), 4 + 3 + 4 + proof.len(), "no owner signature");
+        // a dial change is never framed by the automatic path
+        let mut q = p.clone();
+        q.quorum_den = 7;
+        assert!(anchor_only_entry(&sec(), &q, &[7; 3], &proof).is_err());
+        // the pre-checks still run: S below the watermark is not framed
+        let mut stale = sec();
+        stale.proven_ledger = 1_101;
+        assert!(anchor_only_entry(&stale, &p, &[7; 3], &proof).is_err());
+    }
 
     #[test]
     fn frames_the_layout_the_enclave_parses() {

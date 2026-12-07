@@ -1,0 +1,844 @@
+//! #225 D16 E5/E6: withdrawals in replicated-log mode.
+//!
+//! The flow, end to end (enclave references at feat/225-bind-auth):
+//!   1. The user signs `PERP_WITHDRAW_AUTH_v1` (crate::withdraw_auth) over escrow, account, drops,
+//!      destination, tag, nonce and max_ledger: the same body the legacy `POST /v1/withdraw` takes.
+//!   2. The producing leader builds the escrow Payment (Sequence S above both the escrow's account
+//!      Sequence and the enclave's withdrawal high-water; LastLedgerSequence L = min(validated + 40,
+//!      max_ledger)) and proposes it as E5 WITHDRAW_RESERVE, the for-signing Payment bytes and the
+//!      authorisation in the side blob ([`prepare`]). Every member's enclave applies it the same way
+//!      (perp_log.cpp `case PERP_LOG_WITHDRAW_RESERVE`): the authorisation verifies against the LOG's
+//!      escrow, the user's XRP is debited into the pending row at S, valued at the batch pin.
+//!   3. Once the batch is durable, the leader collects the members' signatures over exactly those
+//!      bytes through the existing p2p co-sign relay. Under the log, the co-sign and check_and_sign
+//!      ecalls are SIGN-ONLY (Enclave.cpp perp_withdraw_reserve_and_sign, `if (perp_log_mode())`):
+//!      each signs only a Payment whose single-sign hash is the committed row's at S for that user
+//!      (perp_withdraw.cpp perp_withdraw_sign_only), and changes nothing.
+//!   4. The leader submits the multisigned Payment, retrying until L passes ([`WithdrawPayout`]).
+//!   5. Every member's reconcile sweep (crate::withdrawal_reconcile::reconcile_sweep_log) reads its
+//!      enclave's pending rows, builds the SPV proof of each row's fate (landed: finalize, kind 1, or
+//!      historical, kind 2; a different tx at S: R-a, kind 3; expired past L: R-b, kind 4) and pools
+//!      it here ([`SettlePool`]); the producing leader carries pooled proofs into its batches as E6
+//!      WITHDRAW_SETTLE entries. The legacy settle ecalls are refused under the log
+//!      (REFUSE_IF_LOG_MODE).
+//!
+//! Liveness: a proof the enclave refuses for a reason that may clear (the latch, the pin window,
+//! R-b not yet past L, a quorum or inclusion transient) is kept and tried again; a row stays in the
+//! enclave's listing until an E6 settles it, so the sweep re-offers a fresh proof every pass, and even
+//! a refusal taken as permanent only backs the row off for [`DROP_BACKOFF`], never forever.
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use anyhow::Result;
+use async_trait::async_trait;
+
+use crate::log_entry::{WD_FINALIZE, WD_ROLLBACK_EXPIRED, WD_ROLLBACK_STOLEN};
+use crate::withdrawal::WithdrawRequest;
+
+/// L = validated + this, as the legacy path (withdrawal.rs WITHDRAWAL_LAST_LEDGER_WINDOW).
+pub const LAST_LEDGER_WINDOW: u64 = 40;
+
+/// What the leader proposes for one request, and what the payout needs after the commit.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Prepared {
+    pub entry: Vec<u8>,
+    pub blob: Vec<u8>,
+    pub tx_json: serde_json::Value,
+    pub sequence: u32,
+    pub last_ledger: u32,
+    pub amount_fp8: u64,
+    pub user_id: String,
+    pub auth: crate::withdraw_auth::WithdrawAuth,
+}
+
+/// The escrow Sequence for a new withdrawal: the escrow's next account Sequence, but above every
+/// slot the enclave has reserved (`S <= high_water` is refused -59, perp_accounting.cpp:436), so a
+/// second withdrawal while the first is in flight takes the next slot instead of colliding at S.
+pub fn next_sequence(account_seq: u32, high_water: u32) -> Option<u32> {
+    let above = high_water.checked_add(1)?;
+    Some(account_seq.max(above))
+}
+
+/// L for the Payment: the legacy rule (withdrawal.rs) — validated + 40, never past the user's
+/// max_ledger, and at least two ledgers ahead or it cannot land.
+pub fn last_ledger(validated: u64, max_ledger: u32) -> Result<u32, String> {
+    let l = validated
+        .checked_add(LAST_LEDGER_WINDOW)
+        .and_then(|l| u32::try_from(l).ok())
+        .ok_or("LastLedgerSequence overflows")?
+        .min(max_ledger);
+    if u64::from(l) < validated.saturating_add(2) {
+        return Err(format!(
+            "the withdrawal authorisation expires at ledger {max_ledger}, too close to the current \
+             {validated} to land; sign a new one"
+        ));
+    }
+    Ok(l)
+}
+
+fn hex33(s: &str) -> Result<[u8; 33], String> {
+    let v = hex::decode(s.trim_start_matches("0x")).map_err(|_| "user_pubkey is not hex")?;
+    v.try_into()
+        .map_err(|_| "user_pubkey must be 33 bytes".into())
+}
+
+/// The E5 entry and blob for one request, from what the chain and the enclave said (pure).
+pub fn prepare(
+    req: &WithdrawRequest,
+    escrow: &str,
+    quorum: usize,
+    account_seq: u32,
+    high_water: u32,
+    validated: u64,
+) -> Result<Prepared, String> {
+    if !req.destination.starts_with('r') || req.destination.len() < 25 || req.destination.len() > 35
+    {
+        return Err("invalid XRPL destination address".into());
+    }
+    let auth = req.auth.clone().ok_or(
+        "withdrawal authorisation required: user_pubkey, user_sig, auth_nonce, max_ledger",
+    )?;
+    let nonce = auth
+        .validate_shape()
+        .map_err(|e| format!("invalid withdrawal authorisation: {e:#}"))?;
+    let drops = crate::withdraw_auth::xrp_to_drops(&req.amount).map_err(|e| format!("{e:#}"))?;
+    if drops == 0 {
+        return Err("amount must be positive".into());
+    }
+    let amount_fp8 = drops
+        .checked_mul(100)
+        .ok_or("withdrawal amount overflows fp8")?;
+    let last_ledger = last_ledger(validated, auth.max_ledger)?;
+    let sequence = next_sequence(account_seq, high_water).ok_or("escrow Sequence overflows")?;
+    let fee = (quorum as u64)
+        .checked_add(1)
+        .and_then(|n| n.checked_mul(12))
+        .ok_or("fee overflows")?;
+    let tx_json = crate::withdrawal::unsigned_payment(
+        escrow,
+        &req.destination,
+        req.destination_tag,
+        drops,
+        fee,
+        sequence,
+        last_ledger,
+    );
+    let tx = crate::withdrawal::for_signing_blob(&tx_json).map_err(|e| format!("{e:#}"))?;
+    let sig =
+        hex::decode(auth.user_sig.trim_start_matches("0x")).map_err(|_| "user_sig is not hex")?;
+    let blob = crate::log_entry::wd_reserve_blob(&crate::log_entry::WithdrawReserve {
+        tx,
+        user_id: req.user_id.clone(),
+        pubkey: hex33(&auth.user_pubkey)?,
+        sig,
+        nonce,
+        max_ledger: auth.max_ledger,
+    })
+    .map_err(|e| format!("{e:#}"))?;
+    Ok(Prepared {
+        entry: crate::log_entry::encode_wd_reserve(&blob),
+        blob,
+        tx_json,
+        sequence,
+        last_ledger,
+        amount_fp8,
+        user_id: req.user_id.clone(),
+        auth,
+    })
+}
+
+/// What the chain and this node's enclave say before a Payment is built.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChainRead {
+    /// the escrow's next account Sequence
+    pub account_seq: u32,
+    /// the latest validated ledger index
+    pub validated: u64,
+    /// the enclave's withdrawal high-water (the highest S it ever reserved)
+    pub high_water: u32,
+}
+
+#[async_trait]
+pub trait WithdrawChain: Send + Sync {
+    async fn read(&self) -> Result<ChainRead>;
+}
+
+/// After E5 is durable: collect the signatures and submit (it owns its retries).
+#[async_trait]
+pub trait WithdrawPayout: Send + Sync {
+    async fn pay(&self, p: Prepared);
+}
+
+/// The log API's withdrawal parts. Without them `POST /v1/withdraw` is refused BEFORE anything is
+/// reserved: a reserve nobody will sign would only debit the user until L passes.
+pub struct LogWithdraw {
+    pub escrow: String,
+    pub quorum: usize,
+    pub chain: Arc<dyn WithdrawChain>,
+    pub payout: Arc<dyn WithdrawPayout>,
+}
+
+/// The XRPL endpoint for the escrow's Sequence and the validated ledger, this node's enclave for the
+/// high-water.
+pub struct XrplChain {
+    pub xrpl_url: String,
+    pub escrow: String,
+    pub perp: crate::perp_client::PerpClient,
+}
+
+#[async_trait]
+impl WithdrawChain for XrplChain {
+    async fn read(&self) -> Result<ChainRead> {
+        let account_seq =
+            crate::withdrawal::fetch_account_sequence(&self.xrpl_url, &self.escrow).await?;
+        let validated = crate::unl_policy::own_validated_ledger(&self.xrpl_url).await?;
+        let high_water = self
+            .perp
+            .list_pending_withdrawals()
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("the enclave has no pending-withdrawal listing"))?
+            .high_water;
+        Ok(ChainRead {
+            account_seq,
+            validated,
+            high_water,
+        })
+    }
+}
+
+/// The p2p co-sign relay (every member, this one included, signs through its own enclave's
+/// sign-only path) and `submit_multisigned`, retried until the Payment's L passes.
+pub struct RelayPayout {
+    pub signers: crate::withdrawal::SignersConfig,
+    pub signing_tx: tokio::sync::mpsc::Sender<crate::p2p::SigningRelay>,
+    pub xrpl_url: String,
+    pub retry: Duration,
+}
+
+#[async_trait]
+impl WithdrawPayout for RelayPayout {
+    async fn pay(&self, p: Prepared) {
+        let (signers, stx, url, retry) = (
+            self.signers.clone(),
+            self.signing_tx.clone(),
+            self.xrpl_url.clone(),
+            self.retry,
+        );
+        tokio::spawn(async move {
+            let attempt = || {
+                crate::withdrawal::collect_and_submit(
+                    &signers,
+                    &p.tx_json,
+                    &p.user_id,
+                    p.amount_fp8,
+                    &p.auth,
+                    &stx,
+                    &url,
+                )
+            };
+            let past_l = || async {
+                crate::unl_policy::own_validated_ledger(&url)
+                    .await
+                    .is_ok_and(|v| v > u64::from(p.last_ledger))
+            };
+            payout_loop(attempt, past_l, retry, p.sequence).await;
+        });
+    }
+}
+
+/// Try until one submission is accepted or the Payment can no longer land (then E6 R-b refunds it).
+/// A member that has not applied the E5 batch yet refuses to sign (-126): a later attempt succeeds.
+pub async fn payout_loop<A, AF, P, PF>(
+    attempt: A,
+    past_l: P,
+    retry: Duration,
+    sequence: u32,
+) -> bool
+where
+    A: Fn() -> AF,
+    AF: std::future::Future<Output = Result<String>>,
+    P: Fn() -> PF,
+    PF: std::future::Future<Output = bool>,
+{
+    loop {
+        match attempt().await {
+            Ok(hash) => {
+                tracing::info!(sequence, tx = %hash, "log withdrawal: Payment submitted");
+                return true;
+            }
+            Err(e) => {
+                if past_l().await {
+                    tracing::warn!(
+                        sequence,
+                        error = %format!("{e:#}"),
+                        "log withdrawal: not submitted before L; the reserve is refunded by E6 (R-b)"
+                    );
+                    return false;
+                }
+                tracing::warn!(sequence, error = %format!("{e:#}"), "log withdrawal: payout failed; retrying");
+            }
+        }
+        tokio::time::sleep(retry).await;
+    }
+}
+
+// ── E6: the settle pool ─────────────────────────────────────────────────────────────────────────
+
+/// E6 refusals are banded `PERP_LOG_WDS_RC(rc)` = -3000 + rc (perp_log.h:212-220); the settle codes
+/// are perp_withdraw_spv.h:44-52.
+pub mod rc {
+    /// no row at S: settled already (a repeat is not a new fact)
+    pub const NO_ROW: i64 = -3000;
+    pub const LATCH_SET: i64 = -3015;
+    /// finalize: a DIFFERENT tx holds S (the R-a case)
+    pub const DIFFERENT_CONTENT: i64 = -3069;
+    pub const QUORUM_FLOOR: i64 = -3071;
+    /// R-a: the tx at S IS the row's payment (it landed: finalize)
+    pub const RA_ON_LANDED: i64 = -3072;
+    /// R-b: the proof's ledger is not past L yet
+    pub const RB_NOT_PAST_L: i64 = -3074;
+    /// below the pinned ledger
+    pub const BELOW_PIN: i64 = -3077;
+    /// above the pin window (an E2 re-anchor moves it)
+    pub const ABOVE_WINDOW: i64 = -3081;
+    pub const NOT_IN_TREE: i64 = -3087;
+    /// SPV transients, -200 + (-12..=-8), banded
+    pub const SPV_TRANSIENT: std::ops::RangeInclusive<i64> = -3212..=-3208;
+    /// PERP_LOG_TRUST_UNSET
+    pub const TRUST_UNSET: i64 = -74;
+    /// overflow, the latch tripped (passes through unbanded)
+    pub const OVERFLOW: i64 = -17;
+}
+
+pub const MAX_POOLED: usize = 256;
+/// A proof refused for a reason that may clear waits this long before it is tried again.
+pub const RETRY_AFTER: Duration = Duration::from_secs(30);
+/// A row whose proof was refused for good is not re-offered for this long (the sweep then offers a
+/// freshly built proof: nothing is dropped forever).
+pub const DROP_BACKOFF: Duration = Duration::from_secs(600);
+/// The high-water trigger proposes at most one R-b per this interval while its condition holds.
+pub const TRIGGER_EVERY: Duration = Duration::from_secs(300);
+
+/// What the enclave's answer at `add` means for a pooled settle proof.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettleVerdict {
+    /// in the batch: the row settles when it applies
+    Carried,
+    /// no row at S: already settled
+    Gone,
+    /// kept, tried again after [`RETRY_AFTER`]
+    Retry,
+    /// the same proof, as another kind, at once (finalize ⇄ R-a)
+    Flip(u8),
+    /// the landed tx's ledger is below the pin: the sweep must build the historical proof
+    NeedsHistorical,
+    /// refused for good: the row backs off [`DROP_BACKOFF`]; it needs an operator if it persists
+    Dropped,
+}
+
+pub fn settle_verdict(kind: u8, answer: Result<(), i64>) -> SettleVerdict {
+    match answer {
+        Ok(()) => SettleVerdict::Carried,
+        Err(rc::NO_ROW) => SettleVerdict::Gone,
+        Err(rc::DIFFERENT_CONTENT) if kind == WD_FINALIZE => {
+            SettleVerdict::Flip(WD_ROLLBACK_STOLEN)
+        }
+        Err(rc::RA_ON_LANDED) if kind == WD_ROLLBACK_STOLEN => SettleVerdict::Flip(WD_FINALIZE),
+        Err(rc::BELOW_PIN) if kind == WD_FINALIZE => SettleVerdict::NeedsHistorical,
+        Err(
+            rc::LATCH_SET
+            | rc::QUORUM_FLOOR
+            | rc::RB_NOT_PAST_L
+            | rc::ABOVE_WINDOW
+            | rc::NOT_IN_TREE
+            | rc::TRUST_UNSET
+            | rc::OVERFLOW,
+        ) => SettleVerdict::Retry,
+        // an R-b proof below the pin is rebuilt at a fresh ledger by the next sweep
+        Err(rc::BELOW_PIN) if kind == WD_ROLLBACK_EXPIRED => SettleVerdict::Retry,
+        Err(c) if rc::SPV_TRANSIENT.contains(&c) => SettleVerdict::Retry,
+        Err(_) => SettleVerdict::Dropped,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettleOffered {
+    New,
+    /// a fresher proof for a pooled S (it keeps any retry wait)
+    Replaced,
+    /// S is backing off after a refusal for good
+    BackingOff,
+    Full,
+}
+
+#[derive(Debug, Clone)]
+struct SettleItem {
+    kind: u8,
+    blob: Vec<u8>,
+    retry_at: Option<Instant>,
+}
+
+/// One proof for the next batch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SettleLead {
+    pub sequence: u32,
+    pub kind: u8,
+    pub entry: Vec<u8>,
+    pub blob: Vec<u8>,
+}
+
+/// The E6 proofs this node's sweep built, one per escrow Sequence, lowest S first.
+#[derive(Debug, Default)]
+pub struct SettlePool {
+    items: BTreeMap<u32, SettleItem>,
+    backoff: HashMap<u32, Instant>,
+    historical: std::collections::HashSet<u32>,
+    /// The high-water trigger's R-b in flight, by the escrow Sequence P it proves (no row holds P).
+    trigger: Option<u32>,
+    /// No new trigger before this (at most one per [`TRIGGER_EVERY`]).
+    trigger_next: Option<Instant>,
+}
+
+impl SettlePool {
+    pub fn offer(&mut self, sequence: u32, kind: u8, blob: Vec<u8>, now: Instant) -> SettleOffered {
+        if self.backoff.get(&sequence).is_some_and(|t| now < *t) {
+            return SettleOffered::BackingOff;
+        }
+        self.backoff.remove(&sequence);
+        if let Some(i) = self.items.get_mut(&sequence) {
+            // a pooled R-a (flipped by the enclave's own answer) is not undone by the sweep's finalize
+            if !(i.kind == WD_ROLLBACK_STOLEN && kind == WD_FINALIZE) {
+                i.kind = kind;
+            }
+            i.blob = blob;
+            return SettleOffered::Replaced;
+        }
+        if self.items.len() >= MAX_POOLED {
+            return SettleOffered::Full;
+        }
+        self.items.insert(
+            sequence,
+            SettleItem {
+                kind,
+                blob,
+                retry_at: None,
+            },
+        );
+        SettleOffered::New
+    }
+
+    /// The sweep read the enclave's rows: a proof for a row that is gone is not needed any more.
+    pub fn retain_rows(&mut self, rows: &[u32]) {
+        let keep = |s: &u32| rows.contains(s) || self.trigger == Some(*s);
+        self.items.retain(|s, _| keep(s));
+        self.backoff.retain(|s, _| keep(s));
+        self.historical.retain(|s| rows.contains(s));
+    }
+
+    /// Whether a new high-water trigger may be proposed now: none in flight, and the rate limit passed.
+    pub fn trigger_ready(&self, now: Instant) -> bool {
+        self.trigger.is_none() && self.trigger_next.is_none_or(|t| now >= t)
+    }
+
+    /// Pool the trigger's R-b (kind 4) at the escrow Sequence `p` it proves.
+    pub fn offer_trigger(&mut self, p: u32, blob: Vec<u8>, now: Instant) -> SettleOffered {
+        if !self.trigger_ready(now) {
+            return SettleOffered::BackingOff;
+        }
+        let o = self.offer(p, WD_ROLLBACK_EXPIRED, blob, now);
+        if matches!(o, SettleOffered::New | SettleOffered::Replaced) {
+            self.trigger = Some(p);
+            self.trigger_next = Some(now + TRIGGER_EVERY);
+        }
+        o
+    }
+
+    /// Whether the landed Payment at S must be proven by the historical kind (its ledger is below the
+    /// log's pin, so the ordinary finalize is refused -3077).
+    pub fn wants_historical(&self, sequence: u32) -> bool {
+        self.historical.contains(&sequence)
+    }
+
+    pub fn has_ready(&self, now: Instant) -> bool {
+        self.items
+            .values()
+            .any(|i| i.retry_at.is_none_or(|t| now >= t))
+    }
+
+    pub fn for_batch(&self, now: Instant, max: usize) -> Vec<SettleLead> {
+        self.items
+            .iter()
+            .filter(|(_, i)| i.retry_at.is_none_or(|t| now >= t))
+            .filter_map(|(s, i)| {
+                let entry = crate::log_entry::encode_wd_settle(i.kind, &i.blob).ok()?;
+                Some(SettleLead {
+                    sequence: *s,
+                    kind: i.kind,
+                    entry,
+                    blob: i.blob.clone(),
+                })
+            })
+            .take(max)
+            .collect()
+    }
+
+    /// The enclave answered the `kind` proof for S at `add`.
+    pub fn answer(
+        &mut self,
+        sequence: u32,
+        kind: u8,
+        answer: Result<(), i64>,
+        now: Instant,
+    ) -> SettleVerdict {
+        let v = settle_verdict(kind, answer);
+        match v {
+            SettleVerdict::Carried | SettleVerdict::Gone => {
+                self.items.remove(&sequence);
+                self.historical.remove(&sequence);
+            }
+            SettleVerdict::Retry => {
+                if let Some(i) = self.items.get_mut(&sequence) {
+                    i.retry_at = Some(now + RETRY_AFTER);
+                }
+            }
+            SettleVerdict::Flip(k) => {
+                if let Some(i) = self.items.get_mut(&sequence) {
+                    i.kind = k;
+                    i.retry_at = None;
+                }
+            }
+            SettleVerdict::NeedsHistorical => {
+                self.items.remove(&sequence);
+                self.historical.insert(sequence);
+            }
+            SettleVerdict::Dropped => {
+                self.items.remove(&sequence);
+                self.backoff.insert(sequence, now + DROP_BACKOFF);
+            }
+        }
+        if self.trigger == Some(sequence) && !self.items.contains_key(&sequence) {
+            self.trigger = None;
+        }
+        v
+    }
+
+    #[cfg(test)]
+    pub fn kind_of(&self, sequence: u32) -> Option<u8> {
+        self.items.get(&sequence).map(|i| i.kind)
+    }
+}
+
+pub type SharedSettlePool = Arc<std::sync::Mutex<SettlePool>>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::log_entry::WD_FINALIZE_HISTORICAL;
+
+    const ESCROW: &str = "rsYxPK8SyEeozagj6CiLKAdi1NAi1Y2Bh7";
+    const DEST: &str = "rPT1Sjq2YGrBMTttX4GZHjKu9dyfzbpAYe";
+
+    fn req(amount: &str, max_ledger: u32) -> WithdrawRequest {
+        serde_json::from_value(serde_json::json!({
+            "user_id": DEST,
+            "amount": amount,
+            "destination": DEST,
+            "destination_tag": 7,
+            "user_pubkey": format!("02{}", "ab".repeat(32)),
+            "user_sig": "30".repeat(70),
+            "auth_nonce": "3",
+            "max_ledger": max_ledger,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn the_sequence_clears_every_reserved_slot() {
+        assert_eq!(next_sequence(100, 0), Some(100), "nothing reserved");
+        assert_eq!(next_sequence(100, 99), Some(100), "all landed");
+        assert_eq!(
+            next_sequence(100, 100),
+            Some(101),
+            "S=100 in flight: the next one takes 101, not a collision at 100"
+        );
+        assert_eq!(next_sequence(100, 104), Some(105));
+        assert_eq!(
+            next_sequence(1, u32::MAX),
+            None,
+            "no slot above the high-water"
+        );
+    }
+
+    #[test]
+    fn l_is_bounded_by_the_users_deadline_and_must_leave_room_to_land() {
+        assert_eq!(last_ledger(1000, 5000), Ok(1040));
+        assert_eq!(
+            last_ledger(1000, 1010),
+            Ok(1010),
+            "the user's max_ledger caps it"
+        );
+        assert_eq!(
+            last_ledger(1000, 1002),
+            Ok(1002),
+            "two ledgers is the least"
+        );
+        assert!(last_ledger(1000, 1001).is_err());
+        assert!(
+            last_ledger(u64::from(u32::MAX), u32::MAX).is_err(),
+            "no overflow"
+        );
+    }
+
+    #[test]
+    fn a_request_becomes_the_e5_entry_naming_its_blob() {
+        let p = prepare(&req("5", 5000), ESCROW, 2, 100, 100, 1000).unwrap();
+        assert_eq!(p.sequence, 101);
+        assert_eq!(p.last_ledger, 1040);
+        assert_eq!(p.amount_fp8, 500_000_000);
+        assert_eq!(p.entry, crate::log_entry::encode_wd_reserve(&p.blob));
+        assert_eq!(p.tx_json["Sequence"], 101);
+        assert_eq!(p.tx_json["Amount"], "5000000");
+        assert_eq!(p.tx_json["Fee"], "36");
+        assert_eq!(p.tx_json["DestinationTag"], 7);
+        // the blob carries exactly the bytes the co-signers will sign
+        let tx = crate::withdrawal::for_signing_blob(&p.tx_json).unwrap();
+        let tl = u16::from_be_bytes([p.blob[0], p.blob[1]]) as usize;
+        assert_eq!(&p.blob[2..2 + tl], &tx[..]);
+        let tail = &p.blob[p.blob.len() - 12..];
+        assert_eq!(&tail[..8], &3u64.to_be_bytes(), "nonce");
+        assert_eq!(&tail[8..], &5000u32.to_be_bytes(), "max_ledger");
+    }
+
+    #[test]
+    fn a_request_that_cannot_be_reserved_is_refused_before_the_log() {
+        assert!(
+            prepare(&req("0", 5000), ESCROW, 2, 1, 0, 1000).is_err(),
+            "zero"
+        );
+        assert!(
+            prepare(&req("0.0000001", 5000), ESCROW, 2, 1, 0, 1000).is_err(),
+            "sub-drop"
+        );
+        assert!(
+            prepare(&req("5", 1001), ESCROW, 2, 1, 0, 1000).is_err(),
+            "deadline"
+        );
+        let mut r = req("5", 5000);
+        r.destination = "nope".into();
+        assert!(prepare(&r, ESCROW, 2, 1, 0, 1000).is_err(), "destination");
+        let mut r = req("5", 5000);
+        r.auth = None;
+        assert!(
+            prepare(&r, ESCROW, 2, 1, 0, 1000).is_err(),
+            "no authorisation"
+        );
+        let mut r = req("5", 5000);
+        r.user_id = "r".repeat(36);
+        assert!(
+            prepare(&r, ESCROW, 2, 1, 0, 1000).is_err(),
+            "user id the log cannot carry"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_payout_retries_until_it_submits_or_l_passes() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        let n = AtomicU32::new(0);
+        let ok = payout_loop(
+            || async {
+                if n.fetch_add(1, Ordering::SeqCst) < 2 {
+                    anyhow::bail!("a member has not applied the reserve yet")
+                }
+                Ok("H".to_string())
+            },
+            || async { false },
+            Duration::from_millis(1),
+            7,
+        )
+        .await;
+        assert!(ok);
+        assert_eq!(n.load(Ordering::SeqCst), 3, "two refusals, then submitted");
+        let m = AtomicU32::new(0);
+        let ok = payout_loop(
+            || async {
+                m.fetch_add(1, Ordering::SeqCst);
+                anyhow::bail!("refused")
+            },
+            || async { true },
+            Duration::from_millis(1),
+            7,
+        )
+        .await;
+        assert!(!ok, "past L: stops, E6 R-b refunds");
+        assert_eq!(m.load(Ordering::SeqCst), 1);
+    }
+
+    // ── the settle pool ──
+
+    #[test]
+    fn settle_codes_map_to_the_right_next_step() {
+        use SettleVerdict::*;
+        assert_eq!(settle_verdict(1, Ok(())), Carried);
+        assert_eq!(settle_verdict(1, Err(rc::NO_ROW)), Gone);
+        assert_eq!(settle_verdict(1, Err(-3069)), Flip(WD_ROLLBACK_STOLEN));
+        assert_eq!(settle_verdict(3, Err(-3072)), Flip(WD_FINALIZE));
+        assert_eq!(settle_verdict(1, Err(-3077)), NeedsHistorical);
+        assert_eq!(settle_verdict(4, Err(-3077)), Retry);
+        for c in [-3015, -3071, -3074, -3081, -3087, -3208, -3212, -74, -17] {
+            assert_eq!(settle_verdict(1, Err(c)), Retry, "code {c}");
+        }
+        // a historical proof showing a different tx cannot become R-a (that needs the old ledger's
+        // own validations): for an operator
+        assert_eq!(settle_verdict(2, Err(-3069)), Dropped);
+        for c in [-3073, -3207, -3213, -3001, -63] {
+            assert_eq!(settle_verdict(1, Err(c)), Dropped, "code {c}");
+        }
+    }
+
+    #[test]
+    fn a_settle_proof_goes_out_once_per_slot_and_leaves_when_carried() {
+        let now = Instant::now();
+        let mut p = SettlePool::default();
+        assert_eq!(p.offer(12, WD_FINALIZE, vec![2], now), SettleOffered::New);
+        assert_eq!(
+            p.offer(10, WD_ROLLBACK_EXPIRED, vec![1], now),
+            SettleOffered::New
+        );
+        assert_eq!(
+            p.offer(12, WD_FINALIZE, vec![3], now),
+            SettleOffered::Replaced
+        );
+        let b = p.for_batch(now, 16);
+        assert_eq!(b.len(), 2);
+        assert_eq!(
+            (b[0].sequence, b[0].kind),
+            (10, WD_ROLLBACK_EXPIRED),
+            "lowest S first"
+        );
+        assert_eq!(b[1].blob, vec![3], "the fresher proof");
+        assert_eq!(
+            b[1].entry,
+            crate::log_entry::encode_wd_settle(1, &[3]).unwrap()
+        );
+        assert_eq!(p.for_batch(now, 1).len(), 1, "the cap");
+        assert_eq!(
+            p.answer(10, WD_ROLLBACK_EXPIRED, Ok(()), now),
+            SettleVerdict::Carried
+        );
+        assert_eq!(
+            p.answer(12, WD_FINALIZE, Err(rc::NO_ROW), now),
+            SettleVerdict::Gone
+        );
+        assert!(p.for_batch(now, 16).is_empty());
+    }
+
+    #[test]
+    fn a_finalize_on_a_different_tx_becomes_r_a_at_once_and_the_sweep_does_not_undo_it() {
+        let now = Instant::now();
+        let mut p = SettlePool::default();
+        p.offer(5, WD_FINALIZE, vec![9], now);
+        assert_eq!(
+            p.answer(5, WD_FINALIZE, Err(rc::DIFFERENT_CONTENT), now),
+            SettleVerdict::Flip(WD_ROLLBACK_STOLEN)
+        );
+        assert_eq!(p.kind_of(5), Some(WD_ROLLBACK_STOLEN));
+        assert!(p.has_ready(now), "no wait");
+        p.offer(5, WD_FINALIZE, vec![9], now);
+        assert_eq!(p.kind_of(5), Some(WD_ROLLBACK_STOLEN));
+        assert_eq!(p.for_batch(now, 16)[0].entry[5], WD_ROLLBACK_STOLEN);
+    }
+
+    #[test]
+    fn a_settle_refused_for_now_waits_and_is_tried_again() {
+        let now = Instant::now();
+        let mut p = SettlePool::default();
+        p.offer(5, WD_ROLLBACK_EXPIRED, vec![1], now);
+        assert_eq!(
+            p.answer(5, WD_ROLLBACK_EXPIRED, Err(rc::RB_NOT_PAST_L), now),
+            SettleVerdict::Retry
+        );
+        assert!(!p.has_ready(now));
+        assert!(p.for_batch(now, 16).is_empty(), "waits");
+        // the sweep re-offers a fresh proof meanwhile: it keeps the wait
+        assert_eq!(
+            p.offer(5, WD_ROLLBACK_EXPIRED, vec![2], now),
+            SettleOffered::Replaced
+        );
+        assert!(!p.has_ready(now));
+        let later = now + RETRY_AFTER;
+        assert_eq!(
+            p.for_batch(later, 16)[0].blob,
+            vec![2],
+            "tried again, the fresh proof"
+        );
+    }
+
+    #[test]
+    fn a_settle_refused_for_good_backs_off_and_is_offered_again_later() {
+        let now = Instant::now();
+        let mut p = SettlePool::default();
+        p.offer(5, WD_FINALIZE, vec![1], now);
+        assert_eq!(
+            p.answer(5, WD_FINALIZE, Err(-3073), now),
+            SettleVerdict::Dropped
+        );
+        assert_eq!(
+            p.offer(5, WD_FINALIZE, vec![1], now),
+            SettleOffered::BackingOff
+        );
+        assert!(p.for_batch(now, 16).is_empty());
+        assert_eq!(
+            p.offer(5, WD_FINALIZE, vec![1], now + DROP_BACKOFF),
+            SettleOffered::New,
+            "never dropped for good: the sweep's next proof goes in"
+        );
+    }
+
+    #[test]
+    fn a_landed_payment_below_the_pin_asks_for_the_historical_proof() {
+        let now = Instant::now();
+        let mut p = SettlePool::default();
+        p.offer(5, WD_FINALIZE, vec![1], now);
+        assert_eq!(
+            p.answer(5, WD_FINALIZE, Err(rc::BELOW_PIN), now),
+            SettleVerdict::NeedsHistorical
+        );
+        assert!(p.wants_historical(5));
+        assert_eq!(
+            p.offer(5, WD_FINALIZE_HISTORICAL, vec![2], now),
+            SettleOffered::New
+        );
+        assert_eq!(
+            p.answer(5, WD_FINALIZE_HISTORICAL, Ok(()), now),
+            SettleVerdict::Carried
+        );
+        assert!(!p.wants_historical(5));
+    }
+
+    #[test]
+    fn rows_the_enclave_no_longer_holds_leave_the_pool() {
+        let now = Instant::now();
+        let mut p = SettlePool::default();
+        p.offer(5, WD_FINALIZE, vec![1], now);
+        p.offer(6, WD_FINALIZE, vec![1], now);
+        p.retain_rows(&[6]);
+        let b = p.for_batch(now, 16);
+        assert_eq!(b.len(), 1);
+        assert_eq!(b[0].sequence, 6);
+    }
+
+    #[test]
+    fn the_pool_is_bounded() {
+        let now = Instant::now();
+        let mut p = SettlePool::default();
+        for s in 0..MAX_POOLED as u32 {
+            assert_eq!(p.offer(s, WD_FINALIZE, vec![1], now), SettleOffered::New);
+        }
+        assert_eq!(
+            p.offer(u32::MAX, WD_FINALIZE, vec![1], now),
+            SettleOffered::Full
+        );
+    }
+}

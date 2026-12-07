@@ -745,9 +745,31 @@ pub async fn run_validation_collector(
 /// state, so a follower submitting deposits would be crediting a book it does not own.
 /// The flag is re-read every pass rather than captured, because the role changes at
 /// runtime and a driver that captured it would keep running after a demotion.
+/// Where a proven deposit goes: this node's enclave (the direct ecall, legacy mode), or, in
+/// replicated-log mode, the pool the producing leader carries into the log as DEPOSIT entries
+/// (`log_deposit`): there the direct ecall is refused.
+#[derive(Clone)]
+pub enum DepositSink {
+    Enclave(crate::perp_client::PerpClient),
+    Log(crate::log_deposit::SharedPool),
+}
+
+/// Pool one proof for the log (log mode). Returns what the pool did, for the log line.
+pub fn pool_proof(
+    pool: &crate::log_deposit::SharedPool,
+    proof: DepositProof,
+) -> crate::log_deposit::Offered {
+    pool.lock().unwrap_or_else(|e| e.into_inner()).offer(
+        proof.tx_id,
+        proof.ledger_index,
+        proof.blob,
+        std::time::Instant::now(),
+    )
+}
+
 pub async fn run_deposit_scanner(
     cfg: DepositDriverConfig,
-    perp: crate::perp_client::PerpClient,
+    sink: DepositSink,
     buffer: std::sync::Arc<std::sync::Mutex<ValidationBuffer>>,
 ) {
     let http = reqwest::Client::new();
@@ -800,7 +822,7 @@ pub async fn run_deposit_scanner(
         // per-ledger RPC round-trip, and stay at the tip. This does not sprint through "hundreds":
         // next_ledger starts AT the validated tip on (re)start, so no large backlog accumulates,
         // and empty ledgers are cheap (one RPC + a tx-set scan, no enclave work).
-        match scan_one_ledger(&http, &primary, &cfg, &perp, &buffer, start).await {
+        match scan_one_ledger(&http, &primary, &cfg, &sink, &buffer, start).await {
             Ok(()) => next_ledger = Some(start + 1),
             Err(e) => {
                 // Do NOT advance. A ledger that failed for a transient reason must be
@@ -841,7 +863,7 @@ async fn scan_one_ledger(
     http: &reqwest::Client,
     rpc_url: &str,
     cfg: &DepositDriverConfig,
-    perp: &crate::perp_client::PerpClient,
+    sink: &DepositSink,
     buffer: &std::sync::Arc<std::sync::Mutex<ValidationBuffer>>,
     index: u64,
 ) -> Result<()> {
@@ -894,6 +916,25 @@ async fn scan_one_ledger(
     for idx in hits {
         let proof = build_deposit_proof(&jb["result"], idx, &validations)
             .with_context(|| format!("build proof for tx {idx} of ledger {index}"))?;
+        let perp = match sink {
+            DepositSink::Enclave(perp) => perp,
+            DepositSink::Log(pool) => {
+                let tx = hex::encode_upper(proof.tx_id);
+                match pool_proof(pool, proof) {
+                    crate::log_deposit::Offered::New => tracing::info!(
+                        ledger = index,
+                        tx = %tx,
+                        "deposit-spv: proof pooled for the replicated log"
+                    ),
+                    crate::log_deposit::Offered::Full => {
+                        // not advancing: the ledger is scanned again once the leader drained the pool
+                        bail!("the log deposit pool is full; tx {tx} of ledger {index} waits")
+                    }
+                    crate::log_deposit::Offered::Known | crate::log_deposit::Offered::Settled => {}
+                }
+                continue;
+            }
+        };
         match perp.deposit_spv(&proof.blob).await {
             Ok(v) => tracing::info!(
                 ledger = index,

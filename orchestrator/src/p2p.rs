@@ -413,6 +413,10 @@ pub enum SigningMessage {
     UnlPolicyRequest {
         request_id: String,
         requester_peer_id: String,
+        /// #225 E2: sign on the LOG domain (`PERP_UNL_LOG_POLICY_v1`, the replicated log's trust
+        /// section) instead of this node's own sealed record. Absent = false (the node domain).
+        #[serde(default)]
+        log_domain: bool,
         proposed_epoch: u64,
         /// digest of the CURRENT sealed record — chains updates, replay-proof.
         prev_unl_hash_hex: String,
@@ -836,6 +840,8 @@ pub struct MembershipApplyRelay {
 pub struct UnlPolicyRelay {
     /// Unique id; MUST start with `"unl-policy-"` so response routing forwards here.
     pub request_id: String,
+    /// #225 E2: the log domain (see `SigningMessage::UnlPolicyRequest`).
+    pub log_domain: bool,
     pub proposed_epoch: u64,
     pub prev_unl_hash: [u8; 32],
     pub pinned_ledger_seq: u64,
@@ -3230,6 +3236,7 @@ impl P2PNode {
         cfg: &NodeCosignerConfig,
         local_signer: &LocalSigner,
         request_id: &str,
+        log_domain: bool,
         proposed_epoch: u64,
         prev_unl_hash: &[u8; 32],
         pinned_ledger_seq: u64,
@@ -3262,6 +3269,16 @@ impl P2PNode {
                 ))
             }
         };
+        if log_domain {
+            let p = crate::log_entry::UnlPolicy {
+                epoch: proposed_epoch,
+                prev_hash: *prev_unl_hash,
+                pinned_ledger_seq,
+                quorum_num,
+                quorum_den,
+            };
+            return Some(Self::sign_log_unl_policy(&http, local_signer, request_id, &p).await);
+        }
         // NOTE: the enclave RE-DERIVES the policy hash from these fields — we never send a
         // digest for it to sign.
         // NOTE: `enclave_url` already ends in `/v1` (signers_config), so paths are appended
@@ -3336,6 +3353,54 @@ impl P2PNode {
             compressed_pubkey: Some(hex::encode(&pk)),
             error: None,
         })
+    }
+
+    /// #225 E2 receiver: this member's log-domain signature over the proposed policy. Its enclave
+    /// signs only the next step of ITS OWN log trust section (`perp_log_trust_policy_extends`), over
+    /// the hash it derives itself; the answer is checked here against the same hash re-derived from the
+    /// fields, so a signature over anything else never reaches the leader's bundle.
+    async fn sign_log_unl_policy(
+        http: &reqwest::Client,
+        local_signer: &LocalSigner,
+        request_id: &str,
+        p: &crate::log_entry::UnlPolicy,
+    ) -> SigningMessage {
+        let err = |m: String| Self::membership_sign_error(local_signer, request_id, m);
+        let url = format!("{}/perp/log/sign_unl_policy", local_signer.enclave_url);
+        let body = serde_json::json!({
+            "account_id": local_signer.address,
+            "session_key": local_signer.session_key_hex(),
+            "epoch": p.epoch,
+            "prev_hash": hex::encode(p.prev_hash),
+            "pinned_ledger_seq": p.pinned_ledger_seq,
+            "quorum_num": p.quorum_num,
+            "quorum_den": p.quorum_den,
+        });
+        let v: serde_json::Value = match http.post(&url).json(&body).send().await {
+            Ok(r) => match r.json().await {
+                Ok(v) => v,
+                Err(e) => return err(format!("enclave response parse: {e}")),
+            },
+            Err(e) => return err(format!("enclave request: {e}")),
+        };
+        if v["status"].as_str() != Some("success") {
+            warn!(req_id = %request_id, "#225 E2: this enclave refused the log-domain policy: {v}");
+            return err(format!("enclave: {v}"));
+        }
+        let entry = match v["sig"].as_str().and_then(|h| hex::decode(h).ok()) {
+            Some(b) => b,
+            None => return err("enclave answer has no sig".into()),
+        };
+        match crate::unl_e2::member_sig_ok(&entry, p) {
+            Ok((pk, der)) => SigningMessage::Response {
+                request_id: request_id.to_string(),
+                signer_xrpl_address: local_signer.xrpl_address.clone(),
+                der_signature: Some(hex::encode_upper(&der)),
+                compressed_pubkey: Some(hex::encode(pk)),
+                error: None,
+            },
+            Err(e) => err(format!("{e:#}")),
+        }
     }
 
     /// #131 AC-BASE-2″ P2-c receiver: SPV-verify the leader's ONE proof on the LOCAL
@@ -4439,7 +4504,7 @@ impl P2PNode {
                         (self.reserves_baseline_config.clone(), self.local_signer.clone())
                     {
                         if let Some(local_response) = Self::handle_unl_policy_request(
-                            &cfg, &local, &relay.request_id, relay.proposed_epoch,
+                            &cfg, &local, &relay.request_id, relay.log_domain, relay.proposed_epoch,
                             &relay.prev_unl_hash, relay.pinned_ledger_seq,
                             relay.quorum_num, relay.quorum_den,
                         ).await {
@@ -4449,6 +4514,7 @@ impl P2PNode {
                     let msg = SigningMessage::UnlPolicyRequest {
                         request_id: relay.request_id.clone(),
                         requester_peer_id: self.peer_id.to_string(),
+                        log_domain: relay.log_domain,
                         proposed_epoch: relay.proposed_epoch,
                         prev_unl_hash_hex: hex::encode(relay.prev_unl_hash),
                         pinned_ledger_seq: relay.pinned_ledger_seq,
@@ -5274,6 +5340,7 @@ impl P2PNode {
                             Ok(SigningMessage::UnlPolicyRequest {
                                 request_id,
                                 requester_peer_id,
+                                log_domain,
                                 proposed_epoch,
                                 prev_unl_hash_hex,
                                 pinned_ledger_seq,
@@ -5306,7 +5373,7 @@ impl P2PNode {
                                       pinned = pinned_ledger_seq,
                                       "#131 §6 unl-policy request — checking the anchor against OUR OWN validated ledger");
                                 if let Some(response) = Self::handle_unl_policy_request(
-                                    &cfg, &local, &request_id, proposed_epoch, &prev,
+                                    &cfg, &local, &request_id, log_domain, proposed_epoch, &prev,
                                     pinned_ledger_seq, quorum_num, quorum_den,
                                 ).await {
                                     if let Err(e) = self.publish_signing(&response) {
@@ -7417,6 +7484,26 @@ mod tests {
                 _ => panic!("expected Confirm payload"),
             },
             _ => panic!("expected MembershipApply"),
+        }
+    }
+
+    #[test]
+    fn a_unl_policy_request_without_the_domain_flag_is_the_node_domain() {
+        // a peer on the previous build sends no `log_domain`: it must still parse, as the node domain
+        let old = r#"{"type":"unl_policy_request","request_id":"unl-policy-1",
+            "requester_peer_id":"p","proposed_epoch":2,"prev_unl_hash_hex":"00",
+            "pinned_ledger_seq":5,"quorum_num":5,"quorum_den":6}"#;
+        match serde_json::from_str::<SigningMessage>(old).unwrap() {
+            SigningMessage::UnlPolicyRequest { log_domain, .. } => assert!(!log_domain),
+            m => panic!("{m:?}"),
+        }
+        let new = old.replace(
+            "\"proposed_epoch\"",
+            "\"log_domain\":true,\"proposed_epoch\"",
+        );
+        match serde_json::from_str::<SigningMessage>(&new).unwrap() {
+            SigningMessage::UnlPolicyRequest { log_domain, .. } => assert!(log_domain),
+            m => panic!("{m:?}"),
         }
     }
 
