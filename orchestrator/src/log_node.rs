@@ -733,6 +733,22 @@ pub struct ProducerParts<'a> {
     /// P9 E1: the validator manifests to carry into the log, and how often the list is re-read.
     pub manifests: Option<&'a dyn ManifestSource>,
     pub e1_refresh: Duration,
+    /// #225 E4: SPV deposit proofs the scanner pooled, carried into the log as DEPOSIT entries.
+    pub deposits: Option<crate::log_deposit::SharedPool>,
+}
+
+/// `PERP_LOG_MAX_BLOBS` (perp_log.h): at most this many side blobs per record.
+pub const MAX_SIDE_BLOBS: usize = 16;
+
+/// What one lead entry of a batch is, so the enclave's answer goes back to its source.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LeadKind {
+    /// E1, by its blob's hash
+    Manifests([u8; 32]),
+    /// E4, by its tx id
+    Deposit([u8; 32]),
+    /// E8/E9 (type, blob)
+    Gov(u8, Vec<u8>),
 }
 
 /// S3b: an attested close time older than this against the wall clock means the clock stalled: begin
@@ -1424,7 +1440,12 @@ async fn produce_tick(
         return;
     }
     let idle_due = ps.last_batch.is_none_or(|t| t.elapsed() >= pp.idle);
-    if ps.backlog.is_empty() && !idle_due && ps.proposals.len() == 0 {
+    let deposits_ready = pp.deposits.as_ref().is_some_and(|d| {
+        d.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .has_ready(Instant::now())
+    });
+    if ps.backlog.is_empty() && !idle_due && ps.proposals.len() == 0 && !deposits_ready {
         return;
     }
     let strike = |ps: &mut ProdState, el: &mut ElectState, f: &Follower, why: String| {
@@ -1471,10 +1492,27 @@ async fn produce_tick(
         Err(e) => return strike(ps, el, f, format!("no quote: {e:#}")),
     };
     let e1 = e1_lead(pp, ps).await;
-    let e1_hash = e1.as_ref().map(|(_, b)| sha(b));
-    // #225 G5: the held set-change proposals follow E1; an E8 closes its batch, so that batch takes no orders
+    // #225 G5: the held set-change proposals go last; an E8 closes its batch, so that batch takes no orders
     let (gov, has_e8) = ps.proposals.for_batch(Instant::now());
-    let gov_blobs: Vec<(u8, Vec<u8>)> = gov.iter().map(|(e, b)| (e[0], b.clone())).collect();
+    let mut leads: Vec<(LeadKind, Vec<u8>, Vec<u8>)> = Vec::new();
+    if let Some((e, b)) = e1 {
+        leads.push((LeadKind::Manifests(sha(&b)), e, b));
+    }
+    // E4: the pooled deposit proofs, oldest ledger first, in the side-blob slots E1 and the
+    // proposals leave free (every lead entry has a blob)
+    if let Some(d) = pp.deposits.as_ref() {
+        let room = MAX_SIDE_BLOBS.saturating_sub(leads.len() + gov.len());
+        let ds = d
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .for_batch(Instant::now(), room);
+        for l in ds {
+            leads.push((LeadKind::Deposit(l.tx_id), l.entry, l.blob));
+        }
+    }
+    for (e, b) in gov {
+        leads.push((LeadKind::Gov(e[0], b.clone()), e, b));
+    }
     let n = if has_e8 {
         0
     } else {
@@ -1489,7 +1527,10 @@ async fn produce_tick(
         quote_blob: &blob,
         pin,
         fill_band_bp: band,
-        lead: e1.into_iter().chain(gov).collect(),
+        lead: leads
+            .iter()
+            .map(|(_, e, b)| (e.clone(), b.clone()))
+            .collect(),
     };
     match crate::log_producer::produce(pp.enclave, input, reqs).await {
         BatchEnd::Committed {
@@ -1502,36 +1543,68 @@ async fn produce_tick(
         } => {
             ps.strikes = 0;
             ps.last_batch = Some(Instant::now());
-            // #225 G5: every proposal the enclave answered (accepted or refused) leaves the book
-            let gov_out = &lead_out[usize::from(e1_hash.is_some()).min(lead_out.len())..];
-            for ((kind, b), r) in gov_blobs.iter().zip(gov_out) {
-                match r {
-                    Ok(()) => tracing::info!(
-                        seq = head.seq,
-                        kind,
-                        "log producer: a set-change proposal is in the log"
-                    ),
-                    Err(c) => tracing::warn!(
-                        code = c,
-                        kind,
-                        "log producer: the enclave refused a set-change proposal; dropped"
-                    ),
-                }
-                ps.proposals.settle(b);
-            }
-            if let (Some(h), Some(r)) = (e1_hash, lead_out.first()) {
-                match r {
-                    Ok(()) => {
-                        tracing::info!(
-                            seq = head.seq,
-                            "log producer E1: validator manifests carried into the log"
-                        );
-                        ps.e1_settled = Some(h);
+            for ((kind, _, _), r) in leads.iter().zip(&lead_out) {
+                match kind {
+                    // #225 G5: every proposal the enclave answered (accepted or refused) leaves the book
+                    LeadKind::Gov(kind, b) => {
+                        match r {
+                            Ok(()) => tracing::info!(
+                                seq = head.seq,
+                                kind,
+                                "log producer: a set-change proposal is in the log"
+                            ),
+                            Err(c) => tracing::warn!(
+                                code = c,
+                                kind,
+                                "log producer: the enclave refused a set-change proposal; dropped"
+                            ),
+                        }
+                        ps.proposals.settle(b);
                     }
-                    Err(LOG_NOOP) => ps.e1_settled = Some(h),
-                    Err(c) => {
-                        tracing::warn!(code = c, "log producer E1: refused; retry later");
-                        ps.e1_retry_at = Some(Instant::now() + pp.e1_refresh);
+                    LeadKind::Manifests(h) => match r {
+                        Ok(()) => {
+                            tracing::info!(
+                                seq = head.seq,
+                                "log producer E1: validator manifests carried into the log"
+                            );
+                            ps.e1_settled = Some(*h);
+                        }
+                        Err(LOG_NOOP) => ps.e1_settled = Some(*h),
+                        Err(c) => {
+                            tracing::warn!(code = c, "log producer E1: refused; retry later");
+                            ps.e1_retry_at = Some(Instant::now() + pp.e1_refresh);
+                        }
+                    },
+                    LeadKind::Deposit(tx) => {
+                        let Some(d) = pp.deposits.as_ref() else {
+                            continue;
+                        };
+                        let v = d.lock().unwrap_or_else(|e| e.into_inner()).answer(
+                            tx,
+                            *r,
+                            Instant::now(),
+                        );
+                        let tx = hex::encode_upper(tx);
+                        match (v, r) {
+                            (crate::log_deposit::Verdict::Carried, _) => tracing::info!(
+                                seq = head.seq,
+                                tx = %tx,
+                                "log producer E4: a deposit is in the log"
+                            ),
+                            (crate::log_deposit::Verdict::AlreadyCredited, _) => {}
+                            (crate::log_deposit::Verdict::Retry, Err(c)) => tracing::warn!(
+                                code = c,
+                                tx = %tx,
+                                "log producer E4: the enclave refused a deposit for now; retry later"
+                            ),
+                            (_, Err(c)) => tracing::warn!(
+                                code = c,
+                                tx = %tx,
+                                "log producer E4: the enclave refused a deposit for good; it needs \
+                                 reconciliation"
+                            ),
+                            _ => {}
+                        }
                     }
                 }
             }
@@ -2803,6 +2876,9 @@ mod producer_loop_tests {
         /// entries (12/13), in order (None = accept)
         adds: Mutex<Vec<(u32, u8)>>,
         gov_answers: Mutex<std::collections::VecDeque<Option<i64>>>,
+        /// E4: every DEPOSIT add as (begin, blob), and the answers to give, in order (None = accept)
+        dep_adds: Mutex<Vec<(u32, Vec<u8>)>>,
+        dep_answers: Mutex<std::collections::VecDeque<Option<i64>>>,
     }
 
     /// `[pk33 | u8 len | DER]`, as the enclave's commit returns it
@@ -2834,6 +2910,13 @@ mod producer_loop_tests {
                 || entry[0] == crate::log_propose::TYPE_ALLOWLIST
             {
                 if let Some(Some(c)) = self.gov_answers.lock().unwrap().pop_front() {
+                    return Err(e(c));
+                }
+            }
+            if entry[0] == crate::log_entry::TYPE_DEPOSIT {
+                assert_eq!(entry, crate::log_entry::encode_deposit(blob), "the entry names its blob");
+                self.dep_adds.lock().unwrap().push((began, blob.to_vec()));
+                if let Some(Some(c)) = self.dep_answers.lock().unwrap().pop_front() {
                     return Err(e(c));
                 }
             }
@@ -2991,6 +3074,8 @@ mod producer_loop_tests {
         peers: Vec<PeerId>,
         /// G5: this node's admin-route end for set-change proposals
         propose: mpsc::Sender<crate::log_propose::Local>,
+        /// E4: the deposit pool the scanner would fill
+        deposits: crate::log_deposit::SharedPool,
     }
 
     /// Run the loop with a producer over `pf`, as the producing leader of term 1 (or not).
@@ -3129,6 +3214,8 @@ mod producer_loop_tests {
             );
         }
         let (h2, n2) = (health.clone(), net.clone());
+        let deposits: crate::log_deposit::SharedPool = Default::default();
+        let d2 = deposits.clone();
         tokio::spawn(async move {
             let x = Synced;
             let parts = LoopParts {
@@ -3152,6 +3239,7 @@ mod producer_loop_tests {
                     wall_ripple_secs: || NOW,
                     manifests: e1_refresh.map(|_| &M as &dyn ManifestSource),
                     e1_refresh: e1_refresh.unwrap_or(Duration::from_secs(60)),
+                    deposits: Some(d2),
                 }),
                 xfer: None,
                 proposals: Some(p_rx),
@@ -3176,6 +3264,7 @@ mod producer_loop_tests {
             _dir: d,
             peers: others,
             propose: p_tx,
+            deposits,
         }
     }
 
@@ -3551,6 +3640,91 @@ mod producer_loop_tests {
             vec![205],
             "once, in the first batch"
         );
+    }
+
+    fn pool(r: &Rig, tx: u8, ledger: u32) {
+        let o = r.deposits.lock().unwrap().offer(
+            [tx; 32],
+            ledger,
+            vec![tx; 10],
+            Instant::now(),
+        );
+        assert_eq!(o, crate::log_deposit::Offered::New);
+    }
+
+    #[tokio::test]
+    async fn pooled_deposits_lead_a_batch_by_themselves_once_each_in_ledger_order() {
+        let pf = leak(PF {
+            clock: NOW,
+            ..Default::default()
+        });
+        let r = rig_e1(pf, true, None, None);
+        pool(&r, 2, 20);
+        pool(&r, 1, 10);
+        // no order and no idle batch due: the pooled proofs alone cut a batch
+        until("the deposits are carried", || pf.dep_adds.lock().unwrap().len() == 2).await;
+        until("committed", || r.health.snapshot().stored_seq == Some(1)).await;
+        let adds = pf.dep_adds.lock().unwrap().clone();
+        assert_eq!(adds[0], (1, vec![1; 10]), "oldest ledger first");
+        assert_eq!(adds[1], (1, vec![2; 10]));
+        // more batches: nothing is proposed again
+        for _ in 0..2 {
+            assert!(matches!(ask(&r, place()).await, Reply::Committed { .. }));
+        }
+        assert_eq!(pf.dep_adds.lock().unwrap().len(), 2);
+        assert_eq!(r.deposits.lock().unwrap().len(), 0);
+        // the scanner re-scans the ledger: settled, not pooled again
+        let o = r.deposits.lock().unwrap().offer([1; 32], 10, vec![1; 10], Instant::now());
+        assert_eq!(o, crate::log_deposit::Offered::Settled);
+    }
+
+    #[tokio::test]
+    async fn a_deposit_refused_for_now_waits_and_one_refused_for_good_is_dropped() {
+        let pf = leak(PF {
+            clock: NOW,
+            ..Default::default()
+        });
+        pf.dep_answers
+            .lock()
+            .unwrap()
+            .extend([Some(crate::log_deposit::rc::NOT_ARMED), Some(-1086)]);
+        let r = rig_e1(pf, true, None, None);
+        pool(&r, 1, 10);
+        pool(&r, 2, 11);
+        for _ in 0..3 {
+            assert!(matches!(ask(&r, place()).await, Reply::Committed { .. }));
+        }
+        assert_eq!(
+            pf.dep_adds.lock().unwrap().len(),
+            2,
+            "both tried once; the not-armed one waits RETRY_AFTER"
+        );
+        let mut p = r.deposits.lock().unwrap();
+        assert_eq!(p.len(), 1, "the stale one is gone, the not-armed one kept");
+        assert_eq!(
+            p.offer([2; 32], 11, vec![2; 10], Instant::now()),
+            crate::log_deposit::Offered::Settled
+        );
+        assert_eq!(
+            p.offer([1; 32], 10, vec![1; 10], Instant::now()),
+            crate::log_deposit::Offered::Known
+        );
+    }
+
+    #[tokio::test]
+    async fn deposits_take_only_the_side_blob_slots_left() {
+        let pf = leak(PF {
+            clock: NOW,
+            ..Default::default()
+        });
+        let r = rig_e1(pf, true, None, None);
+        for i in 0..(MAX_SIDE_BLOBS as u8 + 3) {
+            pool(&r, i + 1, u32::from(i));
+        }
+        until("two batches", || pf.dep_adds.lock().unwrap().len() == MAX_SIDE_BLOBS + 3).await;
+        let adds = pf.dep_adds.lock().unwrap().clone();
+        assert!(adds[..MAX_SIDE_BLOBS].iter().all(|(b, _)| *b == 1));
+        assert!(adds[MAX_SIDE_BLOBS..].iter().all(|(b, _)| *b == 2));
     }
 
     #[tokio::test]

@@ -22,6 +22,7 @@ mod leader_gate; // O-H3 — validator leader-gate provenance decision (extracte
 mod log_api; // 10d-1c: the order API in log mode (owner-signed orders to the producer; legacy unreachable)
 mod log_client; // client for the enclave's replicated-log routes
 mod log_election; // 10d-1b: Raft-style host terms for the log leader (liveness only; the enclave fences by term)
+mod log_deposit; // E4: SPV deposit proofs pooled for the replicated log's producer
 mod log_entry; // canonical encoding of the trading entries (PLACE/CANCEL with inline owner authority, FILL)
 mod log_follower; // applies the replicated log in seq order; persists before APPLIED; alarms and halts
 mod log_genesis; // inc 11 / 10d-1 S2: the genesis descriptor, its owner signature, and seeding one node
@@ -2950,6 +2951,9 @@ async fn main() -> Result<()> {
     };
     p2p_node.set_member_peers(members.clone());
 
+    // #225 E4: in log mode the deposit scanner pools its proofs here and the producing leader carries
+    // them into the log; None (legacy mode) keeps the direct deposit ecall.
+    let mut log_deposit_pool: Option<log_deposit::SharedPool> = None;
     // The replicated log: decided BEFORE any peer is dialled. An enclave in log mode with this node
     // missing member peers, the log store or a local signer is a refusal to start (election and signing
     // are open to any peer without member peers).
@@ -3064,6 +3068,8 @@ async fn main() -> Result<()> {
                         .await
                     });
                 }
+                let deposit_pool: log_deposit::SharedPool = Default::default();
+                log_deposit_pool = Some(deposit_pool.clone());
                 let same_platform = cli.log_xfer_same_platform;
                 let peers = log_node::other_members(&members, &p2p_node.peer_id);
                 let follower = log_follower::Follower::new(
@@ -3152,6 +3158,7 @@ async fn main() -> Result<()> {
                             wall_ripple_secs,
                             manifests: Some(&manifests),
                             e1_refresh: Duration::from_secs(60),
+                            deposits: Some(deposit_pool),
                         }),
                         xfer: Some(log_node::XferParts {
                             enclave: &enclave,
@@ -3709,9 +3716,13 @@ async fn main() -> Result<()> {
             buffer.clone(),
         ));
         if let Some(dcfg) = deposit_cfg {
+            let sink = match log_deposit_pool.clone() {
+                Some(pool) => deposit_spv::DepositSink::Log(pool),
+                None => deposit_spv::DepositSink::Enclave(perp.clone()),
+            };
             tokio::spawn(deposit_spv::run_deposit_scanner(
                 dcfg,
-                perp.clone(),
+                sink,
                 buffer.clone(),
             ));
             info!("deposit-spv ENABLED — scanner PER-NODE (each node SPV-verifies + credits its own enclave; E 2026-10-14)");
