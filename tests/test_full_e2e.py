@@ -157,7 +157,7 @@ def test_resting_orders():
     subprocess.Popen(
         "cd /tmp/perp-9088 && nohup ./perp-dex-orchestrator "
         "--enclave-url https://localhost:9088/v1 --api-listen 127.0.0.1:3000 --priority 0 "
-        "--database-url postgres://perp:perp_dex_2026@localhost/perp_dex "
+        "--database-url postgres://perp:${PERP_DB_PASSWORD}@localhost/perp_dex "
         "--escrow-address r33cKcGyCZH6x2RRxmSkVfcjKHX3Z3pPEh "
         "--signers-config /tmp/perp-9088/multisig_escrow.json "
         "> orch.log 2>&1 < /dev/null &",

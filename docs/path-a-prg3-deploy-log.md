@@ -1122,11 +1122,11 @@ perp-dex-orchestrator` on this node only.)
 
 ```
 === 20.71.184.176 ===
-exec ./perp-dex-orchestrator   --enclave-url https://localhost:9088/v1   --api-listen 0.0.0.0:3000   --priority 0   --escrow-address rhKdcEZX3sL1FMSydxZZpto7NnNDBr4bXY   --xrpl-url https://s.altnet.rippletest.net:51234   --p2p-listen /ip4/0.0.0.0/tcp/4001   --p2p-peers /ip4/20.224.243.60/tcp/4001,/ip4/52.236.130.102/tcp/4001   --database-url postgres://perp:perp_dex_2026@localhost/perp_dex   --shards-config /home/azureuser/perp/shards.toml \
+exec ./perp-dex-orchestrator   --enclave-url https://localhost:9088/v1   --api-listen 0.0.0.0:3000   --priority 0   --escrow-address rhKdcEZX3sL1FMSydxZZpto7NnNDBr4bXY   --xrpl-url https://s.altnet.rippletest.net:51234   --p2p-listen /ip4/0.0.0.0/tcp/4001   --p2p-peers /ip4/20.224.243.60/tcp/4001,/ip4/52.236.130.102/tcp/4001   --database-url postgres://perp:${PERP_DB_PASSWORD}@localhost/perp_dex   --shards-config /home/azureuser/perp/shards.toml \
 === 20.224.243.60 ===
-exec ./perp-dex-orchestrator   --enclave-url https://localhost:9088/v1   --api-listen 0.0.0.0:3000   --priority 1   --escrow-address rhKdcEZX3sL1FMSydxZZpto7NnNDBr4bXY   --xrpl-url https://s.altnet.rippletest.net:51234   --p2p-listen /ip4/0.0.0.0/tcp/4001   --p2p-peers /ip4/20.71.184.176/tcp/4001,/ip4/52.236.130.102/tcp/4001   --database-url postgres://perp:perp_dex_2026@localhost/perp_dex   --shards-config /home/azureuser/perp/shards.toml \
+exec ./perp-dex-orchestrator   --enclave-url https://localhost:9088/v1   --api-listen 0.0.0.0:3000   --priority 1   --escrow-address rhKdcEZX3sL1FMSydxZZpto7NnNDBr4bXY   --xrpl-url https://s.altnet.rippletest.net:51234   --p2p-listen /ip4/0.0.0.0/tcp/4001   --p2p-peers /ip4/20.71.184.176/tcp/4001,/ip4/52.236.130.102/tcp/4001   --database-url postgres://perp:${PERP_DB_PASSWORD}@localhost/perp_dex   --shards-config /home/azureuser/perp/shards.toml \
 === 52.236.130.102 ===
-exec ./perp-dex-orchestrator   --enclave-url https://localhost:9088/v1   --api-listen 0.0.0.0:3000   --priority 2   --escrow-address rhKdcEZX3sL1FMSydxZZpto7NnNDBr4bXY   --xrpl-url https://s.altnet.rippletest.net:51234   --p2p-listen /ip4/0.0.0.0/tcp/4001   --p2p-peers /ip4/20.71.184.176/tcp/4001,/ip4/20.224.243.60/tcp/4001   --database-url postgres://perp:perp_dex_2026@localhost/perp_dex   --shards-config /home/azureuser/perp/shards.toml \
+exec ./perp-dex-orchestrator   --enclave-url https://localhost:9088/v1   --api-listen 0.0.0.0:3000   --priority 2   --escrow-address rhKdcEZX3sL1FMSydxZZpto7NnNDBr4bXY   --xrpl-url https://s.altnet.rippletest.net:51234   --p2p-listen /ip4/0.0.0.0/tcp/4001   --p2p-peers /ip4/20.71.184.176/tcp/4001,/ip4/20.224.243.60/tcp/4001   --database-url postgres://perp:${PERP_DB_PASSWORD}@localhost/perp_dex   --shards-config /home/azureuser/perp/shards.toml \
 ```
 
 ### A.5.7 start orchestrators — 2026-05-11T13:29:11Z
