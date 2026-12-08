@@ -600,6 +600,9 @@ mod tests {
             (Some(vec![9u8; HEAD_REPORT_LEN_V4]), 3),
             (Some(vec![9u8; HEAD_REPORT_LEN_V5]), 4),
         ] {
+            if let Some(b) = &res {
+                assert!(head_report_len_ok(b.len()), "{} bytes", b.len());
+            }
             let mut buf = Cursor::new(Vec::new());
             c.write_response(&p, &mut buf, res.clone()).await.unwrap();
             let bytes = buf.into_inner();
