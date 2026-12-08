@@ -8,6 +8,7 @@ mod admin_listen;
 mod api;
 mod attested_clock;
 mod auth;
+mod balance_pages; // the enclave balance route, read page by page (positions_offset / positions_next)
 mod bind_auth; // REQ-20: the binder's PERP_BIND_AUTH_v1 statement (deposit binding)
 mod bootstrap_http;
 mod bootstrap_join;

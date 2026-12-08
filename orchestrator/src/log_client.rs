@@ -511,6 +511,10 @@ impl LogClient {
             .await
     }
 
+    async fn get_owned(&self, path: String) -> Result<Value, LogError> {
+        self.get(&path).await
+    }
+
     fn shape<T>(v: Value, f: impl FnOnce(&Value) -> Result<T>) -> Result<T, LogError> {
         f(&v).map_err(|e| LogError::Http {
             status: 200,
@@ -668,7 +672,7 @@ impl LogClient {
                 body: "user id is not a plain account id".into(),
             });
         }
-        let v = self.get(&format!("/perp/balance?user_id={user}")).await?;
+        let v = self.balance_all(user).await?;
         Self::shape(v, |v| {
             let ps = v
                 .pointer("/data/positions")
@@ -687,8 +691,9 @@ impl LogClient {
         })
     }
 
-    /// 10d-1d R1: `user`'s balance and positions from the enclave (`/perp/balance` `data`), or `None`
-    /// when the enclave has none for it (the route answers 500 without a code for an unknown account).
+    /// 10d-1d R1: `user`'s balance and positions from the enclave (`/perp/balance` `data`, every
+    /// page of positions), or `None` when the enclave has none for it (the route answers 500
+    /// without a code for an unknown account, on the first page).
     pub async fn balance(&self, user: &str) -> Result<Option<Value>, LogError> {
         if !plain_account_id(user) {
             return Err(LogError::Http {
@@ -696,13 +701,38 @@ impl LogClient {
                 body: "user id is not a plain account id".into(),
             });
         }
-        match self.get(&format!("/perp/balance?user_id={user}")).await {
+        match self.balance_all(user).await {
             Ok(v) => Self::shape(v, |v| {
                 v.get("data").cloned().context("missing data").map(Some)
             }),
             Err(LogError::Http { status: 500, .. }) => Ok(None),
             Err(e) => Err(e),
         }
+    }
+
+    /// The balance route's whole answer with every page of `user`'s positions merged
+    /// (`crate::balance_pages`). Only the first page's error passes through as it came (so an
+    /// unknown account stays a 500); a later page's 500 is reported as 502, never as "no account".
+    async fn balance_all(&self, user: &str) -> Result<Value, LogError> {
+        use crate::balance_pages::{balance_path, walk, WalkError};
+        walk(|off| self.get_owned(balance_path(user, off)))
+            .await
+            .map_err(|e| match e {
+                WalkError::Fetch { page: 0, err, .. } => err,
+                WalkError::Fetch {
+                    err: LogError::Http { status: 500, body },
+                    page,
+                    offset,
+                } => LogError::Http {
+                    status: 502,
+                    body: format!("balance page {page} (positions_offset {offset}): {body}"),
+                },
+                WalkError::Fetch { err, .. } => err,
+                WalkError::Shape(m) => LogError::Http {
+                    status: 200,
+                    body: m,
+                },
+            })
     }
 
     pub async fn book(&self, offset: u32, limit: u32) -> Result<BookPage, LogError> {
@@ -1705,6 +1735,54 @@ mod tests {
     #[test]
     fn non_loopback_url_is_refused() {
         assert!(LogClient::new("https://10.0.0.5:9088/v1").is_err());
+    }
+
+    /// The balance route read page by page: 0, 1, 64, 65 and 8000 positions all come back whole,
+    /// through `balance` and `position_size` alike; an enclave that ignores positions_offset (and
+    /// so answers the whole list, or 409 past one page) still reads as before.
+    #[tokio::test]
+    async fn balance_and_position_size_walk_every_page() {
+        use crate::balance_pages::tests::serve_fake_enclave;
+        use std::sync::atomic::Ordering;
+        for (n, pages) in [(0u32, 1u32), (1, 1), (64, 1), (65, 2), (8000, 125)] {
+            let (url, calls) = serve_fake_enclave(n, true).await;
+            let c = LogClient::new(&url).unwrap();
+            let d = c.balance("rAlice").await.unwrap().unwrap();
+            let ps = d["positions"].as_array().unwrap();
+            assert_eq!(ps.len(), n as usize, "n={n}");
+            for (i, p) in ps.iter().enumerate() {
+                assert_eq!(p["position_id"], json!(1000 + i as u64), "n={n}");
+            }
+            assert_eq!(calls.load(Ordering::SeqCst), pages, "n={n}");
+            if n > 0 {
+                // the last position lives on the last page
+                assert_eq!(
+                    c.position_size("rAlice", 1000 + n - 1).await.unwrap(),
+                    Some(100_000_000),
+                    "n={n}"
+                );
+            }
+            assert_eq!(c.position_size("rAlice", 999).await.unwrap(), None);
+            assert_eq!(c.balance("rNobody").await.unwrap(), None);
+        }
+        // an enclave that predates paging
+        let (url, calls) = serve_fake_enclave(3, false).await;
+        let c = LogClient::new(&url).unwrap();
+        assert_eq!(
+            c.balance("rAlice").await.unwrap().unwrap()["positions"]
+                .as_array()
+                .unwrap()
+                .len(),
+            3
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            c.position_size("rAlice", 1002).await.unwrap(),
+            Some(100_000_000)
+        );
+        let (url, _) = serve_fake_enclave(65, false).await;
+        let c = LogClient::new(&url).unwrap();
+        assert!(c.balance("rAlice").await.is_err());
     }
 
     /// 10d-1d R1: the enclave's balance answer, an unknown account (500 without a code), and an id that

@@ -1338,6 +1338,25 @@ mod tests {
         heads: &[crate::log_client::ReadHead],
         max_seen: Option<u64>,
     ) -> (Router, Arc<crate::log_node::LogHealth>) {
+        let reads = FakeReads {
+            heads: std::sync::Mutex::new(heads.iter().copied().collect()),
+            book: vec![
+                bo(1, "rAlice", 1, 2 * E8, 10 * E8, 4 * E8),
+                bo(2, "rBob", 1, 2 * E8, 3 * E8, 0),
+                bo(3, "rBob", 1, 3 * E8, E8, 0),
+                bo(4, "rAlice", 2, 5 * E8, 2 * E8, 0),
+                bo(5, "rBob", 2, 4 * E8, E8, E8),
+            ],
+            balances: [("rAlice".to_string(), json!({"margin": "7.00000000"}))].into(),
+        };
+        read_app_with(producing, max_seen, Arc::new(reads))
+    }
+
+    fn read_app_with(
+        producing: bool,
+        max_seen: Option<u64>,
+        reads: Arc<dyn LogReads>,
+    ) -> (Router, Arc<crate::log_node::LogHealth>) {
         let cell: LogApiCell = Arc::new(OnceLock::new());
         let (tx, _rx) = mpsc::channel::<Pending>(8);
         let (lt, lr) = watch::channel(Leadership {
@@ -1351,24 +1370,13 @@ mod tests {
             s.max_seen_seq = max_seen;
             s.final_seq = Some(3);
         });
-        let reads = FakeReads {
-            heads: std::sync::Mutex::new(heads.iter().copied().collect()),
-            book: vec![
-                bo(1, "rAlice", 1, 2 * E8, 10 * E8, 4 * E8),
-                bo(2, "rBob", 1, 2 * E8, 3 * E8, 0),
-                bo(3, "rBob", 1, 3 * E8, E8, 0),
-                bo(4, "rAlice", 2, 5 * E8, 2 * E8, 0),
-                bo(5, "rBob", 2, 4 * E8, E8, E8),
-            ],
-            balances: [("rAlice".to_string(), json!({"margin": "7.00000000"}))].into(),
-        };
         let _ = cell.set(LogApi {
             queue: tx,
             leadership: lr,
             wall_ripple_secs: || NOW,
             reply_timeout: Duration::from_secs(2),
             store_dir: "/nonexistent/log-store".into(),
-            reads: Arc::new(reads),
+            reads,
             health: health.clone(),
             withdraw: None,
         });
@@ -1381,6 +1389,40 @@ mod tests {
     async fn get_json(r: &Router, uri: &str) -> (StatusCode, serde_json::Value) {
         let (st, b) = call(r, "GET", uri, json!({})).await;
         (st, serde_json::from_str(&b).unwrap_or(json!(b)))
+    }
+
+    /// The public balance read returns every open position: the node's enclave client walks the
+    /// balance route page by page (8000 positions = 125 pages), and an unknown account stays 404.
+    #[tokio::test]
+    async fn the_public_balance_read_returns_every_position() {
+        struct EnclaveReads(crate::log_client::LogClient);
+        #[async_trait::async_trait]
+        impl LogReads for EnclaveReads {
+            async fn read_head(&self) -> Result<crate::log_client::ReadHead, LogError> {
+                Ok(clean_head(5))
+            }
+            async fn book(&self) -> Result<Vec<BookOrder>, LogError> {
+                Ok(vec![])
+            }
+            async fn balance(&self, user: &str) -> Result<Option<serde_json::Value>, LogError> {
+                LogReads::balance(&self.0, user).await
+            }
+        }
+        for n in [0u32, 65, 8000] {
+            let (url, _) = crate::balance_pages::tests::serve_fake_enclave(n, true).await;
+            let c = crate::log_client::LogClient::new(&url).unwrap();
+            let (r, _) = read_app_with(false, Some(5), Arc::new(EnclaveReads(c)));
+            let (st, v) = get_json(&r, "/v1/account/balance?user_id=rAlice").await;
+            assert_eq!(st, StatusCode::OK, "{v}");
+            let ps = v["data"]["positions"].as_array().unwrap();
+            assert_eq!(ps.len(), n as usize);
+            assert_eq!(v["data"]["positions_total"], json!(n));
+            if n > 0 {
+                assert_eq!(ps[n as usize - 1]["position_id"], json!(1000 + n - 1));
+            }
+            let (st, _) = get_json(&r, "/v1/account/balance?user_id=rNobody").await;
+            assert_eq!(st, StatusCode::NOT_FOUND);
+        }
     }
 
     #[tokio::test]
