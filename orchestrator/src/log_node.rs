@@ -183,6 +183,11 @@ impl Enclave for EnclaveAdapter {
             .abandon(batch, nacks, &self.account_id, &self.session_key)
             .await
     }
+    async fn cosign(&self, batch: &[u8], auth: &[u8], share: &[u8]) -> Result<Vec<u8>, LogError> {
+        self.client
+            .cosign(batch, auth, share, &self.account_id, &self.session_key)
+            .await
+    }
 }
 
 #[async_trait]
@@ -536,6 +541,9 @@ pub struct LogStatus {
     /// Retiring an uncertified head batch of this node's own (NACK / ABANDON): its state, the NACKs
     /// collected, the last refusal code and the last batch retired.
     pub abandon: crate::log_follower::AbandonStatus,
+    /// #282: this node's own share over a batch it built, signed by a cosign against another member's
+    /// share: its state, the calls, and the own batches left uncosigned because they went stale first.
+    pub cosign: crate::log_follower::CosignStatus,
     #[serde(skip)]
     amnesic_at: Option<Instant>,
 }
@@ -707,6 +715,7 @@ impl LogHealth {
             }
             s.view_hold = hold;
             s.abandon = f.abandon_status();
+            s.cosign = f.cosign_status();
             for a in alarms {
                 s.alarms_total = s.alarms_total.saturating_add(1);
                 if s.recent_alarms.len() == RECENT_ALARMS {
@@ -1745,6 +1754,9 @@ pub async fn run_follower(
                 share_check = None;
                 let _stall = StallGuard::new("share");
                 f.on_share_checked(p.enclave, c).await;
+                // #282: the first verified share of another member over this node's own batch is the
+                // witness its enclave cosigns against (at once, not at the next tick)
+                f.cosign_pending(p.enclave, p.net, Instant::now()).await;
                 p.health.record(&mut f, None, None, views.hold());
             }
             r = async { xfer_run.as_mut().expect("guarded").await }, if xfer_run.is_some() => {

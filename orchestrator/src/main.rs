@@ -3179,6 +3179,12 @@ async fn main() -> Result<()> {
         let signer = p2p_node
             .local_signer()
             .map(|s| (s.address.clone(), s.session_key.clone()));
+        // #282: this node's member key, so a batch it built before a restart of this process is still
+        // cosigned (without it the key is learned from this node's next commit)
+        let own_member_key: Option<[u8; 33]> = p2p_node
+            .local_signer()
+            .and_then(|s| hex::decode(s.compressed_pubkey.trim_start_matches("0x")).ok())
+            .and_then(|b| b.try_into().ok());
         let cfg = LogConfig {
             member_peers: !members.is_empty(),
             store_dir: cli.log_store_dir.is_some(),
@@ -3378,11 +3384,14 @@ async fn main() -> Result<()> {
                 if let Ok(mut p) = settle_pool.lock() {
                     p.set_members(peers.clone());
                 }
-                let follower = log_follower::Follower::new(
+                let mut follower = log_follower::Follower::new(
                     log_follower::FollowerCfg::default(),
                     log_node::other_members(&members, &p2p_node.peer_id),
                     store,
                 );
+                if let Some(k) = own_member_key {
+                    follower.set_own_key(k);
+                }
                 log_health.set_mode("follow");
                 let health = log_health.clone();
                 let views = log_view::ViewBook::new(p2p_node.peer_id, members.clone(), 256);

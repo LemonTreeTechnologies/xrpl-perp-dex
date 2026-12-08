@@ -100,6 +100,20 @@ pub mod rc {
     /// Install after ABANDON: the parent seq on another chain than the retired batch's parent, or the
     /// retired batch itself.
     pub const INSTALL_PARENT: i64 = -253;
+    /// Cosign (the leader's APPLIED share over its own head batch): the batch is not this node's head.
+    pub const COSIGN_NOT_HEAD: i64 = -257;
+    /// Cosign: this node's head batch was not built by this node.
+    pub const COSIGN_NOT_OWN: i64 = -258;
+    /// Cosign: the other member's share handed in is this node's own.
+    pub const COSIGN_SELF: i64 = -259;
+    /// The signing horizon after an enclave start: this node may not sign, or apply live, a batch at
+    /// this seq (it may have signed another one there before the start). A certificate catches it up.
+    /// Transient: it ends once the cluster has moved past the seq.
+    pub const HORIZON: i64 = -260;
+    /// ABANDON: this node signed an APPLIED share for its head batch; it never retires it.
+    pub const ABANDON_SIGNED: i64 = -261;
+    /// Cosign: the head batch is no longer live on this node's clock; it is never cosigned.
+    pub const COSIGN_STALE: i64 = -262;
     /// The ecall did not run (enclave not initialised, SGX status, malformed account on the host side).
     pub const NOT_RUN: i64 = -1000;
     /// HOST code, never an enclave's: 10d-1c Q-P5, this node's producer left a batch open in its
@@ -139,7 +153,7 @@ impl LogOutcome {
         match code {
             rc::OK => LogOutcome::Ok,
             rc::ALREADY_APPLIED => LogOutcome::AlreadyApplied,
-            rc::GAP | rc::NOT_YET | rc::STALE | rc::BAD_BLOB | rc::BAD_SIG => {
+            rc::GAP | rc::NOT_YET | rc::STALE | rc::BAD_BLOB | rc::BAD_SIG | rc::HORIZON => {
                 LogOutcome::Transient(code)
             }
             rc::DIVERGED
@@ -246,7 +260,8 @@ pub struct Committed {
     pub batch: Vec<u8>,
     /// This node's member signature over the batch.
     pub sig: Vec<u8>,
-    /// This node's APPLIED share for the batch.
+    /// This node's APPLIED share for the batch: empty from an enclave whose leader share is a cosign
+    /// (#282: the share is signed only against another member's share, [`LogClient::cosign`]).
     pub cert: Vec<u8>,
     /// This node's post-batch view digest: the share is signed over it.
     pub view: [u8; 32],
@@ -1033,6 +1048,31 @@ impl LogClient {
         Ok(())
     }
 
+    /// The leader's APPLIED share over its own head batch `batch` (`sig`: this node's member signature
+    /// entry over it, as commit returned it), signed by the enclave only against `share`, another
+    /// member's APPLIED share entry over the same batch and view, and only while the batch is live on
+    /// its clock. `Ok` is this node's share entry; a refusal comes back with its code (COSIGN_*).
+    pub async fn cosign(
+        &self,
+        batch: &[u8],
+        sig: &[u8],
+        share: &[u8],
+        account_id: &str,
+        session_key: &[u8; 32],
+    ) -> Result<Vec<u8>, LogError> {
+        let v = self
+            .post(
+                "/perp/log/cosign",
+                json!({"batch": hex::encode(batch), "sig": hex::encode(sig), "share": hex::encode(share), "account_id": account_id, "session_key": hex::encode(session_key)}),
+            )
+            .await?;
+        Self::shape(v, |v| {
+            let c = hexv(v, "cert")?;
+            anyhow::ensure!(!c.is_empty(), "a cosign without a share");
+            Ok(c)
+        })
+    }
+
     /// Inc 11: seed the log (one-way) from the owner-signed 52-byte genesis descriptor.
     pub async fn genesis_seed(&self, descriptor: &[u8], gov_sigs: &[u8]) -> Result<(), LogError> {
         self.post(
@@ -1205,6 +1245,33 @@ mod tests {
         ];
         assert_eq!(named.to_vec(), (-253..=-242).rev().collect::<Vec<i64>>());
         for c in named {
+            assert!(
+                crate::enclave_store_codes::lookup(c).is_none(),
+                "{c} is not a store code"
+            );
+        }
+    }
+
+    /// #282: the cosign codes and ABANDON of a signed head are refusals with their code (the follower
+    /// decides per code); the signing horizon (-260) is transient: a certificate lifts it on the apply.
+    #[test]
+    fn the_cosign_codes_are_refusals_and_the_horizon_is_transient() {
+        let named = [
+            rc::COSIGN_NOT_HEAD,
+            rc::COSIGN_NOT_OWN,
+            rc::COSIGN_SELF,
+            rc::HORIZON,
+            rc::ABANDON_SIGNED,
+            rc::COSIGN_STALE,
+        ];
+        assert_eq!(named.to_vec(), (-262..=-257).rev().collect::<Vec<i64>>());
+        for c in named {
+            let want = if c == rc::HORIZON {
+                LogOutcome::Transient(c)
+            } else {
+                LogOutcome::Refused(c)
+            };
+            assert_eq!(LogOutcome::from_rc(c), want, "code {c}");
             assert!(
                 crate::enclave_store_codes::lookup(c).is_none(),
                 "{c} is not a store code"
@@ -1590,6 +1657,20 @@ mod tests {
                 }),
             )
             .route(
+                "/v1/perp/log/cosign",
+                post(|Json(b): Json<Value>| async move {
+                    assert_eq!(b["batch"], "aa");
+                    assert_eq!(b["sig"], "bb");
+                    assert_eq!(b["account_id"], "0x11");
+                    assert_eq!(b["session_key"], "11".repeat(32));
+                    match b["share"].as_str() {
+                        Some("e1") => (StatusCode::OK, Json(json!({"status":"success","cert":"c5"}))),
+                        Some("e2") => (StatusCode::OK, Json(json!({"status":"success","cert":""}))),
+                        _ => (StatusCode::CONFLICT, Json(json!({"status":"error","ret":-262}))),
+                    }
+                }),
+            )
+            .route(
                 "/v1/perp/log/add",
                 post(|| async { (StatusCode::BAD_REQUEST, Json(json!({"status":"error","message":"entry"}))) }),
             )
@@ -1684,6 +1765,23 @@ mod tests {
             (cm.batch, cm.sig, cm.cert, cm.view),
             (vec![0xaa], vec![0xbb], vec![0xcc], [0xdd; 32])
         );
+        assert_eq!(
+            c.cosign(&[0xaa], &[0xbb], &[0xe1], "0x11", &k)
+                .await
+                .unwrap(),
+            vec![0xc5]
+        );
+        assert!(
+            matches!(
+                c.cosign(&[0xaa], &[0xbb], &[0xe2], "0x11", &k).await,
+                Err(LogError::Http { status: 200, .. })
+            ),
+            "a cosign answer without a share is malformed"
+        );
+        assert!(matches!(
+            c.cosign(&[0xaa], &[0xbb], &[0xe3], "0x11", &k).await,
+            Err(LogError::Enclave(LogOutcome::Refused(-262)))
+        ));
         let mut input = ApplyInput {
             batch: &[1],
             quote_blob: &[2],

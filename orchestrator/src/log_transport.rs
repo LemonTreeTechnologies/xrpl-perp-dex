@@ -373,7 +373,8 @@ impl libp2p::request_response::Codec for NackCodec {
 //
 // Two report lengths are carried, because the orchestrator is deployed onto the enclave it already runs
 // and must keep working once that enclave is swapped: the flag names the length (1 = the earlier report,
-// 2 = the report that also binds the allowlist head, 3 = the report that also carries the reporter's clock).
+// 2 = the report that also binds the allowlist head, 3 = the report that also carries the reporter's clock,
+// 4 = the report that also carries MAY_SIGN).
 // An earlier orchestrator knows only the flags of the enclaves it was built for.
 
 /// `perp_log.h` PERP_LOG_HEAD_REPORT_LEN before the allowlist head was bound: seq u64 | term u64 |
@@ -387,6 +388,10 @@ pub const HEAD_REPORT_LEN_V3: usize = 234;
 /// `perp_log.h` PERP_LOG_HEAD_REPORT_LEN with the reporter's clock: the V3 fields, then its attested
 /// clock u64 BE (offset 128) before the signature entry (domain PERPLOG4-HEAD-REPORT).
 pub const HEAD_REPORT_LEN_V4: usize = 242;
+/// `perp_log.h` PERP_LOG_HEAD_REPORT_LEN with MAY_SIGN: the V4 fields, then one byte (offset 136, 0 or 1:
+/// whether the reporter signed its head batch or may still sign it) before the signature entry (domain
+/// PERPLOG5-HEAD-REPORT). The host carries it unread; the rejoining enclave checks it.
+pub const HEAD_REPORT_LEN_V5: usize = 243;
 pub const HEAD_REPORT_CHALLENGE_LEN: usize = 32;
 
 /// A head-report answer: the peer's report, or `None` when it would not give one (not a member, its
@@ -408,7 +413,10 @@ pub struct HeadReportAsk {
 
 /// A head report of either length an enclave produces.
 pub fn head_report_len_ok(n: usize) -> bool {
-    n == HEAD_REPORT_LEN_V2 || n == HEAD_REPORT_LEN_V3 || n == HEAD_REPORT_LEN_V4
+    n == HEAD_REPORT_LEN_V2
+        || n == HEAD_REPORT_LEN_V3
+        || n == HEAD_REPORT_LEN_V4
+        || n == HEAD_REPORT_LEN_V5
 }
 
 /// The flag byte that announces a report of this length.
@@ -417,6 +425,7 @@ fn head_report_flag_for(n: usize) -> Option<u8> {
         HEAD_REPORT_LEN_V2 => Some(1),
         HEAD_REPORT_LEN_V3 => Some(2),
         HEAD_REPORT_LEN_V4 => Some(3),
+        HEAD_REPORT_LEN_V5 => Some(4),
         _ => None,
     }
 }
@@ -427,7 +436,7 @@ pub fn encode_head_report_response(r: Option<&[u8]>) -> anyhow::Result<Vec<u8>> 
         Some(b) => {
             let Some(flag) = head_report_flag_for(b.len()) else {
                 anyhow::bail!(
-                    "a head report is {HEAD_REPORT_LEN_V2}, {HEAD_REPORT_LEN_V3} or {HEAD_REPORT_LEN_V4} bytes, got {}",
+                    "a head report is {HEAD_REPORT_LEN_V2}, {HEAD_REPORT_LEN_V3}, {HEAD_REPORT_LEN_V4} or {HEAD_REPORT_LEN_V5} bytes, got {}",
                     b.len()
                 );
             };
@@ -440,13 +449,15 @@ pub fn encode_head_report_response(r: Option<&[u8]>) -> anyhow::Result<Vec<u8>> 
 }
 
 /// The flag byte: 0 = no report, 1 = a report of [`HEAD_REPORT_LEN_V2`] follows, 2 = one of
-/// [`HEAD_REPORT_LEN_V3`], 3 = one of [`HEAD_REPORT_LEN_V4`]. Anything else is malformed.
+/// [`HEAD_REPORT_LEN_V3`], 3 = one of [`HEAD_REPORT_LEN_V4`], 4 = one of [`HEAD_REPORT_LEN_V5`]. Anything
+/// else is malformed.
 pub fn head_report_flag(b: u8) -> anyhow::Result<Option<usize>> {
     match b {
         0 => Ok(None),
         1 => Ok(Some(HEAD_REPORT_LEN_V2)),
         2 => Ok(Some(HEAD_REPORT_LEN_V3)),
         3 => Ok(Some(HEAD_REPORT_LEN_V4)),
+        4 => Ok(Some(HEAD_REPORT_LEN_V5)),
         x => anyhow::bail!("head report flag {x}"),
     }
 }
@@ -587,6 +598,7 @@ mod tests {
             (Some(vec![9u8; HEAD_REPORT_LEN_V2]), 1),
             (Some(vec![9u8; HEAD_REPORT_LEN_V3]), 2),
             (Some(vec![9u8; HEAD_REPORT_LEN_V4]), 3),
+            (Some(vec![9u8; HEAD_REPORT_LEN_V5]), 4),
         ] {
             let mut buf = Cursor::new(Vec::new());
             c.write_response(&p, &mut buf, res.clone()).await.unwrap();
@@ -602,7 +614,7 @@ mod tests {
             HEAD_REPORT_LEN_V3 - 1,
             HEAD_REPORT_LEN_V3 + 1,
             HEAD_REPORT_LEN_V4 - 1,
-            HEAD_REPORT_LEN_V4 + 1,
+            HEAD_REPORT_LEN_V5 + 1,
         ] {
             assert!(!head_report_len_ok(n));
             let mut buf = Cursor::new(Vec::new());
@@ -612,20 +624,21 @@ mod tests {
                 .is_err());
         }
         // an unknown flag is malformed; a short body is an error, never a short report
-        let mut bad = vec![4u8];
-        bad.extend_from_slice(&[0u8; HEAD_REPORT_LEN_V4]);
+        let mut bad = vec![5u8];
+        bad.extend_from_slice(&[0u8; HEAD_REPORT_LEN_V5]);
         let mut r = Cursor::new(bad);
         assert!(
             c.read_response(&p, &mut r).await.is_err(),
-            "flag 4 with a full body"
+            "flag 5 with a full body"
         );
         for (flag, n) in [
             (1u8, HEAD_REPORT_LEN_V2),
             (2, HEAD_REPORT_LEN_V3),
             (3, HEAD_REPORT_LEN_V4),
+            (4, HEAD_REPORT_LEN_V5),
         ] {
             let mut short = vec![flag];
-            short.extend_from_slice(&[0u8; HEAD_REPORT_LEN_V4][..n - 1]);
+            short.extend_from_slice(&[0u8; HEAD_REPORT_LEN_V5][..n - 1]);
             let mut r = Cursor::new(short);
             assert!(c.read_response(&p, &mut r).await.is_err(), "flag {flag}");
         }
