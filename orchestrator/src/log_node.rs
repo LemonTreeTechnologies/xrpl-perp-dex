@@ -1012,6 +1012,11 @@ struct ProdState {
     e1_retry_at: Option<Instant>,
     /// the seq the C1 hold was last logged for (logged once per held seq)
     held_logged: Option<u64>,
+    /// the seq the C1 hold has held at, and since when (a hold past `C1_HOLD_STUCK` is logged as an error)
+    held_since: Option<(u64, Instant)>,
+    held_stuck_logged: Option<u64>,
+    /// the build gate's last hold reason (logged once per change)
+    gate_logged: Option<&'static str>,
     /// #225 G5: set-change proposals (E8/E9) held for whichever member leads (every member holds them)
     proposals: crate::log_propose::Book,
     /// upgrade tooling: the quiesce was logged (logged once per quiesce)
@@ -1740,7 +1745,13 @@ pub async fn run_follower(
                         continue;
                     }
                 }
-                f.set_leading(link.as_ref().is_some_and(|l| l.leadership.borrow().producing));
+                if let Some(l) = link.as_ref() {
+                    let lead = l.leadership.borrow().clone();
+                    f.set_leading(lead.producing);
+                    f.set_term(lead.term);
+                } else {
+                    f.set_leading(false);
+                }
                 let mut applied = 0usize;
                 loop {
                     let step = f.step(p.enclave, p.net, Instant::now()).await;
@@ -1851,6 +1862,10 @@ impl LeftOpen {
 /// awaits (a peer fetch, the enclave) the producer and the follower both wait.
 const LOOP_STALL_WARN: Duration = Duration::from_secs(2);
 
+/// A C1 hold that lasts this long is logged as an error: it is twice the enclave's live-application
+/// window (PERP_LOG_LAG_SECS = 60), after which no member can still sign either batch at the held seq.
+const C1_HOLD_STUCK: Duration = Duration::from_secs(120);
+
 /// Applied steps one follow round takes before it yields the node loop. A follower that is behind gets
 /// `Applied` from every step, so an unbounded round never returned: the tick (rejoin, R5', certificate
 /// sweep), inbound and produce branches starved, and final_seq froze. One step is already a full enclave
@@ -1960,6 +1975,25 @@ async fn produce_tick(
     }
     // C1: members disagree on the state with no majority: hold the next batch
     if let Some((seq, groups)) = views.hold_at() {
+        let since = match ps.held_since {
+            Some((q, t)) if q == seq => t,
+            _ => {
+                let t = Instant::now();
+                ps.held_since = Some((seq, t));
+                t
+            }
+        };
+        if since.elapsed() >= C1_HOLD_STUCK && ps.held_stuck_logged != Some(seq) {
+            ps.held_stuck_logged = Some(seq);
+            tracing::error!(
+                seq,
+                held_secs = since.elapsed().as_secs(),
+                "log producer: C1 hold has not cleared — members hold different uncertified batches at this \
+                 seq. Each can be certified only by a member that applies it within the enclave's live \
+                 window; once every copy is older than that window no certificate can form and the log \
+                 does not move without recovery"
+            );
+        }
         if ps.held_logged != Some(seq) {
             ps.held_logged = Some(seq);
             let groups: Vec<Vec<String>> = groups
@@ -1975,12 +2009,52 @@ async fn produce_tick(
         return;
     }
     ps.held_logged = None;
+    ps.held_since = None;
     // O-a: no batch S+1 before batch S is certified by 2 of 3 members. A leader cut off from the others
     // then strands at most its last batch (the orphan); it never builds a chain nobody else holds.
     let waits = f.store().last_seq().filter(|&s| !f.has_cert(s));
     p.health.update(|s| s.producer_waits_cert = waits);
     if waits.is_some() {
         return;
+    }
+    // Term start: adopt a member's batch at the next seq, or build only with a member at this node's head
+    // that can co-sign (Follower::prepare_build). Without it a new leader built a second batch at a seq
+    // a member already held, and with the third member behind neither batch could ever be certified.
+    match f
+        .prepare_build(p.enclave, p.net, lead.term, Instant::now())
+        .await
+    {
+        crate::log_follower::BuildGate::Go => {
+            ps.gate_logged = None;
+        }
+        crate::log_follower::BuildGate::Adopted { seq } => {
+            ps.gate_logged = None;
+            if let Ok(v) = p.enclave.view().await {
+                if v.seq == seq {
+                    let r = ViewReport {
+                        seq,
+                        chain_hash: v.chain_hash,
+                        digest: v.digest,
+                    };
+                    p.net.publish(Outgoing::view(&r)).await;
+                    let ev = views.add(p.me, r, seq);
+                    on_view_events(f, p.health, ev);
+                }
+            }
+            p.health
+                .record(f, Some(&Step::Applied { seq }), None, views.hold());
+            return;
+        }
+        crate::log_follower::BuildGate::Hold(why) => {
+            if ps.gate_logged != Some(why) {
+                ps.gate_logged = Some(why);
+                tracing::warn!(
+                    term = lead.term,
+                    "log producer: holding the next batch ({why})"
+                );
+            }
+            return;
+        }
     }
     let idle_due = ps.last_batch.is_none_or(|t| t.elapsed() >= pp.idle);
     let deposits_ready = pp.deposits.as_ref().is_some_and(|d| {
@@ -6058,3 +6132,7 @@ mod abort_recovery_tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "log_term_tie_tests.rs"]
+mod term_tie_tests;

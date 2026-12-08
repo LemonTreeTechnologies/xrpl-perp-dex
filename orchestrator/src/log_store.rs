@@ -42,6 +42,20 @@ pub fn batch_term(batch: &[u8]) -> Option<u64> {
         .ok()?;
     Some(u64::from_be_bytes(b))
 }
+
+/// Where the enclave's batch header carries the chain hash of the batch before it: 32 bytes at byte 24
+/// (`perp_log_apply_batch` compares them with its head's chain hash; a mismatch is a fork and fences).
+const BATCH_PREV_AT: usize = 24;
+
+/// The parent chain hash in a batch header, or `None` when the bytes are too short to hold one. The
+/// host reads it only to avoid handing its enclave a batch that does not extend its head (that apply
+/// would fence the node); the enclave checks it again.
+pub fn batch_prev(batch: &[u8]) -> Option<[u8; 32]> {
+    batch
+        .get(BATCH_PREV_AT..BATCH_PREV_AT + 32)?
+        .try_into()
+        .ok()
+}
 pub const MAX_QUOTE_BLOB_LEN: usize = 64 * 1024;
 pub const MAX_SIDE_BLOBS_LEN: usize = 2 * 1024 * 1024;
 pub const MAX_SIG_BUNDLE_LEN: usize = 16 * 1024;
