@@ -56,6 +56,14 @@ does not start a new batch until its previous one is final.
   re-sending the same signed order is safe. The holder's status shows the retired seq and chain hash
   in `log.abandon.last_abandoned_seq` and `log.abandon.last_abandoned_chain`; `log.abandon.state`,
   `nacks_collected`, `nacks_needed` and `last_refusal` show a retirement in progress.
+- Protocol update: the leader signs its own batch only after another member's signature over it has
+  reached it, and only while the batch is within the live window (60 s) on the leader's clock. The
+  leader and one other member are enough, so a batch still becomes final with one member down. When
+  that signature reaches the leader only after the window, the leader does not sign the batch: it
+  becomes final only if the third member signs it as well, and otherwise stays `stored` (the orphan
+  rule above applies). Status: `log.cosign.state` (`idle`, `waiting`, `retrying`, `cosigned`,
+  `stale`, `refused`), `log.cosign.seq`, `calls`, `cosigned`, `stale`, `last_stale_seq` and
+  `last_refusal`. A member never retires a batch it signed: `log.abandon.state` is then `signed`.
 
 ## WebSocket channel `log`
 
