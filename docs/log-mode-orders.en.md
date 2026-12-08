@@ -49,6 +49,13 @@ does not start a new batch until its previous one is final.
   ask again later or ask the third member.
 - A node whose own batch the cluster replaced stops, and its status shows `log.orphaned_seq` and
   `log.orphaned_term`.
+- A batch that two members hold in different versions at one seq, and that stays without a
+  certificate for twice the live window (2 × 60 s), is retired by its holder with the other members'
+  NACKs; the cluster then puts a fresh batch at that seq. The orphan rule above covers it unchanged:
+  an entry in a retired batch is not in the log (`final` at S answers with another chain hash), and
+  re-sending the same signed order is safe. The holder's status shows the retired seq and chain hash
+  in `log.abandon.last_abandoned_seq` and `log.abandon.last_abandoned_chain`; `log.abandon.state`,
+  `nacks_collected`, `nacks_needed` and `last_refusal` show a retirement in progress.
 
 ## WebSocket channel `log`
 
