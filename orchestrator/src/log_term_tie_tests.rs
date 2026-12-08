@@ -25,7 +25,8 @@
 //! - #282 (W) the witnessed leader share: commit signs NO APPLIED share; the author's share is a COSIGN
 //!   (`perp_log_cosign_verdict`), signed only over its own head batch (-257), only for a batch it built
 //!   (-258), only against ANOTHER member's verified APPLIED share over the same batch and view (-259 for
-//!   its own, BAD_SIG for none), and only while the batch is live on its clock (-262). Every share it
+//!   its own, BAD_SIG for none), and never over a head it PROMISED not to sign (-262: it reported MAY_SIGN
+//!   0 for it, `head_report_may_sign`; gen15 G6: no live-window check at cosign). Every share it
 //!   signs (live apply or cosign) is recorded SIGNED, and a holder never ABANDONs a head it signed
 //!   (-261);
 //! - #282 (b) the witnessed apply: a batch stale on this enclave's clock is applied and signed on ONE
@@ -276,6 +277,9 @@ struct St {
     signed: HashSet<(u64, [u8; 32])>,
     /// #282 the signing horizon of this start (None: no restart under test)
     horizon: Option<Horizon>,
+    /// gen15 G6: the PROMISED records: every head this enclave reported MAY_SIGN 0 for (sealed with
+    /// the report); it never cosigns one
+    promised: HashSet<(u64, [u8; 32])>,
 }
 
 /// #282 (H): what a restarted node may sign (or apply live) at or below `hi`.
@@ -399,6 +403,7 @@ impl Sim {
                 refusals: HashMap::new(),
                 signed: HashSet::new(),
                 horizon: None,
+                promised: HashSet::new(),
             }),
             abandon_calls: Mutex::new(0),
             skew_ms: std::sync::atomic::AtomicU64::new(0),
@@ -436,6 +441,10 @@ impl Sim {
             Some(_) => return Err(rc::COSIGN_NOT_OWN),
             None => return Err(rc::BAD_SIG),
         }
+        // gen15 G6: a head this enclave promised never to sign (a MAY_SIGN 0 report), before the share
+        if st.promised.contains(&(seq, chain)) {
+            return Err(rc::COSIGN_STALE);
+        }
         let (Some(pkey), Some(&len)) = (share.get(..33), share.get(33)) else {
             return Err(rc::MALFORMED);
         };
@@ -452,12 +461,32 @@ impl Sim {
         if st.horizon.is_some_and(|h| !h.allows(seq, &chain)) {
             return Err(rc::HORIZON);
         }
-        if !self.live(t) {
-            return Err(rc::COSIGN_STALE);
-        }
+        let _ = t; // gen15 G6: no live-window check here; the promise refuses
         st.signed.insert((seq, chain));
         self.world.signs(self.me, seq, chain);
         Ok(sig_entry(self.me, &d))
+    }
+
+    /// D11.3 / #282 / gen15 G6: this enclave's head report's MAY_SIGN. 1 when it signed its head or the
+    /// head is still live on its clock; else 0, and the report first records (seals) the PROMISE never
+    /// to cosign that head. A fenced enclave answers no report.
+    pub(super) fn head_report_may_sign(&self) -> Result<u8, i64> {
+        let mut st = self.st.lock().unwrap();
+        if st.fenced {
+            return Err(rc::FENCED);
+        }
+        let head = (st.seq, st.chain);
+        if st.signed.contains(&head) {
+            return Ok(1);
+        }
+        if st.seq == 0 {
+            return Ok(0);
+        }
+        if self.live(st.t_batch) {
+            return Ok(1);
+        }
+        st.promised.insert(head);
+        Ok(0)
     }
 
     fn live(&self, t_batch: u64) -> bool {
@@ -628,6 +657,7 @@ impl Sim {
         }
         let refusals = std::mem::take(&mut st.refusals);
         let signed = std::mem::take(&mut st.signed);
+        let promised = std::mem::take(&mut st.promised);
         *st = St {
             seq,
             term,
@@ -638,6 +668,7 @@ impl Sim {
             refusals,
             signed,
             horizon: st.horizon,
+            promised,
         };
         Ok(())
     }

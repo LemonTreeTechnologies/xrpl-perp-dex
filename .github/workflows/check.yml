@@ -102,14 +102,14 @@ jobs:
   # self-test, which proves the gate is not vacuous (an inert edit is reported NOT red, a known
   # guard mutant IS red, bad anchors are refused).
   mutation-probes:
-    name: mutation probes (${{ matrix.shard == 0 && 'self-test' || format('shard {0}/6', matrix.shard) }})
+    name: mutation probes (${{ matrix.shard == 0 && 'self-test' || format('shard {0}/7', matrix.shard) }})
     needs: check
     runs-on: ubuntu-latest
     timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        shard: [0, 1, 2, 3, 4, 5, 6]
+        shard: [0, 1, 2, 3, 4, 5, 6, 7]
     defaults:
       run:
         working-directory: orchestrator
@@ -132,5 +132,5 @@ jobs:
           if [ "${{ matrix.shard }}" = 0 ]; then
             scripts/ci_mutation_probes.py --self-test
           else
-            scripts/ci_mutation_probes.py --shard ${{ matrix.shard }}/6
+            scripts/ci_mutation_probes.py --shard ${{ matrix.shard }}/7
           fi

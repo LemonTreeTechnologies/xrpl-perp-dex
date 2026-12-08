@@ -236,25 +236,70 @@ impl crate::log_rejoin::RejoinEnclave for EnclaveAdapter {
     }
 }
 
+/// What the head-report server asks of this node's enclave.
+#[async_trait]
+pub trait HeadReportEnclave: Send + Sync {
+    /// This node's enclave-signed head report over a member's challenge.
+    async fn head_report(&self, challenge: &[u8; 32]) -> Result<Vec<u8>, LogError>;
+    /// #282 (W): this node's APPLIED share over its own head batch, against another member's share.
+    async fn cosign(&self, batch: &[u8], auth: &[u8], share: &[u8]) -> Result<Vec<u8>, LogError>;
+}
+
+#[async_trait]
+impl HeadReportEnclave for EnclaveAdapter {
+    async fn head_report(&self, challenge: &[u8; 32]) -> Result<Vec<u8>, LogError> {
+        self.client
+            .head_report(challenge, &self.account_id, &self.session_key)
+            .await
+    }
+    async fn cosign(&self, batch: &[u8], auth: &[u8], share: &[u8]) -> Result<Vec<u8>, LogError> {
+        Enclave::cosign(self, batch, auth, share).await
+    }
+}
+
 /// D11.3: answer member peers' head-report requests with this node's enclave-signed report over THEIR
 /// challenge. A refusal (fenced, unsealed, off, amnesic peers asking) is answered with "no report".
-pub async fn serve_head_reports(
-    enclave: EnclaveAdapter,
+///
+/// R1: a report over a stale head this node did not sign says MAY_SIGN 0, and the enclave seals that as
+/// a promise never to cosign the head. So every batch in `cosigns` (this node's own batches with another
+/// member's share in hand) is cosigned FIRST, in this same handling: the enclave seals SIGNED for it and
+/// the report then says MAY_SIGN 1. The share the enclave returns is not published here; the follower's
+/// own cosign round asks again (a cosign of a SIGNED head is answered again) and publishes it.
+pub async fn serve_head_reports<E: HeadReportEnclave>(
+    enclave: E,
     mut asks: mpsc::Receiver<crate::log_transport::HeadReportAsk>,
+    cosigns: crate::log_follower::CosignBook,
 ) {
     while let Some(a) = asks.recv().await {
-        let r = match enclave
-            .client
-            .head_report(&a.challenge, &enclave.account_id, &enclave.session_key)
-            .await
-        {
-            Ok(r) => Some(r),
-            Err(e) => {
-                tracing::warn!("head report refused by this node's enclave: {e}");
-                None
-            }
-        };
+        let r = head_report_after_cosigns(&enclave, &cosigns, &a.challenge).await;
         let _ = a.reply.send(r);
+    }
+}
+
+/// R1: one head-report request: the pending cosigns first, then the report.
+pub async fn head_report_after_cosigns<E: HeadReportEnclave + ?Sized>(
+    enclave: &E,
+    cosigns: &crate::log_follower::CosignBook,
+    challenge: &[u8; 32],
+) -> Option<Vec<u8>> {
+    for p in cosigns.pending() {
+        match enclave.cosign(&p.batch, &p.auth, &p.share).await {
+            Ok(_) => tracing::info!(
+                seq = p.seq,
+                "log: cosigned this node's own batch before a head report (R1)"
+            ),
+            Err(e) => tracing::info!(
+                seq = p.seq,
+                "log: cosign before a head report not done: {e}"
+            ),
+        }
+    }
+    match enclave.head_report(challenge).await {
+        Ok(r) => Some(r),
+        Err(e) => {
+            tracing::warn!("head report refused by this node's enclave: {e}");
+            None
+        }
     }
 }
 

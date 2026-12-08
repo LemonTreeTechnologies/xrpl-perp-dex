@@ -3293,7 +3293,12 @@ async fn main() -> Result<()> {
                     account_id: account_id.clone(),
                     session_key,
                 };
-                tokio::spawn(log_node::serve_head_reports(reporter, ask_rx));
+                let cosign_book = log_follower::CosignBook::default();
+                tokio::spawn(log_node::serve_head_reports(
+                    reporter,
+                    ask_rx,
+                    cosign_book.clone(),
+                ));
                 // Retiring an uncertified batch: answer the other members' NACK requests from this
                 // enclave (it alone decides whether it may sign one).
                 let (nack_tx, nack_rx) = tokio::sync::mpsc::channel(4);
@@ -3396,6 +3401,7 @@ async fn main() -> Result<()> {
                     follower.set_own_key(k);
                 }
                 follower.set_witness_book(witness_book);
+                follower.set_cosign_book(cosign_book);
                 log_health.set_mode("follow");
                 let health = log_health.clone();
                 let views = log_view::ViewBook::new(p2p_node.peer_id, members.clone(), 256);

@@ -138,8 +138,10 @@ async fn with_cosign_the_leader_and_one_follower_certify_with_a_member_down() {
 }
 
 /// The late-share shape: node 0 (A) builds X at N, node 1 (B) applies it live and signs, and B's share
-/// reaches A only after X left the live window on A's clock. A's cosign is refused (-262) once, never
-/// asked again, and A relays B's share to the members at once. Returns N, X, A's announcement gossip
+/// reaches A only after X left the live window on A's clock AND after A answered a member's head report
+/// with MAY_SIGN 0 for X (gen15 G6: that report sealed A's promise never to cosign X; without it A
+/// cosigns the late share). A's cosign is refused (-262) once, never asked again, and A relays B's
+/// share to the members at once. Returns N, X, A's announcement gossip
 /// and what A published after the refusal (the relay).
 async fn late_share(c: &mut Cluster) -> (u64, LogRecord, Bus, Bus) {
     let n = c.head(0).seq + 1;
@@ -150,6 +152,11 @@ async fn late_share(c: &mut Cluster) -> (u64, LogRecord, Bus, Bus) {
     assert_eq!(step(c, 1).await, Step::Applied { seq: n });
     let bm = take_bus(c);
     tokio::time::sleep(LAG + Duration::from_millis(100)).await;
+    assert_eq!(
+        c.nodes[0].enc.head_report_may_sign(),
+        Ok(0),
+        "A reports MAY_SIGN 0 for its stale, unsigned X (and promises)"
+    );
     deliver_to(c, &shares_only(&bm), 0).await;
     assert_eq!((calls(c, 0) - c0, cosign_ok(c, 0) - ok0), (1, 0));
     let st = c.nodes[0].f.cosign_status();
@@ -414,10 +421,25 @@ async fn the_model_enclave_refuses_each_cosign_guard() {
     tokio::time::sleep(LAG + Duration::from_millis(100)).await;
     let vy = view_of(&y.chain_hash);
     let share = sig_entry(MEMBERS[1], &applied_digest(ny, t, &y.chain_hash, &vy));
+    // gen15 G6: a promise (a MAY_SIGN 0 head report) refuses the cosign, not the clock
+    assert_eq!(c.nodes[0].enc.head_report_may_sign(), Ok(0));
     assert_eq!(
         Sim::cosign(&c.nodes[0].enc, &y.batch, &y.sig_bundle, &share),
         Err(rc::COSIGN_STALE)
     );
+    // stale but never promised: cosigned on the late share (the late-share liveness case)
+    let (mut c, _) = settled().await;
+    let t = c.head(0).term;
+    let (z, zm) = build(&mut c, 0, t).await;
+    deliver_to(&mut c, &zm, 1).await;
+    let nz = z.seq;
+    assert_eq!(step(&mut c, 1).await, Step::Applied { seq: nz });
+    tokio::time::sleep(LAG + Duration::from_millis(100)).await;
+    let vz = view_of(&z.chain_hash);
+    let share = sig_entry(MEMBERS[1], &applied_digest(nz, t, &z.chain_hash, &vz));
+    assert!(Sim::cosign(&c.nodes[0].enc, &z.batch, &z.sig_bundle, &share).is_ok());
+    // a head it signed is never promised: MAY_SIGN 1
+    assert_eq!(c.nodes[0].enc.head_report_may_sign(), Ok(1));
 }
 
 /// An enclave view of node 0 whose cosign answers the scripted codes first (then the model's).
@@ -933,4 +955,170 @@ async fn a_new_producer_adopts_the_stale_batch_on_its_witness() {
         HashSet::from([MEMBERS[1], MEMBERS[2]])
     );
     c.world.check();
+}
+
+#[async_trait]
+impl crate::log_node::HeadReportEnclave for Sim {
+    async fn head_report(&self, _challenge: &[u8; 32]) -> Result<Vec<u8>, LogError> {
+        self.head_report_may_sign().map(|m| vec![m]).map_err(err)
+    }
+    async fn cosign(&self, batch: &[u8], auth: &[u8], share: &[u8]) -> Result<Vec<u8>, LogError> {
+        <Sim as Enclave>::cosign(self, batch, auth, share).await
+    }
+}
+
+/// R1's shape: node 0 (A) builds X at N, node 1 (B) applies it live, and B's share reaches A's
+/// follower (held as the witness for A's cosign) but A's cosign round has not run yet; then X leaves
+/// the live window on A's clock. Returns the cluster, N and X's chain hash.
+async fn share_held_then_stale() -> (Cluster, u64, [u8; 32]) {
+    let (mut c, _) = settled().await;
+    let n = c.head(0).seq + 1;
+    let t = c.head(0).term;
+    let (x, xm) = build(&mut c, 0, t).await;
+    deliver_to(&mut c, &xm, 1).await;
+    assert_eq!(step(&mut c, 1).await, Step::Applied { seq: n });
+    let bm = shares_only(&take_bus(&c));
+    for (from, g) in &bm {
+        let parsed = parse_gossip(&serde_json::to_vec(g).unwrap()).unwrap();
+        let author = c.sh.ids[*from];
+        let nd = &mut c.nodes[0];
+        nd.f.on_inbound(
+            &*nd.enc,
+            LogInbound {
+                author,
+                msg: parsed,
+            },
+        )
+        .await;
+    }
+    let pend = c.nodes[0].f.cosign_book().pending();
+    assert_eq!(
+        pend.iter().map(|p| p.seq).collect::<Vec<_>>(),
+        vec![n],
+        "B's share is held for A's cosign"
+    );
+    tokio::time::sleep(LAG + Duration::from_millis(100)).await;
+    (c, n, x.chain_hash)
+}
+
+/// R1: a member's head-report request reaches A while B's share is held: A's head-report server
+/// cosigns X FIRST (the enclave records SIGNED), so the report says MAY_SIGN 1 and nothing is
+/// promised; A's cosign round then publishes its share and X certifies. Fails if the report (and with
+/// it the promise) comes before the cosign.
+#[tokio::test]
+async fn r1_a_held_share_is_cosigned_before_a_head_report_can_promise() {
+    let (mut c, n, x) = share_held_then_stale().await;
+    let book = c.nodes[0].f.cosign_book();
+    let r = crate::log_node::head_report_after_cosigns(&*c.nodes[0].enc, &book, &[7; 32]).await;
+    assert_eq!(
+        r,
+        Some(vec![1]),
+        "MAY_SIGN 1: X was cosigned before the report"
+    );
+    let st = c.nodes[0].enc.st();
+    assert!(
+        st.promised.is_empty(),
+        "no promise sealed: {:?}",
+        st.promised
+    );
+    assert!(st.signed.contains(&(n, x)), "SIGNED before the report");
+    let nd = &mut c.nodes[0];
+    nd.f.cosign_pending(&*nd.enc, &nd.net, Instant::now()).await;
+    assert_eq!(c.nodes[0].f.cosign_status().state, "cosigned");
+    assert!(
+        c.cert_at(0, n).is_some(),
+        "X certifies on A's share and B's"
+    );
+    assert!(c.nodes[0].f.cosign_book().pending().is_empty());
+    c.world.check();
+}
+
+/// RED for R1: the same shape with the report answered BEFORE the cosign (no R1): A promises (MAY_SIGN
+/// 0 for its stale X), its cosign of B's share is then refused (-262), and X does not certify here.
+#[tokio::test]
+async fn red_without_r1_the_report_promises_first_and_the_cosign_is_refused() {
+    let (mut c, n, x) = share_held_then_stale().await;
+    assert_eq!(c.nodes[0].enc.head_report_may_sign(), Ok(0));
+    assert!(c.nodes[0].enc.st().promised.contains(&(n, x)));
+    let nd = &mut c.nodes[0];
+    nd.f.cosign_pending(&*nd.enc, &nd.net, Instant::now()).await;
+    let st = c.nodes[0].f.cosign_status();
+    assert_eq!(
+        (st.state, st.last_refusal),
+        ("stale", Some(rc::COSIGN_STALE))
+    );
+    assert!(c.cert_at(0, n).is_none());
+}
+
+/// R1 with nothing held: the report alone (no cosign call).
+#[tokio::test]
+async fn r1_with_no_held_share_the_report_alone() {
+    let (c, _) = settled().await;
+    let before = calls(&c, 0);
+    let book = c.nodes[0].f.cosign_book();
+    assert!(book.pending().is_empty());
+    let r = crate::log_node::head_report_after_cosigns(&*c.nodes[0].enc, &book, &[7; 32]).await;
+    assert!(r.is_some());
+    assert_eq!(calls(&c, 0), before, "no cosign asked");
+}
+
+/// gen15 G6 (O2), the tie: node 0 (A) holds its own X at N, node 2 (C) builds the competing Y at N in a
+/// higher term, and node 1 (B) applies Y live. B's share over Y reaches A: A keeps it as a witness
+/// although it is at A's own head seq (a competing batch), so A's NACK server declines a NACK over Y
+/// (a NACK signed first would bar A from ever applying Y on that share).
+#[tokio::test]
+async fn o2_a_share_over_a_competing_batch_at_its_head_seq_is_kept_as_a_witness() {
+    let (mut c, h) = settled().await;
+    let t = c.head(0).term;
+    let x = hold_own(&mut c, 0).await;
+    assert_eq!(x.seq, h + 1);
+    let (y, ym) = build(&mut c, 2, t + 1).await;
+    assert_eq!(y.seq, h + 1);
+    assert_ne!(y.chain_hash, x.chain_hash);
+    deliver_to(&mut c, &ym, 1).await;
+    assert_eq!(step(&mut c, 1).await, Step::Applied { seq: h + 1 });
+    let bm = shares_only(&take_bus(&c));
+    assert!(!bm.is_empty(), "B shares Y");
+    deliver_to(&mut c, &bm, 0).await;
+    let book = c.nodes[0].f.witness_book();
+    assert!(
+        book.holds_for(&y.batch),
+        "A holds B's share over the competing Y at its head seq"
+    );
+    assert!(book.declines_nack(&y.batch), "A's NACK server declines Y");
+    assert!(!book.holds_for(&x.batch), "never a witness over its own X");
+}
+
+/// gen15 G6 (O3): a member holding its head batch with its OWN share out (it applied it live and
+/// signed) is never put through a NACK round: its enclave never retires that head (-261), so no member
+/// is asked and the enclave's abandon is not called.
+#[tokio::test]
+async fn o3_a_head_this_node_shared_gets_no_abandon_round() {
+    let (mut c, h) = settled().await;
+    let t = c.head(0).term;
+    let (_x, xm) = build(&mut c, 0, t).await;
+    deliver_to(&mut c, &xm, 1).await;
+    assert_eq!(step(&mut c, 1).await, Step::Applied { seq: h + 1 });
+    take_bus(&c); // B's share reaches nobody: X stays uncertified
+    let t0 = Instant::now();
+    assert!(!try_abandon_at(&mut c, 1, t0).await);
+    tokio::time::sleep(2 * LAG + Duration::from_millis(100)).await;
+    let later = t0 + 2 * LAG + Duration::from_millis(100);
+    assert!(!try_abandon_at(&mut c, 1, later).await);
+    assert!(!try_abandon_at(&mut c, 1, later + Duration::from_millis(400)).await);
+    assert_eq!(
+        c.nodes[1].f.abandon_status().state,
+        "signed",
+        "B holds its own share over its head"
+    );
+    assert_eq!(
+        *c.sh.nack_asks.lock().unwrap(),
+        0,
+        "O3: no member asked for a NACK"
+    );
+    assert_eq!(
+        *c.nodes[1].enc.abandon_calls.lock().unwrap(),
+        0,
+        "O3: the enclave's abandon not called"
+    );
 }
