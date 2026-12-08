@@ -263,10 +263,21 @@ pub async fn serve_head_reports(
 pub async fn serve_nacks(
     enclave: EnclaveAdapter,
     mut asks: mpsc::Receiver<crate::log_transport::NackAsk>,
+    witnesses: crate::log_follower::WitnessBook,
 ) {
     use crate::log_client::LogOutcome;
     use crate::log_transport::NackResponse;
     while let Some(a) = asks.recv().await {
+        // #282 (b): this node holds another member's share over that batch and applies it on that
+        // share; a NACK signed first would leave the batch neither certifiable nor retirable
+        if witnesses.declines_nack(&a.req.batch) {
+            tracing::info!(
+                seq = crate::log_store::batch_seq(&a.req.batch),
+                "log: NACK declined: this node holds another member's share over that batch"
+            );
+            let _ = a.reply.send(NackResponse::None);
+            continue;
+        }
         let r = match enclave
             .client
             .nack(
@@ -2534,6 +2545,77 @@ pub fn other_members(members: &[PeerId], me: &PeerId) -> Vec<PeerId> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #282 (b): the NACK server never asks its enclave for a NACK over a batch this node holds another
+    /// member's share for (it applies the batch on that share); every other batch is asked as before.
+    #[tokio::test]
+    async fn the_nack_server_declines_a_batch_it_holds_a_witness_for() {
+        use crate::log_transport::{NackAsk, NackRequest, NackResponse};
+        use axum::{routing::post, Json, Router};
+        use sha2::{Digest, Sha256};
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let asked = std::sync::Arc::new(AtomicU64::new(0));
+        let a2 = asked.clone();
+        let app = Router::new().route(
+            "/v1/perp/log/nack",
+            post(move |Json(_): Json<serde_json::Value>| {
+                let a2 = a2.clone();
+                async move {
+                    a2.fetch_add(1, Ordering::SeqCst);
+                    Json(serde_json::json!({"status":"success","nack":"ab".repeat(crate::log_client::NACK_LEN)}))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let book = crate::log_follower::WitnessBook::default();
+        let batch = |seq: u64| {
+            let mut b = vec![0u8; 64];
+            b[8..16].copy_from_slice(&seq.to_be_bytes());
+            b
+        };
+        let held = batch(7);
+        book.insert(7, Sha256::digest(&held).into());
+        let (tx, rx) = mpsc::channel(4);
+        tokio::spawn(serve_nacks(
+            EnclaveAdapter {
+                client: crate::log_client::LogClient::new(&format!("http://{addr}/v1")).unwrap(),
+                account_id: "0x11".into(),
+                session_key: [1; 32],
+            },
+            rx,
+            book.clone(),
+        ));
+        let ask = |b: Vec<u8>| {
+            let tx = tx.clone();
+            async move {
+                let (reply, r) = tokio::sync::oneshot::channel();
+                tx.send(NackAsk {
+                    req: NackRequest {
+                        batch: b,
+                        sig_bundle: vec![1],
+                    },
+                    reply,
+                })
+                .await
+                .unwrap();
+                r.await.unwrap()
+            }
+        };
+        assert_eq!(
+            ask(held.clone()).await,
+            NackResponse::None,
+            "held: declined"
+        );
+        assert_eq!(asked.load(Ordering::SeqCst), 0, "its enclave was not asked");
+        // another batch at the same seq (another chain) is not the held one
+        let mut other = held.clone();
+        other[40] = 1;
+        assert!(matches!(ask(other).await, NackResponse::Nack(_)));
+        assert!(matches!(ask(batch(8)).await, NackResponse::Nack(_)));
+        assert_eq!(asked.load(Ordering::SeqCst), 2);
+    }
 
     fn head(on: bool) -> Probe {
         Probe::Head(Head {

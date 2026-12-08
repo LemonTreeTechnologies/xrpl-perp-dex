@@ -28,6 +28,9 @@
 //!   its own, BAD_SIG for none), and only while the batch is live on its clock (-262). Every share it
 //!   signs (live apply or cosign) is recorded SIGNED, and a holder never ABANDONs a head it signed
 //!   (-261);
+//! - #282 (b) the witnessed apply: a batch stale on this enclave's clock is applied and signed on ONE
+//!   APPLIED share of ANOTHER member over it (-264 on its own, BAD_SIG on none), never with a
+//!   certificate, never a batch it NACKed (-242), never outside the horizon (-260);
 //! - #282 (H) the signing horizon after an enclave start: at or below `hi` the node signs, and applies
 //!   live, only the pinned batch at `hi` (any batch at `hi` when free); anything else is -260, and a
 //!   quorum certificate catches it up (applied, never signed).
@@ -700,7 +703,32 @@ impl Enclave for Sim {
         if live && !in_horizon && i.cert_view.is_none() {
             return Err(err(rc::HORIZON));
         }
-        let live = live && in_horizon;
+        // #282 (b) the witnessed apply: a stale batch on ONE other member's share over it
+        if i.witness.is_some() && !i.cert_bundle.is_empty() {
+            return Err(err(rc::BAD_INPUT));
+        }
+        let mut witnessed = false;
+        if let (false, Some(w)) = (live, i.witness) {
+            let Some(cv) = i.cert_view else {
+                return Err(err(rc::BAD_INPUT));
+            };
+            let (Some(pkey), Some(&len)) = (w.get(..33), w.get(33)) else {
+                return Err(err(rc::MALFORMED));
+            };
+            let Some(sig) = w.get(34..34 + len as usize) else {
+                return Err(err(rc::MALFORMED));
+            };
+            match verify_entry(pkey, sig, &applied_digest(seq, term, &chain, cv)) {
+                Some(k) if k == self.me => return Err(err(rc::WITNESS_SELF)),
+                Some(_) => {}
+                None => return Err(err(rc::BAD_SIG)),
+            }
+            if !in_horizon {
+                return Err(err(rc::HORIZON));
+            }
+            witnessed = true;
+        }
+        let live = (live && in_horizon) || witnessed;
         if !live {
             let Some(cv) = i.cert_view else {
                 return Err(err(rc::STALE));
@@ -729,7 +757,7 @@ impl Enclave for Sim {
         st.chain = chain;
         st.t_batch = t;
         let v = view_of(&chain);
-        if !live && i.cert_view != Some(&v) {
+        if (!live || witnessed) && i.cert_view != Some(&v) {
             st.fenced_at = st.seq;
             st.fenced = true;
             return Err(err(rc::DIVERGED));
@@ -808,6 +836,8 @@ struct Shared {
     no_nack: Mutex<Vec<bool>>,
     /// NACK requests sent (by anyone).
     nack_asks: Mutex<u64>,
+    /// #282 (b) each member's witness book, as its NACK server reads it.
+    books: Vec<crate::log_follower::WitnessBook>,
 }
 
 struct SimNet {
@@ -846,6 +876,10 @@ impl Net for SimNet {
         let up = self.sh.up.lock().unwrap().clone();
         if !up[self.me] || !up[j] || self.sh.no_nack.lock().unwrap()[j] {
             bail!("unreachable");
+        }
+        // the member's NACK server, as `serve_nacks`: declined over a batch it holds a witness for
+        if self.sh.books[j].declines_nack(&req.batch) {
+            return Ok(NackResponse::None);
         }
         Ok(match self.sh.encs[j].nack(&req.batch, &req.sig_bundle) {
             Ok(b) => NackResponse::Nack(b),
@@ -919,6 +953,9 @@ impl Cluster {
             encs: encs.clone(),
             no_nack: Mutex::new(vec![false; 3]),
             nack_asks: Mutex::new(0),
+            books: (0..3)
+                .map(|_| crate::log_follower::WitnessBook::default())
+                .collect(),
         });
         let now = Instant::now();
         let nodes = (0..3)
@@ -940,8 +977,12 @@ impl Cluster {
                 ec.timeout = Duration::from_millis(300);
                 ec.stagger = Duration::from_millis(150);
                 ec.jitter = Duration::ZERO;
+                let mut f = Follower::new(cfg, peers, LogStore::open(dirs[i].path()).unwrap());
+                f.set_witness_book(sh.books[i].clone());
+                // as main.rs: this member's key from its signer
+                f.set_own_key(pk(MEMBERS[i]));
                 Node {
-                    f: Follower::new(cfg, peers, LogStore::open(dirs[i].path()).unwrap()),
+                    f,
                     el: Election::new(ec, Box::new(MemTerm::default()), 0, now).unwrap(),
                     enc: encs[i].clone(),
                     net: SimNet {

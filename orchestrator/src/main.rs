@@ -3298,6 +3298,8 @@ async fn main() -> Result<()> {
                 // enclave (it alone decides whether it may sign one).
                 let (nack_tx, nack_rx) = tokio::sync::mpsc::channel(4);
                 p2p_node.enable_nack_serve(nack_tx)?;
+                // #282 (b): the follower's witness book, read by the NACK server
+                let witness_book = log_follower::WitnessBook::default();
                 tokio::spawn(log_node::serve_nacks(
                     log_node::EnclaveAdapter {
                         client: log_client::LogClient::new(&cli.enclave_url)?,
@@ -3305,6 +3307,7 @@ async fn main() -> Result<()> {
                         session_key,
                     },
                     nack_rx,
+                    witness_book.clone(),
                 ));
                 // O-c: serve the other members' state-transfer requests from this enclave (never while
                 // this node is the producing leader).
@@ -3392,6 +3395,7 @@ async fn main() -> Result<()> {
                 if let Some(k) = own_member_key {
                     follower.set_own_key(k);
                 }
+                follower.set_witness_book(witness_book);
                 log_health.set_mode("follow");
                 let health = log_health.clone();
                 let views = log_view::ViewBook::new(p2p_node.peer_id, members.clone(), 256);

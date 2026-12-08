@@ -59,11 +59,14 @@ does not start a new batch until its previous one is final.
 - Protocol update: the leader signs its own batch only after another member's signature over it has
   reached it, and only while the batch is within the live window (60 s) on the leader's clock. The
   leader and one other member are enough, so a batch still becomes final with one member down. When
-  that signature reaches the leader only after the window, the leader does not sign the batch: it
-  becomes final only if the third member signs it as well, and otherwise stays `stored` (the orphan
-  rule above applies). Status: `log.cosign.state` (`idle`, `waiting`, `retrying`, `cosigned`,
-  `stale`, `refused`), `log.cosign.seq`, `calls`, `cosigned`, `stale`, `last_stale_seq` and
-  `last_refusal`. A member never retires a batch it signed: `log.abandon.state` is then `signed`.
+  that signature reaches the leader only after the window, the leader does not sign the batch; it
+  forwards that signature to the members at once, and the third member, for which the batch is also
+  past the window, applies the batch on it and signs, so the batch still becomes final. A member that
+  holds such a signature for a batch does not sign a request to retire that batch. Status:
+  `log.cosign.state` (`idle`, `waiting`, `retrying`, `cosigned`, `stale`, `refused`),
+  `log.cosign.seq`, `calls`, `cosigned`, `stale`, `last_stale_seq`, `last_refusal`, `relayed`,
+  `witnessed`, `witness_refusals`, `last_witness_refusal` and `nacks_declined`. A member never
+  retires a batch it signed: `log.abandon.state` is then `signed`.
 
 ## WebSocket channel `log`
 

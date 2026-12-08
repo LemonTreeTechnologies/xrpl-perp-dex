@@ -112,6 +112,8 @@ pub mod rc {
     pub const HORIZON: i64 = -260;
     /// ABANDON: this node signed an APPLIED share for its head batch; it never retires it.
     pub const ABANDON_SIGNED: i64 = -261;
+    /// Witnessed apply: the witness share handed in is this node's own.
+    pub const WITNESS_SELF: i64 = -264;
     /// Cosign: the head batch is no longer live on this node's clock; it is never cosigned.
     pub const COSIGN_STALE: i64 = -262;
     /// The ecall did not run (enclave not initialised, SGX status, malformed account on the host side).
@@ -443,7 +445,12 @@ pub struct ApplyInput<'a> {
     pub sig_bundle: &'a [u8],
     pub cert_bundle: &'a [u8],
     /// The view digest `cert_bundle` signs; required exactly when a certificate is passed.
+    /// With `witness`, the view that share signs.
     pub cert_view: Option<&'a [u8; 32]>,
+    /// #282 (b) the witnessed apply: ONE APPLIED share entry of ANOTHER member over this batch and
+    /// `cert_view`, for a batch stale on this node's clock (never with `cert_bundle`). The enclave then
+    /// applies and signs as on a live apply.
+    pub witness: Option<&'a [u8]>,
 }
 
 /// `capabilities.wd_settle_kind5` of a `/version` answer: true only when present and `true` (a missing
@@ -1149,22 +1156,22 @@ impl LogClient {
         account_id: &str,
         session_key: &[u8; 32],
     ) -> Result<Applied, LogError> {
-        let v = self
-            .post(
-                "/perp/log/apply",
-                json!({
-                    "batch": hex::encode(input.batch),
-                    "quote_blob": hex::encode(input.quote_blob),
-                    "market_id": input.market_id,
-                    "side_blobs": hex::encode(input.side_blobs),
-                    "sig_bundle": hex::encode(input.sig_bundle),
-                    "cert_bundle": hex::encode(input.cert_bundle),
-                    "cert_view": input.cert_view.map(hex::encode).unwrap_or_default(),
-                    "account_id": account_id,
-                    "session_key": hex::encode(session_key),
-                }),
-            )
-            .await?;
+        let mut body = json!({
+            "batch": hex::encode(input.batch),
+            "quote_blob": hex::encode(input.quote_blob),
+            "market_id": input.market_id,
+            "side_blobs": hex::encode(input.side_blobs),
+            "sig_bundle": hex::encode(input.sig_bundle),
+            "cert_bundle": hex::encode(input.cert_bundle),
+            "cert_view": input.cert_view.map(hex::encode).unwrap_or_default(),
+            "account_id": account_id,
+            "session_key": hex::encode(session_key),
+        });
+        // only when there is one: an enclave before the witnessed apply never sees the field
+        if let Some(w) = input.witness {
+            body["witness"] = json!(hex::encode(w));
+        }
+        let v = self.post("/perp/log/apply", body).await?;
         Self::shape(v, |v| {
             let share = hexv(v, "cert")?;
             // The enclave reports zeros when it could not compute its view; no view → no share.
@@ -1265,6 +1272,11 @@ mod tests {
             rc::COSIGN_STALE,
         ];
         assert_eq!(named.to_vec(), (-262..=-257).rev().collect::<Vec<i64>>());
+        assert_eq!(
+            LogOutcome::from_rc(rc::WITNESS_SELF),
+            LogOutcome::Refused(rc::WITNESS_SELF)
+        );
+        assert!(crate::enclave_store_codes::lookup(rc::WITNESS_SELF).is_none());
         for c in named {
             let want = if c == rc::HORIZON {
                 LogOutcome::Transient(c)
@@ -1696,8 +1708,15 @@ mod tests {
                         }
                         // the enclave could not compute its view: zeros, and then no share is used
                         Some(2) => (StatusCode::OK, Json(json!({"status":"success","cert":"cc","view":"00".repeat(32)}))),
+                        // the witnessed apply: the other member's share with the view it signs, no certificate
+                        Some(3) => {
+                            assert_eq!((b["witness"].as_str(), b["cert_bundle"].as_str()), (Some("e1e2"), Some("")));
+                            assert_eq!(b["cert_view"], "9a".repeat(32));
+                            (StatusCode::OK, Json(json!({"status":"success","cert":"c5","view":"77".repeat(32)})))
+                        }
                         _ => {
                             assert_eq!(b["cert_view"], "", "no certificate, no view");
+                            assert!(b.get("witness").is_none(), "no witness field without a witness");
                             (StatusCode::CONFLICT, Json(json!({"status":"error","ret":-62})))
                         }
                     }
@@ -1790,6 +1809,7 @@ mod tests {
             sig_bundle: &[3],
             cert_bundle: &[],
             cert_view: None,
+            witness: None,
         };
         assert!(matches!(
             c.apply(&input, "0x11", &k).await,
@@ -1814,6 +1834,17 @@ mod tests {
                 view: None
             },
             "no view → no share, even if the enclave returned one"
+        );
+        input.market_id = 3;
+        input.cert_bundle = &[];
+        input.witness = Some(&[0xe1, 0xe2]);
+        assert_eq!(
+            c.apply(&input, "0x11", &k).await.unwrap(),
+            Applied {
+                share: vec![0xc5],
+                view: Some([0x77; 32])
+            },
+            "a witnessed apply signs a share"
         );
     }
 

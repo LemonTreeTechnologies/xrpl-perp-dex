@@ -9,6 +9,8 @@
 
 use super::abandon::{hold_own, settled, try_abandon_at};
 use super::second_batch::{build, deliver_to, shares_only, step, take_bus};
+
+type Bus = Vec<(usize, LogGossip)>;
 use super::*;
 use std::collections::VecDeque;
 use std::sync::atomic::Ordering;
@@ -135,37 +137,46 @@ async fn with_cosign_the_leader_and_one_follower_certify_with_a_member_down() {
     c.world.check();
 }
 
-/// -262: the only follower share reaches the leader after the batch left the live window on the
-/// leader's clock. The enclave refuses once; the host never asks again for that batch, reports it, and
-/// raises no alarm (it is not an error). What follows for the leader's head: it signed nothing, so its
-/// enclave would retire it, but the member that applied it live holds it and signed it, so that member
-/// neither NACKs it (-244) nor ever retires it (-261): the NACK round stays short.
-#[tokio::test]
-async fn a_stale_batch_is_cosigned_never_and_asked_once() {
-    let (mut c, h) = settled().await;
-    let n = h + 1;
+/// The late-share shape: node 0 (A) builds X at N, node 1 (B) applies it live and signs, and B's share
+/// reaches A only after X left the live window on A's clock. A's cosign is refused (-262) once, never
+/// asked again, and A relays B's share to the members at once. Returns N, X, A's announcement gossip
+/// and what A published after the refusal (the relay).
+async fn late_share(c: &mut Cluster) -> (u64, LogRecord, Bus, Bus) {
+    let n = c.head(0).seq + 1;
     let t = c.head(0).term;
-    let (c0, ok0) = (calls(&c, 0), cosign_ok(&c, 0));
-    let (x, xm) = build(&mut c, 0, t).await;
-    deliver_to(&mut c, &xm, 1).await;
-    assert_eq!(step(&mut c, 1).await, Step::Applied { seq: n });
-    let bm = take_bus(&c);
+    let (c0, ok0) = (calls(c, 0), cosign_ok(c, 0));
+    let (x, xm) = build(c, 0, t).await;
+    deliver_to(c, &xm, 1).await;
+    assert_eq!(step(c, 1).await, Step::Applied { seq: n });
+    let bm = take_bus(c);
     tokio::time::sleep(LAG + Duration::from_millis(100)).await;
-    deliver_to(&mut c, &shares_only(&bm), 0).await;
-    assert_eq!((calls(&c, 0) - c0, cosign_ok(&c, 0) - ok0), (1, 0));
+    deliver_to(c, &shares_only(&bm), 0).await;
+    assert_eq!((calls(c, 0) - c0, cosign_ok(c, 0) - ok0), (1, 0));
     let st = c.nodes[0].f.cosign_status();
     assert_eq!(
-        (st.state, st.stale, st.last_stale_seq, st.last_refusal),
-        ("stale", 1, Some(n), Some(rc::COSIGN_STALE)),
+        (
+            st.state,
+            st.stale,
+            st.last_stale_seq,
+            st.last_refusal,
+            st.relayed
+        ),
+        ("stale", 1, Some(n), Some(rc::COSIGN_STALE), 1),
         "{st:?}"
+    );
+    let relay = shares_only(&take_bus(c));
+    assert_eq!(relay.len(), 1, "A relays B's share at once");
+    assert!(
+        matches!(&relay[0], (0, LogGossip::Applied { seq, share, .. }) if *seq == n && share.starts_with(&hex::encode(pk(MEMBERS[1])))),
+        "the relay is B's share: {relay:?}"
     );
     // never asked again: not on the next steps, not on a re-sent share
     for _ in 0..3 {
-        step(&mut c, 0).await;
+        step(c, 0).await;
         tokio::time::sleep(Duration::from_millis(120)).await;
-        deliver_to(&mut c, &shares_only(&bm), 0).await;
+        deliver_to(c, &shares_only(&bm), 0).await;
     }
-    assert_eq!(calls(&c, 0) - c0, 1, "asked once");
+    assert_eq!(calls(c, 0) - c0, 1, "asked once");
     assert!(
         !c.nodes[0]
             .f
@@ -174,19 +185,142 @@ async fn a_stale_batch_is_cosigned_never_and_asked_once() {
             .any(|a| matches!(a, Alarm::CosignRefused { .. })),
         "a stale batch is not an error"
     );
-    assert!(c.world.quorate(n).is_empty() && c.cert_at(0, n).is_none());
-    // the leader's own head: unsigned, uncertified; the NACK round
+    take_bus(c);
+    (n, x, xm, relay)
+}
+
+/// RED: the late share without the witnessed apply (the relay lost; C gets only the record). C cannot
+/// apply X live and finds no certificate; B signed X and holds it, so A's NACK round stays one short:
+/// the seq does not move.
+#[tokio::test]
+async fn red_a_late_share_without_a_witness_stalls_the_seq() {
+    let (mut c, _) = settled().await;
+    let (n, x, xm, _relay) = late_share(&mut c).await;
+    deliver_to(&mut c, &xm, 2).await;
+    assert_eq!(
+        step(&mut c, 2).await,
+        Step::Wait("stale: no quorum certificate yet")
+    );
+    assert_eq!(c.head(2).seq, n - 1);
     let t0 = Instant::now();
     assert!(!try_abandon_at(&mut c, 0, t0).await);
     assert!(!try_abandon_at(&mut c, 0, t0 + 2 * LAG + Duration::from_millis(1)).await);
     let a = c.nodes[0].f.abandon_status();
     assert_eq!(
-        (a.state, a.nacks_collected, a.nacks_needed, a.last_refusal),
-        ("short", 1, 2, Some(rc::NACK_HEAD)),
-        "the member that signed it refuses a NACK: {a:?}"
+        (a.state, a.nacks_collected, a.last_refusal),
+        ("short", 1, Some(rc::NACK_HEAD)),
+        "B signed X and refuses a NACK: {a:?}"
     );
-    assert_eq!(*c.nodes[0].enc.abandon_calls.lock().unwrap(), 0);
+    assert!(c.world.quorate(n).is_empty() && c.cert_at(0, n).is_none());
     assert_eq!(signers(&c, n, &x.chain_hash), HashSet::from([MEMBERS[1]]));
+    c.world.check();
+}
+
+/// GREEN: the same shape with the relay. C applies X on B's share (the witnessed apply), signs, and X is
+/// certified everywhere: B's live share and C's witnessed one.
+#[tokio::test]
+async fn a_late_share_certifies_through_the_witness() {
+    let (mut c, _) = settled().await;
+    let (n, x, xm, relay) = late_share(&mut c).await;
+    deliver_to(&mut c, &relay, 2).await;
+    assert!(
+        c.sh.books[2].holds(n, &x.chain_hash),
+        "C holds a witness for X"
+    );
+    deliver_to(&mut c, &xm, 2).await;
+    assert_eq!(step(&mut c, 2).await, Step::Applied { seq: n });
+    assert_eq!(c.nodes[2].f.cosign_status().witnessed, 1);
+    let cm = shares_only(&take_bus(&c));
+    for j in [0, 1] {
+        deliver_to(&mut c, &cm, j).await;
+    }
+    for j in 0..3 {
+        assert!(
+            c.cert_at(j, n).is_some(),
+            "node {j} stores X's certificate: {}",
+            c.diag()
+        );
+    }
+    assert_eq!(
+        signers(&c, n, &x.chain_hash),
+        HashSet::from([MEMBERS[1], MEMBERS[2]])
+    );
+    assert!(
+        !c.sh.books[2].holds(n, &x.chain_hash),
+        "applied: no longer a witness"
+    );
+    c.world.check();
+}
+
+/// The residual ordering is avoided: C holds the relayed share but its disk is slow and it has not
+/// stepped yet when A's NACK round starts (2 x LAG). C's NACK server declines (it would otherwise sign a
+/// NACK and then refuse its own witnessed apply, -242), so C applies X on the share when it steps.
+#[tokio::test]
+async fn a_held_witness_is_not_pre_empted_by_a_nack() {
+    let (mut c, _) = settled().await;
+    let (n, x, xm, relay) = late_share(&mut c).await;
+    deliver_to(&mut c, &relay, 2).await;
+    let t0 = Instant::now();
+    assert!(!try_abandon_at(&mut c, 0, t0).await);
+    assert!(!try_abandon_at(&mut c, 0, t0 + 2 * LAG + Duration::from_millis(1)).await);
+    let a = c.nodes[0].f.abandon_status();
+    assert_eq!((a.state, a.nacks_collected), ("short", 0), "{a:?}");
+    assert!(
+        !c.world
+            .nacked
+            .lock()
+            .unwrap()
+            .contains_key(&(n, x.chain_hash)),
+        "nobody NACKed X"
+    );
+    assert_eq!(c.nodes[2].f.cosign_status().nacks_declined, 1);
+    deliver_to(&mut c, &xm, 2).await;
+    assert_eq!(step(&mut c, 2).await, Step::Applied { seq: n });
+    let cm = shares_only(&take_bus(&c));
+    deliver_to(&mut c, &cm, 0).await;
+    assert!(c.cert_at(0, n).is_some() && c.cert_at(2, n).is_some());
+    c.world.check();
+}
+
+/// The residual itself, when the share comes too late: C NACKed X before the relayed share reached it.
+/// Its witnessed apply is refused (-242): an alarm, the witness is dropped, and no tight loop (later
+/// steps do not hand the enclave the share again).
+#[tokio::test]
+async fn a_nack_signed_before_the_share_is_an_alarm_and_not_retried() {
+    let (mut c, _) = settled().await;
+    let (n, x, xm, relay) = late_share(&mut c).await;
+    let t0 = Instant::now();
+    assert!(!try_abandon_at(&mut c, 0, t0).await);
+    assert!(!try_abandon_at(&mut c, 0, t0 + 2 * LAG + Duration::from_millis(1)).await);
+    assert!(
+        c.world
+            .nacked
+            .lock()
+            .unwrap()
+            .contains_key(&(n, x.chain_hash)),
+        "C NACKed X"
+    );
+    deliver_to(&mut c, &relay, 2).await;
+    deliver_to(&mut c, &xm, 2).await;
+    assert!(matches!(step(&mut c, 2).await, Step::Wait(_)));
+    assert!(c.nodes[2].f.take_alarms().contains(&Alarm::WitnessRefused {
+        seq: n,
+        code: rc::LOG_REFUSED
+    }));
+    assert!(
+        !c.sh.books[2].holds(n, &x.chain_hash),
+        "the witness is dropped"
+    );
+    let refusals = c.nodes[2].f.cosign_status().witness_refusals;
+    for _ in 0..3 {
+        step(&mut c, 2).await;
+    }
+    assert_eq!(
+        c.nodes[2].f.cosign_status().witness_refusals,
+        refusals,
+        "not retried"
+    );
+    assert_eq!(c.head(2).seq, n - 1);
     c.world.check();
 }
 
@@ -291,6 +425,9 @@ struct Forced {
     sim: Arc<Sim>,
     codes: Mutex<VecDeque<LogError>>,
     calls: Mutex<u64>,
+    /// what a WITNESSED apply answers first (then the model's), and how many were made
+    witness_codes: Mutex<VecDeque<LogError>>,
+    witnessed: Mutex<u64>,
 }
 
 #[async_trait]
@@ -302,6 +439,12 @@ impl Enclave for Forced {
         <Sim as Enclave>::view(&self.sim).await
     }
     async fn apply(&self, i: &ApplyInput<'_>) -> Result<Applied, LogError> {
+        if i.witness.is_some() {
+            *self.witnessed.lock().unwrap() += 1;
+            if let Some(e) = self.witness_codes.lock().unwrap().pop_front() {
+                return Err(e);
+            }
+        }
         <Sim as Enclave>::apply(&self.sim, i).await
     }
     async fn check_applied(
@@ -338,6 +481,8 @@ async fn witness_with(first: LogError) -> (Cluster, u64, Forced, Vec<(usize, Log
         sim: c.nodes[0].enc.clone(),
         codes: Mutex::new(VecDeque::from([first])),
         calls: Mutex::new(0),
+        witness_codes: Mutex::new(VecDeque::new()),
+        witnessed: Mutex::new(0),
     };
     hand_shares(&mut c, &fe, &bm, Instant::now()).await;
     (c, h + 1, fe, bm)
@@ -550,6 +695,7 @@ async fn after_a_process_restart_the_leader_cosigns_its_stored_head() {
         if with_key {
             f.set_own_key(pk(MEMBERS[0]));
         }
+        f.set_witness_book(c.sh.books[0].clone());
         c.nodes[0].f = f;
         deliver_to(&mut c, &bm, 0).await;
         assert_eq!(
@@ -560,4 +706,231 @@ async fn after_a_process_restart_the_leader_cosigns_its_stored_head() {
         assert_eq!(c.cert_at(0, n).is_some(), with_key, "with key {with_key}");
         c.world.check();
     }
+}
+
+/// The model enclave keeps every witnessed-apply guard (each on its own): never its own share, never a
+/// share that does not verify over the batch and view, never with a certificate, never outside the
+/// horizon; without a witness a stale batch stays STALE.
+#[tokio::test]
+async fn the_model_enclave_refuses_each_witness_guard() {
+    let (mut c, h) = settled().await;
+    let n = h + 1;
+    let t = c.head(0).term;
+    let (x, xm) = build(&mut c, 0, t).await;
+    deliver_to(&mut c, &xm, 1).await;
+    assert_eq!(step(&mut c, 1).await, Step::Applied { seq: n });
+    tokio::time::sleep(LAG + Duration::from_millis(100)).await;
+    let v = view_of(&x.chain_hash);
+    let d = applied_digest(n, t, &x.chain_hash, &v);
+    let b = sig_entry(MEMBERS[1], &d);
+    let apply = |w: Option<Vec<u8>>, cert: Vec<u8>, view: [u8; 32]| {
+        let enc = c.nodes[2].enc.clone();
+        let x = x.clone();
+        async move {
+            let input = ApplyInput {
+                batch: &x.batch,
+                quote_blob: &x.quote_blob,
+                market_id: x.market_id,
+                side_blobs: &[],
+                sig_bundle: &x.sig_bundle,
+                cert_bundle: &cert,
+                cert_view: Some(&view),
+                witness: w.as_deref(),
+            };
+            <Sim as Enclave>::apply(&enc, &input).await.map(|_| ())
+        }
+    };
+    let code = |r: Result<(), LogError>| match r {
+        Err(LogError::Enclave(o)) => Some(o),
+        _ => None,
+    };
+    assert_eq!(
+        code(apply(None, vec![], v).await),
+        Some(LogOutcome::Transient(rc::STALE)),
+        "no witness"
+    );
+    assert_eq!(
+        code(apply(Some(sig_entry(MEMBERS[2], &d)), vec![], v).await),
+        Some(LogOutcome::Refused(rc::WITNESS_SELF)),
+        "its own share"
+    );
+    let other_view = sig_entry(MEMBERS[1], &applied_digest(n, t, &x.chain_hash, &[1; 32]));
+    assert_eq!(
+        code(apply(Some(other_view), vec![], v).await),
+        Some(LogOutcome::Transient(rc::BAD_SIG)),
+        "a share over another view"
+    );
+    assert_eq!(
+        code(apply(Some(b.clone()), vec![4, 5], v).await),
+        Some(LogOutcome::Refused(rc::BAD_INPUT)),
+        "with a certificate"
+    );
+    c.nodes[2].enc.restart_with_horizon(Horizon {
+        hi: n,
+        pin: Pin::Closed,
+    });
+    assert_eq!(
+        code(apply(Some(b.clone()), vec![], v).await),
+        Some(LogOutcome::Transient(rc::HORIZON)),
+        "outside the horizon"
+    );
+    c.nodes[2].enc.st.lock().unwrap().horizon = None;
+    assert!(c.world.quorate(n).is_empty(), "nothing signed by a refusal");
+    assert!(
+        apply(Some(b), vec![], v).await.is_ok(),
+        "the genuine witness"
+    );
+    assert_eq!(
+        signers(&c, n, &x.chain_hash),
+        HashSet::from([MEMBERS[1], MEMBERS[2]]),
+        "C signed on B's share: certified"
+    );
+    c.world.check();
+}
+
+/// The host's reaction to a refused witnessed apply, each on its own: -264 (its own share) and a share
+/// that does not verify are alarms and drop that witness (never handed in again); the horizon (-260)
+/// keeps it for the next step (no alarm), which then applies.
+#[tokio::test]
+async fn a_refused_witness_is_an_alarm_or_waits() {
+    for (first, alarm, kept) in [
+        (err(rc::WITNESS_SELF), true, false),
+        (err(rc::BAD_SIG), true, false),
+        (err(rc::HORIZON), false, true),
+    ] {
+        let what = format!("{first:?}");
+        let code = match &first {
+            LogError::Enclave(LogOutcome::Refused(c) | LogOutcome::Transient(c)) => *c,
+            _ => unreachable!(),
+        };
+        let (mut c, _) = settled().await;
+        let (n, x, xm, relay) = late_share(&mut c).await;
+        let fe = Forced {
+            sim: c.nodes[2].enc.clone(),
+            codes: Mutex::new(VecDeque::new()),
+            calls: Mutex::new(0),
+            witness_codes: Mutex::new(VecDeque::from([first])),
+            witnessed: Mutex::new(0),
+        };
+        for (from, g) in relay.iter().chain(xm.iter()) {
+            let parsed = parse_gossip(&serde_json::to_vec(g).unwrap()).unwrap();
+            let author = c.sh.ids[*from];
+            let nn = &mut c.nodes[2];
+            nn.f.on_inbound(
+                &fe,
+                LogInbound {
+                    author,
+                    msg: parsed,
+                },
+            )
+            .await;
+        }
+        let nn = &mut c.nodes[2];
+        assert!(
+            matches!(nn.f.step(&fe, &nn.net, Instant::now()).await, Step::Wait(_)),
+            "{what}"
+        );
+        assert_eq!(
+            c.nodes[2]
+                .f
+                .take_alarms()
+                .contains(&Alarm::WitnessRefused { seq: n, code }),
+            alarm,
+            "{what}"
+        );
+        assert_eq!(c.sh.books[2].holds(n, &x.chain_hash), kept, "{what}");
+        let nn = &mut c.nodes[2];
+        let again = nn.f.step(&fe, &nn.net, Instant::now()).await;
+        if kept {
+            assert_eq!(again, Step::Applied { seq: n }, "{what}");
+            assert_eq!(*fe.witnessed.lock().unwrap(), 2, "{what}");
+        } else {
+            assert!(matches!(again, Step::Wait(_)), "{what}");
+            assert_eq!(
+                *fe.witnessed.lock().unwrap(),
+                1,
+                "{what}: never handed in again"
+            );
+        }
+        c.world.check();
+    }
+}
+
+/// Never its own share: C receives its own share over X (relayed back by a member) before it applied X.
+/// It is not a witness there: C's NACK server still asks its enclave, and C's step never hands it in
+/// (the enclave would refuse it, -264).
+#[tokio::test]
+async fn its_own_share_is_never_its_witness() {
+    let (mut c, _) = settled().await;
+    let (n, x, xm, relay) = late_share(&mut c).await;
+    let LogGossip::Applied { term, view, .. } = &relay[0].1 else {
+        unreachable!()
+    };
+    let v: [u8; 32] = hex::decode(view).unwrap().try_into().unwrap();
+    let own = hex::encode(sig_entry(
+        MEMBERS[2],
+        &applied_digest(n, *term, &x.chain_hash, &v),
+    ));
+    let mut forged = relay.clone();
+    if let (_, LogGossip::Applied { share, .. }) = &mut forged[0] {
+        *share = own;
+    }
+    deliver_to(&mut c, &forged, 2).await;
+    assert!(
+        !c.sh.books[2].holds(n, &x.chain_hash),
+        "its own share is no witness"
+    );
+    deliver_to(&mut c, &xm, 2).await;
+    assert_eq!(
+        step(&mut c, 2).await,
+        Step::Wait("stale: no quorum certificate yet")
+    );
+    assert_eq!(
+        c.nodes[2].f.cosign_status().witness_refusals,
+        0,
+        "never handed in"
+    );
+    // the genuine relayed share still serves
+    deliver_to(&mut c, &relay, 2).await;
+    assert_eq!(step(&mut c, 2).await, Step::Applied { seq: n });
+    c.world.check();
+}
+
+/// The producer path: C becomes the producer for a higher term while X (stale on its clock, no
+/// certificate) is the members' batch at the next seq and C holds B's relayed share. The build gate
+/// adopts X on that share (signed, so X certifies) instead of building a competing batch at N.
+#[tokio::test]
+async fn a_new_producer_adopts_the_stale_batch_on_its_witness() {
+    let (mut c, _) = settled().await;
+    let (n, x, _xm, relay) = late_share(&mut c).await;
+    let t = c.head(0).term;
+    let nn = &mut c.nodes[2];
+    assert!(
+        matches!(
+            nn.f.prepare_build(&*nn.enc, &nn.net, t + 1, Instant::now())
+                .await,
+            BuildGate::Hold(_)
+        ),
+        "no witness yet: X is stale here and nothing is adopted"
+    );
+    deliver_to(&mut c, &relay, 2).await;
+    let nn = &mut c.nodes[2];
+    assert_eq!(
+        nn.f.prepare_build(&*nn.enc, &nn.net, t + 1, Instant::now() + LAG)
+            .await,
+        BuildGate::Adopted { seq: n }
+    );
+    assert_eq!(c.nodes[2].f.cosign_status().witnessed, 1);
+    let cm = shares_only(&take_bus(&c));
+    deliver_to(&mut c, &cm, 0).await;
+    assert!(
+        c.cert_at(0, n).is_some() && c.cert_at(2, n).is_some(),
+        "{}",
+        c.diag()
+    );
+    assert_eq!(
+        signers(&c, n, &x.chain_hash),
+        HashSet::from([MEMBERS[1], MEMBERS[2]])
+    );
+    c.world.check();
 }

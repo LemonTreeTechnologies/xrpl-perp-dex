@@ -81,6 +81,7 @@ async fn hand(c: &Cluster, j: usize, r: &LogRecord, cert: Option<&Cert>) -> Resu
         sig_bundle: &r.sig_bundle,
         cert_bundle: cert.map_or(&[][..], |k| &k.bundle[..]),
         cert_view: cert.map(|k| &k.view),
+        witness: None,
     };
     match <Sim as Enclave>::apply(&c.nodes[j].enc, &input).await {
         Ok(_) => Ok(()),
