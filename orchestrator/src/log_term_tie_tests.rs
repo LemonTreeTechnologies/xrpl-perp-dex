@@ -107,6 +107,19 @@ fn bundle_signers(b: &[u8], d: &[u8; 32]) -> HashSet<u8> {
     out
 }
 
+/// The member whose signature over `chain` a record's signature bundle carries: one raw entry
+/// (`pk33 | len | DER`), or a quorum bundle as the producer stores it (the enclave reads a bundle).
+fn batch_signer(sig_bundle: &[u8], chain: &[u8; 32]) -> Option<u8> {
+    if let (Some(pkey), Some(&len)) = (sig_bundle.get(..33), sig_bundle.get(33)) {
+        if let Some(sig) = sig_bundle.get(34..34 + len as usize) {
+            if let Some(k) = verify_entry(pkey, sig, chain) {
+                return Some(k);
+            }
+        }
+    }
+    bundle_signers(sig_bundle, chain).into_iter().min()
+}
+
 fn applied_digest(seq: u64, term: u64, chain: &[u8; 32], view: &[u8; 32]) -> [u8; 32] {
     sha(&[
         b"APPLIED",
@@ -311,6 +324,10 @@ struct Sim {
     st: Mutex<St>,
     /// ABANDON calls this enclave was handed
     abandon_calls: Mutex<u64>,
+    /// How far this enclave's attested clock is behind the test's wall (ms): a lagging enclave clock.
+    skew_ms: std::sync::atomic::AtomicU64,
+    /// O-c receiver: the transfer header a put accepted, for the install.
+    xfer_pending: Mutex<Option<crate::log_xfer::HeaderView>>,
 }
 
 impl Sim {
@@ -329,6 +346,8 @@ impl Sim {
                 refusals: HashMap::new(),
             }),
             abandon_calls: Mutex::new(0),
+            skew_ms: std::sync::atomic::AtomicU64::new(0),
+            xfer_pending: Mutex::new(None),
         }
     }
 
@@ -347,11 +366,7 @@ impl Sim {
             return Err(rc::MALFORMED);
         }
         let chain = sha(&[b]);
-        let (Some(pkey), Some(&len)) = (sig_bundle.get(..33), sig_bundle.get(33)) else {
-            return Err(rc::BAD_SIG);
-        };
-        let sig = sig_bundle.get(34..34 + len as usize).unwrap_or_default();
-        if verify_entry(pkey, sig, &chain).is_none() {
+        if batch_signer(sig_bundle, &chain).is_none() {
             return Err(rc::BAD_SIG);
         }
         let seq = u64::from_be_bytes(b[8..16].try_into().unwrap());
@@ -421,7 +436,9 @@ impl Sim {
     }
 
     fn now_ms(&self) -> u64 {
-        u64::try_from(self.epoch.elapsed().as_millis()).unwrap_or(u64::MAX)
+        u64::try_from(self.epoch.elapsed().as_millis())
+            .unwrap_or(u64::MAX)
+            .saturating_sub(self.skew_ms.load(std::sync::atomic::Ordering::SeqCst))
     }
 
     fn st(&self) -> St {
@@ -549,11 +566,7 @@ impl Enclave for Sim {
             return Err(err(rc::MALFORMED));
         }
         let chain = sha(&[b]);
-        let (Some(pkey), Some(&len)) = (i.sig_bundle.get(..33), i.sig_bundle.get(33)) else {
-            return Err(err(rc::BAD_SIG));
-        };
-        let sig = i.sig_bundle.get(34..34 + len as usize).unwrap_or_default();
-        if verify_entry(pkey, sig, &chain).is_none() {
+        if batch_signer(i.sig_bundle, &chain).is_none() {
             return Err(err(rc::BAD_SIG));
         }
         let seq = u64::from_be_bytes(b[8..16].try_into().unwrap());
@@ -1507,3 +1520,7 @@ async fn the_gate_never_hands_its_enclave_a_batch_off_its_head() {
 
 #[path = "log_abandon_tests.rs"]
 mod abandon;
+
+#[cfg(test)]
+#[path = "log_abandon_loop_tests.rs"]
+mod abandon_loop;
