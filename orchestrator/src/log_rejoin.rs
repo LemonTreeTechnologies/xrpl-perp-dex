@@ -191,6 +191,14 @@ impl Rejoiner {
         now >= self.next
     }
 
+    /// Run the next round now, unless rounds are failing (their backoff stands): the follower found
+    /// its enclave amnesic with no rejoin accepted and holds its applies until one is.
+    pub fn hurry(&mut self, now: Instant) {
+        if self.failed == 0 && self.next > now {
+            self.next = now;
+        }
+    }
+
     /// Account for a round's result; returns what the caller acts on.
     pub fn on_round(&mut self, r: &Round, now: Instant) -> Event {
         match r {

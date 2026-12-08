@@ -696,6 +696,8 @@ pub struct LoopParts<'a> {
     pub xfer: Option<XferParts<'a>>,
     /// #225 G5: set-change proposals from this node's admin route (off without it).
     pub proposals: Option<tokio::sync::mpsc::Receiver<crate::log_propose::Local>>,
+    /// F2: the operator's local drop of held proposals (same admin listener; off without it).
+    pub proposal_drops: Option<tokio::sync::mpsc::Receiver<crate::log_propose::DropReq>>,
     /// Upgrade tooling: the operator's quiesce flag for this node's producer (crate::log_quiesce).
     pub quiesce: std::sync::Arc<crate::log_quiesce::Quiesce>,
     /// Upgrade tooling: where the enclave's allowlist head is read for the status (off without it).
@@ -1304,6 +1306,39 @@ fn amnesia_ended(r: &crate::log_rejoin::Round) -> bool {
     *r == crate::log_rejoin::Round::NotAmnesic
 }
 
+/// F3: whether the follower may apply now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Gate {
+    Go,
+    Hold(&'static str),
+}
+
+/// F3: one local probe before a follow round (`rejoin` with no reports: OK at once when not amnesic, no
+/// peer traffic). Returns whether to apply, and what the probe showed about amnesia (`Some(true)` not
+/// amnesic, `Some(false)` amnesic, `None` not known). An amnesic enclave applies only with an accepted
+/// rejoin (`accepted`): the apply that reaches the rejoin target then ends the amnesia and signs its
+/// share. An unanswered probe holds too: an apply would fail the same way, and a restarted enclave
+/// must not apply before this node knows whether it is amnesic.
+async fn amnesia_gate(
+    enc: &dyn crate::log_rejoin::RejoinEnclave,
+    accepted: bool,
+) -> (Gate, Option<bool>) {
+    use crate::log_client::LogOutcome;
+    match enc.rejoin(&[]).await {
+        Ok(()) => (Gate::Go, Some(true)),
+        // before genesis, or halted: the step reports those itself
+        Err(LogError::Enclave(LogOutcome::Off | LogOutcome::Halted(_))) => (Gate::Go, None),
+        Err(LogError::Enclave(LogOutcome::NotRun))
+        | Err(LogError::Http { .. })
+        | Err(LogError::Transport(_)) => (Gate::Hold("enclave unavailable"), None),
+        Err(LogError::Enclave(_)) if accepted => (Gate::Go, Some(false)),
+        Err(LogError::Enclave(_)) => (
+            Gate::Hold("amnesic: rejoining before applying (an amnesic apply signs no share)"),
+            Some(false),
+        ),
+    }
+}
+
 /// While quiesced (an upgrade is being prepared), a node known not amnesic re-probes its enclave
 /// this often, so an enclave restarted under the host shows in the status within seconds, not at
 /// the next minute's recheck. One local call; no peer traffic when not amnesic.
@@ -1377,6 +1412,9 @@ pub async fn run_follower(
         }
     }
     let mut rejoiner = crate::log_rejoin::Rejoiner::new(Instant::now());
+    // F3: a rejoin round was accepted and the enclave has not been seen out of amnesia since (it is
+    // catching up to its target, so it may apply)
+    let mut rejoin_accepted = false;
     let mut amnesia_probed = Instant::now();
     // upgrade tooling: when this node next gossips its kind-5 capability claim, and its counter
     let mut caps_next = Instant::now();
@@ -1391,6 +1429,7 @@ pub async fn run_follower(
     let mut prod = p.producer.take();
     let mut ps = ProdState::default();
     let mut proposals_in = p.proposals.take();
+    let mut drops_in = p.proposal_drops.take();
     let mut prod_tick =
         tokio::time::interval(prod.as_ref().map_or(Duration::from_millis(200), |x| x.busy));
     prod_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -1496,6 +1535,18 @@ pub async fn run_follower(
                 }
                 let _ = lp.reply.send(added);
             },
+            Some(d) = async {
+                match drops_in.as_mut() {
+                    Some(r) => r.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                // F2: the operator's drop, on THIS node's book only (nothing is gossiped)
+                let dropped = ps.proposals.drop_local(d.hash.as_ref());
+                let held = ps.proposals.live(Instant::now());
+                p.health.update(|s| s.proposals_held = held);
+                let _ = d.reply.send((dropped, held));
+            },
             _ = ticker.tick() => {
                 let _stall = StallGuard::new("tick");
                 // S1: rejoin after every start (and re-probe: an enclave restarted under this host is
@@ -1505,6 +1556,7 @@ pub async fn run_follower(
                     && amnesia_probed.elapsed() >= AMNESIA_PROBE_QUIESCED;
                 if f.halted().is_none() && (rejoiner.due(Instant::now()) || quiesced_probe) {
                     let r = crate::log_rejoin::round(p.rejoin_enclave, p.rejoin_net, &p.peers).await;
+                    rejoin_accepted = matches!(r, crate::log_rejoin::Round::Accepted { .. });
                     amnesia_probed = Instant::now();
                     el.not_amnesic = amnesia_ended(&r);
                     p.health.record_amnesia(&r);
@@ -1543,6 +1595,16 @@ pub async fn run_follower(
                         .quiesce
                         .quiesced_for()
                         .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+                    // F2: a proposal the certified log moved past without carrying it leaves the book
+                    // (the same rule on every member over its own final_seq; see log_propose)
+                    for (kind, h) in ps.proposals.expire_by_log(f.final_seq()) {
+                        tracing::warn!(
+                            kind,
+                            blob_sha256 = %hex::encode(h),
+                            ttl_batches = crate::log_propose::SEQ_TTL,
+                            "log: a held set-change proposal no batch carried is dropped (the certified log moved on without it; re-submit it if it is still wanted)"
+                        );
+                    }
                     let held = ps.proposals.live(Instant::now());
                     p.health.update(|s| {
                         s.quiesced = q;
@@ -1648,6 +1710,35 @@ pub async fn run_follower(
                     let w = Step::Wait("this node's XRPL node is not in sync");
                     p.health.record(&mut f, Some(&w), None, views.hold());
                     continue;
+                }
+                // F3: never apply while the enclave is amnesic with no rejoin accepted: an amnesic
+                // enclave applies a live batch but signs no APPLIED share for it, and that share is never
+                // signed later. When every member that has not signed the leader's head applies it this
+                // way, no certificate for it can form and the leader's next batch waits for one forever
+                // (O-a). Once a rejoin is accepted (its target is the highest head the members report)
+                // the apply that reaches the target ends the amnesia and signs.
+                match amnesia_gate(p.rejoin_enclave, rejoin_accepted).await {
+                    (Gate::Go, seen) => {
+                        if let Some(not_amnesic) = seen {
+                            if not_amnesic {
+                                rejoin_accepted = false; // the target is reached; a later amnesia is a restart
+                            }
+                            el.not_amnesic = not_amnesic;
+                        }
+                    }
+                    (Gate::Hold(why), seen) => {
+                        if seen == Some(false) {
+                            if el.not_amnesic {
+                                tracing::warn!("log: this node's enclave is amnesic (restarted); applies wait for its rejoin");
+                                el.not_amnesic = false;
+                                p.health.record_amnesia(&crate::log_rejoin::Round::Retry(why.into()));
+                            }
+                            rejoiner.hurry(Instant::now());
+                        }
+                        el.push(link.as_ref(), &f);
+                        p.health.record(&mut f, Some(&Step::Wait(why)), None, views.hold());
+                        continue;
+                    }
                 }
                 f.set_leading(link.as_ref().is_some_and(|l| l.leadership.borrow().producing));
                 let mut applied = 0usize;
@@ -2691,6 +2782,7 @@ mod tests {
             producer: None,
             xfer: None,
             proposals: None,
+            proposal_drops: None,
             quiesce: quiesce.clone(),
             allowlist: None,
         };
@@ -2844,6 +2936,7 @@ mod tests {
             producer: None,
             xfer: None,
             proposals: None,
+            proposal_drops: None,
             quiesce: Default::default(),
             allowlist: None,
         };
@@ -3057,6 +3150,7 @@ mod tests {
                 retry: Duration::from_millis(20),
             }),
             proposals: None,
+            proposal_drops: None,
             quiesce: Default::default(),
             allowlist: None,
         };
@@ -3673,6 +3767,7 @@ mod tests {
             producer: None,
             xfer: None,
             proposals: None,
+            proposal_drops: None,
             quiesce: Default::default(),
             allowlist: None,
         };
@@ -3759,6 +3854,64 @@ mod tests {
         assert!(heard_behind, "a peer message waited for the whole catch-up");
         assert!(final_behind, "final_seq did not move while catching up");
         assert_eq!((s.enclave_seq, s.final_seq, s.halted), (N, Some(N), None));
+    }
+
+    /// F2 in the loop: a held proposal that no batch carries leaves this member's book once its
+    /// certified log moved `SEQ_TTL` batches on (the tick applies the rule to `final_seq`), with no
+    /// message from anyone.
+    #[tokio::test]
+    async fn a_proposal_no_batch_carries_leaves_the_book_as_the_certified_log_moves_on() {
+        const N: u64 = 2 * crate::log_propose::SEQ_TTL + 4;
+        let members = [PeerId::random(), PeerId::random(), PeerId::random()];
+        let e = Slow {
+            stale: true,
+            apply_delay: Duration::from_millis(15),
+            ..Default::default()
+        };
+        let net = CatchNet::new(N, true);
+        let cfg = FollowerCfg {
+            cert_sweep: Duration::from_secs(3600),
+            ..FollowerCfg::default()
+        };
+        let blob = crate::log_propose::encode_allowlist(
+            &crate::log_propose::AllowlistOp {
+                op: 1,
+                mrenclave: [0x4d; 32],
+                escrow: [0xe5; 20],
+                proposed_epoch: 1,
+                prev_allowlist_hash: [0x6a; 32],
+            },
+            b"QUORUMOK",
+            b"R",
+            &[b'D'; 64],
+        )
+        .unwrap();
+        let (mut sent, mut seen_held) = (false, false);
+        let s = run_slow(
+            &e,
+            &net,
+            &members,
+            cfg,
+            Duration::from_millis(5),
+            |s, tx| {
+                if !sent {
+                    tx.try_send(LogInbound {
+                        author: members[1],
+                        msg: Parsed::Propose {
+                            kind: crate::log_propose::TYPE_ALLOWLIST,
+                            blob: blob.clone(),
+                        },
+                    })
+                    .unwrap();
+                    sent = true;
+                }
+                seen_held |= s.proposals_held == 1;
+                seen_held && s.final_seq == Some(N) && s.proposals_held == 0
+            },
+        )
+        .await;
+        assert!(seen_held, "the gossiped proposal was never held");
+        assert_eq!((s.final_seq, s.proposals_held), (Some(N), 0));
     }
 
     /// Fix 3 in the loop: a slow per-share check does not hold the inbound branch, and a share whose check
@@ -4385,6 +4538,7 @@ mod producer_loop_tests {
                 }),
                 xfer: None,
                 proposals: Some(p_rx),
+                proposal_drops: None,
                 quiesce: q2,
                 allowlist: None,
             };
@@ -5568,5 +5722,339 @@ mod cut_read_tests {
         )
         .await;
         assert!(health.snapshot().cut.is_none());
+    }
+}
+
+/// F3 (an aborted Path-A ceremony): the followers' enclaves were frozen by their export while the leader
+/// committed batch N alone, then the ceremony was aborted and the frozen enclaves restarted. A restarted
+/// enclave is amnesic: it applies a live batch but signs no APPLIED share for it. If it applies N before
+/// its rejoin is accepted, N's share from it never exists, N is never certified, and the leader's next
+/// batch waits for N's certificate forever. These run one such follower in the real loop over fakes.
+#[cfg(test)]
+mod abort_recovery_tests {
+    use super::*;
+    use crate::log_client::{rc, LogOutcome};
+    use crate::log_follower::FollowerCfg;
+    use crate::log_store::{encode_record, LogRecord, LogStore};
+    use crate::log_wire::{parse_sig_entry, LogGossip, Share};
+    use std::sync::Mutex;
+
+    const TERM: u64 = 7;
+    const VIEW: [u8; 32] = [0x5e; 32];
+
+    fn rec1() -> LogRecord {
+        let mut batch = vec![0u8; 108];
+        batch[2] = 1;
+        batch[100..108].copy_from_slice(&TERM.to_be_bytes());
+        LogRecord {
+            seq: 1,
+            chain_hash: [1; 32],
+            market_id: 0,
+            batch,
+            quote_blob: vec![9; 40],
+            side_blobs: vec![],
+            sig_bundle: vec![7; 72],
+        }
+    }
+
+    fn entry(k: u8) -> Vec<u8> {
+        let mut v = vec![0x02];
+        v.extend([k; 32]);
+        v.push(8);
+        v.extend([0x30; 8]);
+        v
+    }
+
+    /// The leader's APPLIED share for batch 1, as gossip from `author`.
+    fn leader_share(author: PeerId) -> LogInbound {
+        let (pubkey, der) = parse_sig_entry(&entry(0xaa)).unwrap();
+        LogInbound {
+            author,
+            msg: Parsed::Applied(Share {
+                seq: 1,
+                term: TERM,
+                chain_hash: [1; 32],
+                view: VIEW,
+                pubkey,
+                der,
+            }),
+        }
+    }
+
+    #[derive(Default)]
+    struct St {
+        frozen: bool,
+        amnesic: bool,
+        target: Option<u64>,
+        seq: u64,
+        /// shares this enclave signed, per seq
+        signed: Vec<u64>,
+    }
+
+    /// One enclave, modelled on the real one in the parts this needs: frozen (every call 503, as the
+    /// Path-A freeze answers), amnesic after a restart until a rejoin target is set AND reached, and no
+    /// APPLIED share for a batch applied while amnesic.
+    struct Enc(Mutex<St>);
+
+    fn frozen() -> LogError {
+        LogError::Http {
+            status: 503,
+            body: "MIGRATION_FROZEN".into(),
+        }
+    }
+
+    impl Enc {
+        fn restart(&self) {
+            let mut s = self.0.lock().unwrap();
+            s.frozen = false;
+            s.amnesic = true;
+            s.target = None;
+        }
+    }
+
+    #[async_trait]
+    impl Enclave for Enc {
+        async fn head(&self) -> Result<Head, LogError> {
+            let s = self.0.lock().unwrap();
+            if s.frozen {
+                return Err(frozen());
+            }
+            Ok(Head {
+                seq: s.seq,
+                t_batch: 0,
+                chain_hash: [s.seq as u8; 32],
+                term: if s.seq > 0 { TERM } else { 0 },
+                fenced: false,
+                on: true,
+            })
+        }
+        async fn view(&self) -> Result<crate::log_client::View, LogError> {
+            let s = self.0.lock().unwrap();
+            if s.frozen {
+                return Err(frozen());
+            }
+            Ok(crate::log_client::View {
+                seq: s.seq,
+                chain_hash: [s.seq as u8; 32],
+                digest: VIEW,
+            })
+        }
+        async fn apply(&self, _: &ApplyInput<'_>) -> Result<crate::log_client::Applied, LogError> {
+            let mut s = self.0.lock().unwrap();
+            if s.frozen {
+                return Err(frozen());
+            }
+            s.seq += 1;
+            // the real order: the head moves, then amnesia is re-checked against the target, then sign
+            if s.amnesic && s.target.is_some_and(|t| s.seq >= t) {
+                s.amnesic = false;
+            }
+            if s.amnesic {
+                return Ok(crate::log_client::Applied {
+                    share: vec![],
+                    view: Some(VIEW),
+                });
+            }
+            let q = s.seq;
+            s.signed.push(q);
+            Ok(crate::log_client::Applied {
+                share: entry(0xbb),
+                view: Some(VIEW),
+            })
+        }
+        async fn check_applied(
+            &self,
+            _: u64,
+            _: u64,
+            _: &[u8; 32],
+            _: &[u8; 32],
+            _: &[u8],
+            _: bool,
+        ) -> Result<(), LogError> {
+            if self.0.lock().unwrap().frozen {
+                return Err(frozen());
+            }
+            Ok(())
+        }
+    }
+
+    #[async_trait]
+    impl crate::log_rejoin::RejoinEnclave for Enc {
+        async fn rejoin_challenge(&self) -> Result<[u8; 32], LogError> {
+            if self.0.lock().unwrap().frozen {
+                return Err(frozen());
+            }
+            Ok([1; 32])
+        }
+        async fn rejoin(&self, reports: &[u8]) -> Result<(), LogError> {
+            let mut s = self.0.lock().unwrap();
+            if s.frozen {
+                return Err(frozen());
+            }
+            if !s.amnesic {
+                return Ok(());
+            }
+            if reports.is_empty() {
+                return Err(LogError::Enclave(LogOutcome::from_rc(rc::BAD_INPUT)));
+            }
+            // the members report the leader's head, 1: the target is the highest
+            s.target = Some(1);
+            if s.seq >= 1 {
+                s.amnesic = false;
+            }
+            Ok(())
+        }
+    }
+
+    /// Both other members serve record 1 and a head report; publishes are recorded.
+    #[derive(Default)]
+    struct Mesh(Mutex<Vec<LogGossip>>);
+
+    #[async_trait]
+    impl Net for Mesh {
+        async fn fetch(
+            &self,
+            kind: FetchKind,
+            seq: u64,
+            _: PeerId,
+        ) -> anyhow::Result<Option<Vec<u8>>> {
+            Ok((kind == FetchKind::Record && seq == 1).then(|| encode_record(&rec1()).unwrap()))
+        }
+        async fn publish(&self, out: Outgoing) {
+            self.0.lock().unwrap().push(out.gossip().clone());
+        }
+    }
+
+    #[async_trait]
+    impl crate::log_rejoin::RejoinNet for Mesh {
+        async fn head_report(&self, _: PeerId, _: [u8; 32]) -> anyhow::Result<Option<Vec<u8>>> {
+            Ok(Some(vec![0; crate::log_transport::HEAD_REPORT_LEN_V3]))
+        }
+    }
+
+    /// The rehearsal's shape: frozen while the leader's share for N = 1 arrives (BadShare, kept as the
+    /// operator's signal), then restarted. With no operator step the node rejoins first, applies N,
+    /// signs it, and N's certificate forms from its share and the leader's re-sent one (the sweep's
+    /// share request): final_seq reaches N.
+    #[tokio::test]
+    async fn a_follower_restarted_after_a_freeze_signs_the_leaders_head_and_it_certifies() {
+        let (me, a, c) = (PeerId::random(), PeerId::random(), PeerId::random());
+        let members = vec![me, a, c];
+        let d = tempfile::tempdir().unwrap();
+        let cfg = FollowerCfg {
+            cert_sweep: Duration::from_millis(200),
+            idle_probe: Duration::from_millis(50),
+            ..FollowerCfg::default()
+        };
+        let f = Follower::new(
+            cfg,
+            other_members(&members, &me),
+            LogStore::open(d.path()).unwrap(),
+        );
+        let e = Enc(Mutex::new(St {
+            frozen: true,
+            ..St::default()
+        }));
+        let net = Mesh::default();
+        let health = LogHealth::new("follow");
+        let (tx, rx) = mpsc::channel(16);
+        let x = Synced;
+        let parts = LoopParts {
+            enclave: &e,
+            net: &net,
+            xrpl: &x,
+            health: &health,
+            me,
+            tick: Duration::from_millis(50),
+            rejoin_enclave: &e,
+            rejoin_net: &net,
+            peers: other_members(&members, &me),
+            election: None,
+            producer: None,
+            xfer: None,
+            proposals: None,
+            proposal_drops: None,
+            quiesce: Default::default(),
+            allowlist: None,
+        };
+        let run = run_follower(
+            f,
+            ViewBook::new(me, members.clone(), 16),
+            SyncGate::new(Default::default()),
+            rx,
+            parts,
+        );
+        tokio::pin!(run);
+        let deadline = tokio::time::sleep(Duration::from_secs(30));
+        tokio::pin!(deadline);
+        let mut phase = 0;
+        let mut resent = 0usize;
+        loop {
+            tokio::select! {
+                _ = &mut run => panic!("the loop ended"),
+                _ = &mut deadline => panic!(
+                    "never certified (phase {phase}): {:?}; signed {:?}",
+                    health.snapshot(),
+                    e.0.lock().unwrap().signed
+                ),
+                _ = tokio::time::sleep(Duration::from_millis(5)) => {
+                    let s = health.snapshot();
+                    match phase {
+                        0 => {
+                            // frozen: the leader's share arrives and cannot be checked
+                            tx.send(leader_share(a)).await.unwrap();
+                            phase = 1;
+                        }
+                        1 if s.recent_alarms.iter().any(|x| x.starts_with("BadShare")) => {
+                            // the abort: the enclave restarts, amnesic
+                            e.restart();
+                            phase = 2;
+                        }
+                        2 => {
+                            // the leader answers each share request with its share (share_to_resend)
+                            let asks = net.0.lock().unwrap().iter().filter(|g| matches!(g, LogGossip::ShareRequest { seq: 1, .. })).count();
+                            if asks > resent {
+                                resent = asks;
+                                tx.send(leader_share(a)).await.unwrap();
+                            }
+                            if s.final_seq == Some(1) {
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        let st = e.0.lock().unwrap();
+        assert_eq!(st.signed, vec![1], "the restarted node signed N");
+        assert!(!st.amnesic);
+        let s = health.snapshot();
+        assert_eq!(
+            (s.enclave_seq, s.stored_seq, s.final_seq),
+            (1, Some(1), Some(1))
+        );
+        assert!(
+            net.0
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|g| matches!(g, LogGossip::Applied { seq: 1, .. })),
+            "its share for N was published"
+        );
+    }
+
+    struct Synced;
+
+    #[async_trait]
+    impl XrplSource for Synced {
+        async fn server_info(&self) -> Result<ServerInfo> {
+            Ok(ServerInfo {
+                server_state: "full".into(),
+                peers: 10,
+                validated_seq: 100,
+                validated_age_s: 1,
+            })
+        }
     }
 }

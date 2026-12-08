@@ -772,6 +772,17 @@ enum Command {
         admin: String,
     },
 
+    /// Log-mode upgrade tooling: drop held E8/E9 set-change proposals from THIS node's book only
+    /// (nothing is sent to the other members). Without --blob-sha256 every held one is dropped.
+    LogProposalsDrop {
+        /// The log admin listener: the socket path (or loopback host:port) given to --log-propose-listen.
+        #[arg(long)]
+        admin: String,
+        /// The SHA-256 (hex) of the blob to drop, as the propose route answered.
+        #[arg(long)]
+        blob_sha256: Option<String>,
+    },
+
     /// Log-mode upgrade tooling: the consistent-cut preflight before a Path-A export. Reads every
     /// member's /v1/system/status and prints PASS (exit 0) only if all are quiesced, report the same
     /// (seq, chain hash, view digest), have the head batch stored and certified, hold no E8/E9
@@ -1920,6 +1931,9 @@ async fn main() -> Result<()> {
         }
         Some(Command::LogResume { admin }) => {
             return log_quiesce::cli(&admin, log_quiesce::Op::Resume).await;
+        }
+        Some(Command::LogProposalsDrop { admin, blob_sha256 }) => {
+            return log_propose::cli_drop(&admin, blob_sha256.as_deref()).await;
         }
         Some(Command::LogCutPreflight {
             members,
@@ -3386,6 +3400,8 @@ async fn main() -> Result<()> {
                 // #225 G5: the set-change proposal route (off without --log-propose-listen), and on the
                 // same operator-only listener the upgrade tooling: quiesce/resume and the E9 allowlist
                 // proposal (build, then propose with the offline governance signature)
+                let (drop_tx, drop_rx) = tokio::sync::mpsc::channel(4);
+                let mut drop_rx = Some(drop_rx);
                 let propose_rx = match cli.log_propose_listen.clone() {
                     Some(addr) => {
                         let (tx, rx) = tokio::sync::mpsc::channel(16);
@@ -3405,6 +3421,7 @@ async fn main() -> Result<()> {
                         });
                         let router = log_propose::router(tx)
                             .merge(log_quiesce::router(quiesce.clone()))
+                            .merge(log_propose::drop_router(drop_tx))
                             .merge(log_allowlist::router(allow));
                         tokio::spawn(async move {
                             if let Err(e) = admin_listen::serve_admin(
@@ -3420,7 +3437,10 @@ async fn main() -> Result<()> {
                         });
                         Some(rx)
                     }
-                    None => None,
+                    None => {
+                        drop_rx = None;
+                        None
+                    }
                 };
                 // #225 E2: the anchor-only re-anchor. The member quorum is gathered through the #131 §6
                 // collector on the log domain (needs the signing relay: a local signer); the proof of S
@@ -3508,6 +3528,7 @@ async fn main() -> Result<()> {
                             retry: Duration::from_secs(5),
                         }),
                         proposals: propose_rx,
+                        proposal_drops: drop_rx,
                         quiesce,
                         allowlist: Some(&allowlist_reader),
                     };

@@ -11,10 +11,22 @@
 //!   anything after an E8: the new signer set applies from the next batch);
 //! - a batch that carries an E8 carries no orders.
 //!
-//! A proposal leaves the book when the enclave answered it at `add` (accepted or refused: a refused one is
-//! never retried, its proposer re-submits), or when it expires. A member that is not the leader keeps its
-//! copy until it expires; if it becomes the leader, a copy that is already in the log is refused by the
-//! enclave (its epoch is no longer current + 1) and dropped.
+//! A proposal leaves the book when:
+//! - the enclave answered it at `add` (accepted or refused: a refused one is never retried, its proposer
+//!   re-submits) — on the leader only;
+//! - an applied batch carries it (every member, `settle_carried`);
+//! - the certified log moved [`SEQ_TTL`] batches past the point where this member first saw it certified
+//!   and no batch carried it (every member, `expire_by_log`). This is how a proposal the leader refused,
+//!   or could not include, stops being held cluster-wide. It is deterministic: each member drops on the
+//!   same rule over the same certified log (its own `final_seq`), never on one node's verdict or on a
+//!   message. The leader's refusal is not in the log (a refused entry leaves the batch), so no member
+//!   can learn it from the log; what every member does see is the log moving on without it;
+//! - the operator drops it on THIS node (`POST /v1/admin/log/proposals/drop`): local only, nothing is
+//!   sent to the other members;
+//! - the wall-clock [`TTL`] passed (a backstop for a log that does not move).
+//!
+//! A member that becomes leader while it still holds a copy that is already in the log has it refused by
+//! the enclave (its epoch is no longer current + 1) and drops it.
 
 use anyhow::{ensure, Result};
 use sha2::{Digest, Sha256};
@@ -29,6 +41,11 @@ pub const MAX_BLOB: usize = 1800;
 pub const MAX_HELD: usize = 8;
 /// A proposal no leader took within this time is dropped.
 pub const TTL: Duration = Duration::from_secs(3600);
+/// A held proposal that no batch carried while the certified log moved this many batches past the
+/// certified seq this member anchored it at is dropped. A leader carries every held E9 and one E8 per
+/// batch, so a proposal it holds is in the log within [`MAX_HELD`] batches; twice that leaves room for
+/// the gossip reaching the leader a batch late.
+pub const SEQ_TTL: u64 = 2 * MAX_HELD as u64;
 
 /// E8: escrow 20 | u32 quorum | u32 count | u64 epoch | prev 32 | count × 24 | u32 bundle_len | bundle.
 const MEMB_FIXED: usize = 20 + 4 + 4 + 8 + 32;
@@ -152,6 +169,8 @@ struct Held {
     blob: Vec<u8>,
     hash: [u8; 32],
     at: Instant,
+    /// The certified seq (`final_seq`) this member first saw while holding it; `SEQ_TTL` counts from here.
+    anchor: Option<u64>,
 }
 
 /// What `add` did with a proposal.
@@ -185,6 +204,7 @@ impl Book {
             blob,
             hash,
             at: now,
+            anchor: None,
         });
         Added::New
     }
@@ -235,6 +255,45 @@ impl Book {
             }
         }
         before - self.held.len()
+    }
+
+    /// The deterministic drop (see the module doc): `final_seq` is this member's certified seq (every
+    /// stored batch up to it has a quorum certificate). A held proposal is anchored at the first
+    /// certified seq seen after it was taken; once `final_seq` reaches anchor + [`SEQ_TTL`] and no batch
+    /// carried it (a carried one already left), it is dropped. With no certified seq yet nothing moves.
+    /// Returns the (kind, blob SHA-256) of every dropped proposal.
+    pub fn expire_by_log(&mut self, final_seq: Option<u64>) -> Vec<(u8, [u8; 32])> {
+        let Some(fin) = final_seq else {
+            return Vec::new();
+        };
+        let mut gone = Vec::new();
+        self.held.retain_mut(|h| {
+            let a = *h.anchor.get_or_insert(fin);
+            if fin.saturating_sub(a) >= SEQ_TTL {
+                gone.push((h.kind, h.hash));
+                false
+            } else {
+                true
+            }
+        });
+        gone
+    }
+
+    /// The operator's local drop: the proposal with this blob SHA-256, or every one (`None`). Affects
+    /// this node's book only. Returns how many left.
+    pub fn drop_local(&mut self, hash: Option<&[u8; 32]>) -> usize {
+        let before = self.held.len();
+        match hash {
+            Some(x) => self.held.retain(|h| &h.hash != x),
+            None => self.held.clear(),
+        }
+        before - self.held.len()
+    }
+
+    /// The (kind, blob SHA-256) of every held proposal, in arrival order.
+    #[cfg(test)]
+    pub fn held(&self) -> Vec<(u8, [u8; 32])> {
+        self.held.iter().map(|h| (h.kind, h.hash)).collect()
     }
 
     /// The enclave answered this blob at `add` (accepted or refused): it leaves the book.
@@ -324,6 +383,109 @@ pub fn router(tx: tokio::sync::mpsc::Sender<Local>) -> axum::Router {
             }
         }),
     )
+}
+
+/// The operator's local drop, handed to this node's log loop by the admin route: the proposal with this
+/// blob SHA-256, or every held one (`None`). The answer is (dropped, still held).
+#[derive(Debug)]
+pub struct DropReq {
+    pub hash: Option<[u8; 32]>,
+    pub reply: tokio::sync::oneshot::Sender<(usize, usize)>,
+}
+
+#[derive(serde::Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct DropBody {
+    /// the SHA-256 of the blob to drop (hex, as the propose route answered); absent = every held one
+    #[serde(default)]
+    blob_sha256: Option<String>,
+}
+
+/// Parse the drop route's body: empty or `{}` drops every held proposal, `{"blob_sha256": "<hex>"}` one.
+pub fn parse_drop_body(body: &[u8]) -> Result<Option<[u8; 32]>> {
+    if body.iter().all(|b| b.is_ascii_whitespace()) {
+        return Ok(None);
+    }
+    let b: DropBody = serde_json::from_slice(body).map_err(|e| anyhow::anyhow!("body: {e}"))?;
+    match b.blob_sha256 {
+        None => Ok(None),
+        Some(h) => {
+            let v = hex::decode(h.trim()).map_err(|_| anyhow::anyhow!("blob_sha256 is not hex"))?;
+            let a: [u8; 32] = v
+                .try_into()
+                .map_err(|_| anyhow::anyhow!("blob_sha256 is not 32 bytes"))?;
+            Ok(Some(a))
+        }
+    }
+}
+
+/// The admin route: `POST /v1/admin/log/proposals/drop` (body empty, `{}`, or `{"blob_sha256": "<hex>"}`).
+/// Drops held proposals from THIS node's book only; nothing is gossiped (each member's book is its own
+/// operator's to clear). Served on the log admin listener, beside quiesce. Answers `{dropped, held}`.
+pub fn drop_router(tx: tokio::sync::mpsc::Sender<DropReq>) -> axum::Router {
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+    axum::Router::new().route(
+        "/v1/admin/log/proposals/drop",
+        axum::routing::post(move |body: axum::body::Bytes| {
+            let tx = tx.clone();
+            async move {
+                let hash = match parse_drop_body(&body) {
+                    Ok(h) => h,
+                    Err(e) => {
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            axum::Json(serde_json::json!({"error": format!("{e:#}")})),
+                        )
+                            .into_response()
+                    }
+                };
+                let (rtx, rrx) = tokio::sync::oneshot::channel();
+                if tx.send(DropReq { hash, reply: rtx }).await.is_err() {
+                    return (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "the log loop is not running",
+                    )
+                        .into_response();
+                }
+                match rrx.await {
+                    Ok((dropped, held)) => {
+                        tracing::warn!(
+                            dropped,
+                            held,
+                            one = hash.map(hex::encode),
+                            "log admin: held set-change proposals dropped on this node"
+                        );
+                        axum::Json(serde_json::json!({"dropped": dropped, "held": held}))
+                            .into_response()
+                    }
+                    Err(_) => (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "the log loop did not answer",
+                    )
+                        .into_response(),
+                }
+            }
+        }),
+    )
+}
+
+/// `log-proposals-drop`: one call to this node's log admin listener.
+pub async fn cli_drop(admin: &str, blob_sha256: Option<&str>) -> Result<()> {
+    let body = blob_sha256.map(|h| serde_json::json!({ "blob_sha256": h }).to_string());
+    if let Some(b) = &body {
+        parse_drop_body(b.as_bytes())?;
+    }
+    let (code, out) = crate::admin_listen::admin_call(
+        admin,
+        "POST",
+        "/v1/admin/log/proposals/drop",
+        body.as_deref(),
+    )
+    .await?;
+    ensure!(code == 200, "the log admin listener answered {code}: {out}");
+    println!("{out}");
+    Ok(())
 }
 
 #[cfg(test)]
@@ -542,6 +704,155 @@ mod tests {
             bk.settle_carried(&[0, 0, 0]),
             0,
             "an unreadable section drops nothing"
+        );
+    }
+
+    /// F2: a held proposal no batch carried leaves every member's book once the certified log moved
+    /// SEQ_TTL batches past the anchor, and not before. Nothing moves without a certified seq.
+    #[test]
+    fn an_uncarried_proposal_leaves_by_the_certified_log_not_by_one_nodes_word() {
+        let now = Instant::now();
+        let x = e9(1, [b"QUORUMOK", b"R", b"D"]);
+        let hx: [u8; 32] = Sha256::digest(&x).into();
+        // two members that took the gossip at different certified seqs (one batch apart)
+        let mut a = Book::default();
+        let mut b = Book::default();
+        a.add(TYPE_ALLOWLIST, x.clone(), now);
+        b.add(TYPE_ALLOWLIST, x.clone(), now);
+        assert!(
+            a.expire_by_log(None).is_empty(),
+            "no certified seq: nothing moves"
+        );
+        assert!(a.expire_by_log(Some(40)).is_empty(), "anchored at 40");
+        assert!(b.expire_by_log(Some(41)).is_empty(), "anchored at 41");
+        for fin in 41..40 + SEQ_TTL {
+            assert!(
+                a.expire_by_log(Some(fin)).is_empty(),
+                "a still holds at {fin}"
+            );
+        }
+        assert_eq!(
+            a.expire_by_log(Some(40 + SEQ_TTL)),
+            vec![(TYPE_ALLOWLIST, hx)]
+        );
+        assert_eq!(a.len(), 0);
+        assert!(
+            b.expire_by_log(Some(40 + SEQ_TTL)).is_empty(),
+            "b anchored one later"
+        );
+        assert_eq!(
+            b.expire_by_log(Some(41 + SEQ_TTL)),
+            vec![(TYPE_ALLOWLIST, hx)]
+        );
+        // a quiesced cluster (no certified progress) keeps it until the wall-clock TTL
+        let mut c = Book::default();
+        c.add(TYPE_ALLOWLIST, x, now);
+        for _ in 0..100 {
+            assert!(c.expire_by_log(Some(7)).is_empty());
+        }
+        assert_eq!(c.len(), 1);
+    }
+
+    #[test]
+    fn the_operator_drop_is_local_and_exact() {
+        let now = Instant::now();
+        let mut bk = Book::default();
+        let x = e9(1, [b"QUORUMOK", b"R", b"D"]);
+        let y = e9(1, [b"QUORUMOK", b"R2", b"D"]);
+        bk.add(TYPE_ALLOWLIST, x.clone(), now);
+        bk.add(TYPE_ALLOWLIST, y, now);
+        let hx: [u8; 32] = Sha256::digest(&x).into();
+        assert_eq!(
+            bk.drop_local(Some(&[0; 32])),
+            0,
+            "an unknown hash drops nothing"
+        );
+        assert_eq!(bk.drop_local(Some(&hx)), 1);
+        assert_eq!(bk.held().len(), 1);
+        assert_eq!(bk.drop_local(None), 1);
+        assert_eq!(bk.len(), 0);
+    }
+
+    #[test]
+    fn the_drop_body() {
+        assert_eq!(parse_drop_body(b"").unwrap(), None);
+        assert_eq!(parse_drop_body(b"{}").unwrap(), None);
+        let h = "ab".repeat(32);
+        let b = format!(r#"{{"blob_sha256":"{h}"}}"#);
+        assert_eq!(parse_drop_body(b.as_bytes()).unwrap(), Some([0xab; 32]));
+        assert!(parse_drop_body(br#"{"blob_sha256":"zz"}"#).is_err());
+        assert!(parse_drop_body(br#"{"blob_sha256":"abab"}"#).is_err());
+        assert!(parse_drop_body(br#"{"x":1}"#).is_err());
+    }
+
+    /// The drop route is served on the admin listener (here its unix socket) and reaches only the
+    /// book of the loop it is wired to.
+    #[tokio::test]
+    async fn the_drop_route_clears_this_nodes_book_through_the_admin_socket() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let sock = dir.path().join("log.sock");
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<DropReq>(4);
+        let x = e9(1, [b"QUORUMOK", b"R", b"D"]);
+        let hx = hex::encode(Sha256::digest(&x));
+        tokio::spawn(async move {
+            let mut bk = Book::default();
+            bk.add(TYPE_ALLOWLIST, x, Instant::now());
+            bk.add(
+                TYPE_ALLOWLIST,
+                e9(1, [b"QUORUMOK", b"R2", b"D"]),
+                Instant::now(),
+            );
+            while let Some(d) = rx.recv().await {
+                let n = bk.drop_local(d.hash.as_ref());
+                let _ = d.reply.send((n, bk.len()));
+            }
+        });
+        let (s2, app) = (sock.clone(), drop_router(tx));
+        tokio::spawn(async move {
+            let _ = crate::admin_listen::serve_admin(
+                "log-propose-listen",
+                s2.to_str().unwrap(),
+                app,
+                "log",
+            )
+            .await;
+        });
+        for _ in 0..200 {
+            if sock.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let s = sock.to_str().unwrap();
+        let one = format!(r#"{{"blob_sha256":"{hx}"}}"#);
+        let (c, b) =
+            crate::admin_listen::admin_call(s, "POST", "/v1/admin/log/proposals/drop", Some(&one))
+                .await
+                .unwrap();
+        assert_eq!(c, 200, "{b}");
+        assert!(
+            b.contains("\"dropped\":1") && b.contains("\"held\":1"),
+            "{b}"
+        );
+        let (c, _) = crate::admin_listen::admin_call(
+            s,
+            "POST",
+            "/v1/admin/log/proposals/drop",
+            Some("{\"x\":1}"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(c, 400);
+        let (c, b) =
+            crate::admin_listen::admin_call(s, "POST", "/v1/admin/log/proposals/drop", None)
+                .await
+                .unwrap();
+        assert_eq!(c, 200, "{b}");
+        assert!(
+            b.contains("\"dropped\":1") && b.contains("\"held\":0"),
+            "{b}"
         );
     }
 }
