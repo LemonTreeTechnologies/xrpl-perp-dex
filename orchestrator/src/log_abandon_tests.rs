@@ -209,7 +209,7 @@ async fn a_permanent_tie_is_retired_and_the_cluster_converges() {
 // ── the guards, each on its own ─────────────────────────────────────────
 
 /// Every member at one certified head, then nobody builds or follows: the tests drive one node.
-async fn settled() -> (Cluster, u64) {
+pub(super) async fn settled() -> (Cluster, u64) {
     let mut c = Cluster::new();
     assert!(
         c.run_until(Duration::from_secs(10), |c| {
@@ -231,7 +231,7 @@ async fn settled() -> (Cluster, u64) {
 }
 
 /// Node `i` builds its next batch (nobody else applies it); the record.
-async fn hold_own(c: &mut Cluster, i: usize) -> LogRecord {
+pub(super) async fn hold_own(c: &mut Cluster, i: usize) -> LogRecord {
     let term = c.head(i).term;
     let (r, a) = c.nodes[i].enc.commit(term).unwrap();
     let n = &mut c.nodes[i];
@@ -246,7 +246,7 @@ async fn try_abandon(c: &mut Cluster, i: usize) -> bool {
 
 /// The loop's retire step with the host's clock reading `now` (a test that asserts what the host does
 /// BEFORE one of its timers passes hands it that instant, so a slow scheduler cannot move it past).
-async fn try_abandon_at(c: &mut Cluster, i: usize, now: Instant) -> bool {
+pub(super) async fn try_abandon_at(c: &mut Cluster, i: usize, now: Instant) -> bool {
     let n = &mut c.nodes[i];
     n.f.try_abandon(&*n.enc, &n.net, now).await
 }

@@ -1103,6 +1103,21 @@ impl Cluster {
             .collect()
     }
 
+    /// Every node that stores a certificate at `seq` stores it beside THE quorate batch (the oracle's
+    /// one batch with a quorum of APPLIED signers), never beside another batch.
+    fn certs_are_the_quorate_batch(&self, seq: u64, ctx: &str) {
+        let q = self.world.quorate(seq);
+        for i in 0..3 {
+            if self.cert_at(i, seq).is_some() {
+                assert_eq!(
+                    vec![self.chain_at(i, seq).unwrap()],
+                    q,
+                    "{ctx}: node {i} stores a certificate at {seq} beside the quorate batch"
+                );
+            }
+        }
+    }
+
     fn cert_at(&self, i: usize, seq: u64) -> Option<Cert> {
         self.nodes[i].f.store().get_cert(seq).ok().flatten()
     }
@@ -1317,16 +1332,7 @@ async fn never_two_certificates_at_one_seq() {
         c.run_until(Duration::from_secs(4), |_| false).await;
         c.world.check();
         for seq in 1..=n + 1 {
-            let q = c.world.quorate(seq);
-            for i in 0..3 {
-                if c.cert_at(i, seq).is_some() {
-                    assert_eq!(
-                        vec![c.chain_at(i, seq).unwrap()],
-                        q,
-                        "{how:?}: node {i} stores a certificate at {seq} beside the quorate batch"
-                    );
-                }
-            }
+            c.certs_are_the_quorate_batch(seq, &format!("{how:?}"));
         }
     }
 }
@@ -1553,3 +1559,6 @@ mod abandon;
 #[cfg(test)]
 #[path = "log_abandon_loop_tests.rs"]
 mod abandon_loop;
+
+#[path = "log_second_batch_tests.rs"]
+mod second_batch;
