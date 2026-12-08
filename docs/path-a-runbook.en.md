@@ -238,6 +238,21 @@ value of `--log-propose-listen`, a unix socket at mode 0600 or a loopback port: 
    operators) over the p2p relay, so it runs on a member with `--signers-config`. It is refused if
    the allowlist head moved since the build step (re-build, re-sign). The check passes when all 3
    report the same allowlist epoch and digest.
+2a. **Before the E9 on a freshly founded log cluster: restart each OLD enclave, ONE AT A TIME,
+   while quiesced.** A fresh log genesis does not install the allowlist authority in the enclave,
+   so every E9 is refused -64 (`the enclave refused a set-change proposal; dropped code=-64
+   kind=13` in the leader's log) until that enclave has restarted once. The NEW enclave fixes
+   this; the OLD one needs the restarts. Procedure:
+   - quiesce every member (`log-quiesce`, as in step 4);
+   - restart ONE node's enclave service. It comes back amnesic and rejoins from the other two
+     members' head reports, taking its head from the certified cluster state (never a fresh
+     genesis: do not run `log-genesis` and do not clear its sealed state);
+   - wait until that node reports `log.amnesic: false` AND has caught up to the certified head
+     (`enclave_seq == stored_seq == final_seq`, the same as the other two) before touching the
+     next node;
+   - repeat for the second and the third node. Never restart a second enclave while one is still
+     amnesic or behind: the cluster must keep 2 of 3 members able to certify at every moment;
+   - resume (`log-resume` on all 3), then run step 2.
 3. **Stage NEW** into the free slot (`perp-next`, port 9089) on all 3, as in §2 and §3; run
    `migrate-preflight`.
 4. **Quiesce every member:** `perp-dex-orchestrator log-quiesce --admin <SOCK>` on each node.
@@ -253,7 +268,12 @@ value of `--log-propose-listen`, a unix socket at mode 0600 or a loopback port: 
    orchestrator reports `log.amnesic: false` from its own probe of its enclave, at most 15 s old;
    a missing, unreadable or stale value counts as amnesic), and the same
    (seq, chain hash, view digest) on all 3. Otherwise it names each failed condition (exit 1); fix
-   and re-run. Do not start step 6 without a PASS. Also confirm no withdrawal is mid-payout
+   and re-run. Do not start step 6 without a PASS. A held E8/E9 that no batch carried (for
+   example one the leader's enclave refused) leaves every member's book by itself once the certified
+   log has moved 16 batches past it, the same rule on every member; while quiesced the log does
+   not move, so clear it on each node that still holds it with
+   `perp-dex-orchestrator log-proposals-drop --admin <SOCK> [--blob-sha256 <HEX>]` (this node's
+   copy only; nothing is sent to the other members), then re-submit it if it is still wanted. Also confirm no withdrawal is mid-payout
    (an E5 reserved whose Payment is not yet submitted): the co-sign mesh does not span OLD and NEW.
 6. **Parallel export/import at the cut:** run the §3 ceremony on all 3 nodes together (the
    delegation needs unretired OLD co-signers). Nothing produces in between: the cut is the one the
@@ -298,6 +318,23 @@ A rejoin that finds two allowlists at one allowlist epoch (-178, from an enclave
 allowlist head in its head report) fences that node and raises the rejoin-fork alarm. A state
 transfer does not repair it (the allowlist does not travel with one): an operator decides which
 allowlist holds.
+
+**Aborting after an export (frozen members).** An export freezes that enclave: every state-changing
+log call answers 503 / -151 until the ceremony retires it or the enclave restarts. While a member is
+frozen, the leader's APPLIED shares arrive there unchecked and its orchestrator logs
+`replicated log alarm alarm=BadShare { seq: N, author: <leader> }`; that alarm is the operator's
+signal that a member's enclave could not check shares (here: frozen), not that the leader signed
+badly. To abort: restart the frozen members' enclave services (OLD stays the source of truth),
+keep the cluster quiesced, and check on all 3 that `log.amnesic` is false and
+`enclave_seq == stored_seq == final_seq`, the same on all; then resume. The orchestrator holds a
+restarted (amnesic) enclave's applies until its rejoin is accepted, so the batch that ends its
+amnesia is signed and certified without an operator step.
+If the export ran WITHOUT the quiesce and the leader committed a batch N while both other members
+were frozen (the preflight names it: "the head batch N has no stored certificate"), restart the
+frozen enclaves AT ONCE: they can apply N live, and so sign it, only within 60 s (the log's lag
+bound, on that member's attested XRPL clock) of N's batch time. After that N can no longer be
+certified by anyone, the leader waits for N's certificate, and the restarted members stay amnesic
+(their rejoin target is N); the cluster does not recover by itself. Stop and escalate; do not run `log-genesis`.
 
 ---
 
