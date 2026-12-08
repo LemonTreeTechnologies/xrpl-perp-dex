@@ -485,7 +485,11 @@ impl Sim {
         if self.live(st.t_batch) {
             return Ok(1);
         }
-        st.promised.insert(head);
+        // as the enclave: a promise only over a head with no record (a NACKED / ABANDONED head is never
+        // signed anyway)
+        if !st.refusals.contains_key(&head) {
+            st.promised.insert(head);
+        }
         Ok(0)
     }
 
