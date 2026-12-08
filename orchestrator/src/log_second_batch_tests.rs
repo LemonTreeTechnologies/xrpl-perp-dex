@@ -21,12 +21,12 @@ use super::*;
 
 type Bus = Vec<(usize, LogGossip)>;
 
-fn take_bus(c: &Cluster) -> Bus {
+pub(super) fn take_bus(c: &Cluster) -> Bus {
     std::mem::take(&mut *c.sh.bus.lock().unwrap())
 }
 
 /// Only the APPLIED shares of `msgs` (an announcement would make the receiver fetch the batch).
-fn shares_only(msgs: &Bus) -> Bus {
+pub(super) fn shares_only(msgs: &Bus) -> Bus {
     msgs.iter()
         .filter(|(_, g)| matches!(g, LogGossip::Applied { .. }))
         .cloned()
@@ -34,7 +34,7 @@ fn shares_only(msgs: &Bus) -> Bus {
 }
 
 /// Hand `msgs` to node `j`'s follower, as its p2p task would (each share is checked by its enclave).
-async fn deliver_to(c: &mut Cluster, msgs: &Bus, j: usize) {
+pub(super) async fn deliver_to(c: &mut Cluster, msgs: &Bus, j: usize) {
     for (from, g) in msgs {
         if *from == j {
             continue;
@@ -52,19 +52,21 @@ async fn deliver_to(c: &mut Cluster, msgs: &Bus, j: usize) {
             },
         )
         .await;
+        // as the loop does after a checked share: the author cosigns on its witness
+        n.f.cosign_pending(&*n.enc, &n.net, Instant::now()).await;
     }
 }
 
 /// Node `i` commits its next batch in `term` and stores it (`finish_own`); the record and what it
 /// published (taken off the bus, delivered by the test).
-async fn build(c: &mut Cluster, i: usize, term: u64) -> (LogRecord, Bus) {
+pub(super) async fn build(c: &mut Cluster, i: usize, term: u64) -> (LogRecord, Bus) {
     let (r, a) = c.nodes[i].enc.commit(term).unwrap();
     let n = &mut c.nodes[i];
     let _ = n.f.finish_own(&*n.enc, &n.net, r.clone(), a).await;
     (r, take_bus(c))
 }
 
-async fn step(c: &mut Cluster, j: usize) -> Step {
+pub(super) async fn step(c: &mut Cluster, j: usize) -> Step {
     let n = &mut c.nodes[j];
     n.f.step(&*n.enc, &n.net, Instant::now()).await
 }
@@ -143,6 +145,9 @@ async fn a_member_at_n_never_applies_a_higher_term_leaders_second_batch_at_n() {
     assert_eq!(step(&mut c, 1).await, Step::Applied { seq: n });
     let bm = take_bus(&c);
     deliver_to(&mut c, &bm, 0).await;
+    // A cosigned X on B's share; its share reaches B
+    let am = take_bus(&c);
+    deliver_to(&mut c, &shares_only(&am), 1).await;
     assert!(
         c.cert_at(0, n).is_some() && c.cert_at(1, n).is_some(),
         "X is certified by A and B: {}",
@@ -279,9 +284,10 @@ async fn a_retired_batch_fed_again_is_never_applied() {
     c.certs_are_the_quorate_batch(n, "a retired batch fed again");
 }
 
-/// A holds its own X at N (its share collected); B and C hold Y at N (higher term) and certify it.
-/// Both shares for Y then reach A's follower: A never stores a certificate beside X (the collector
-/// does not mix Y's shares in with A's own, and a peer's share does not take the seq from X).
+/// A holds its own X at N (no share of its own: #282, its cosign waits for a witness that never comes);
+/// B and C hold Y at N (higher term) and certify it (B's live share, C's cosign). Both shares for Y then
+/// reach A's follower: A never stores a certificate beside X (a certificate is stored only beside the
+/// batch it certifies, and a peer's share does not take the seq from X).
 #[tokio::test]
 async fn a_holder_of_one_batch_never_stores_a_certificate_from_anothers_shares() {
     let (mut c, h) = settled().await;
@@ -293,6 +299,9 @@ async fn a_holder_of_one_batch_never_stores_a_certificate_from_anothers_shares()
     assert_eq!(step(&mut c, 1).await, Step::Applied { seq: n });
     let bm = take_bus(&c);
     deliver_to(&mut c, &bm, 2).await;
+    // C cosigned Y on B's share; its share reaches B
+    let cm = take_bus(&c);
+    deliver_to(&mut c, &shares_only(&cm), 1).await;
     assert!(
         c.cert_at(1, n).is_some() && c.cert_at(2, n).is_some(),
         "B and C certify Y: {}",
@@ -302,6 +311,7 @@ async fn a_holder_of_one_batch_never_stores_a_certificate_from_anothers_shares()
 
     deliver_to(&mut c, &shares_only(&ym), 0).await;
     deliver_to(&mut c, &shares_only(&bm), 0).await;
+    deliver_to(&mut c, &shares_only(&cm), 0).await;
     c.world.check();
     c.certs_are_the_quorate_batch(n, "the holder of another batch");
     assert_eq!(c.chain_at(0, n), Some(x.chain_hash));

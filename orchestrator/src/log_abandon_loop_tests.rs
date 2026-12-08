@@ -96,6 +96,9 @@ impl Enclave for LEnc {
         }
         r
     }
+    async fn cosign(&self, batch: &[u8], auth: &[u8], share: &[u8]) -> Result<Vec<u8>, LogError> {
+        <Sim as Enclave>::cosign(&self.sim, batch, auth, share).await
+    }
 }
 
 #[async_trait]
@@ -701,6 +704,13 @@ impl Loops {
     fn fresh_n(&self, a: [u8; 32], b: [u8; 32]) -> [u8; 32] {
         let q = self.world.quorate(N);
         assert_eq!(q.len(), 1, "one batch at N has a quorum");
+        let cosigned: u64 = self
+            .sh
+            .encs
+            .iter()
+            .map(|e| e.sim.cosign_ok.load(Ordering::SeqCst))
+            .sum();
+        assert!(cosigned > 0, "the fresh N's leader share came by cosign");
         assert!(
             q[0] != a && q[0] != b,
             "N is a fresh batch, neither tied one"

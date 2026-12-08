@@ -203,6 +203,10 @@ async fn a_permanent_tie_is_retired_and_the_cluster_converges() {
         "converged: {:?}",
         (0..3).map(|i| c.head(i)).collect::<Vec<_>>()
     );
+    assert!(
+        c.cosigned() > 0,
+        "the fresh N's leader share came by cosign"
+    );
     c.world.check();
 }
 

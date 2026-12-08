@@ -22,6 +22,16 @@
 //!   clock; it then fences, and an install takes it only to the batch's certified parent (N − 1 on the
 //!   batch's prev chain) or a certified view above — never back to the retired batch.
 //!
+//! - #282 (W) the witnessed leader share: commit signs NO APPLIED share; the author's share is a COSIGN
+//!   (`perp_log_cosign_verdict`), signed only over its own head batch (-257), only for a batch it built
+//!   (-258), only against ANOTHER member's verified APPLIED share over the same batch and view (-259 for
+//!   its own, BAD_SIG for none), and only while the batch is live on its clock (-262). Every share it
+//!   signs (live apply or cosign) is recorded SIGNED, and a holder never ABANDONs a head it signed
+//!   (-261);
+//! - #282 (H) the signing horizon after an enclave start: at or below `hi` the node signs, and applies
+//!   live, only the pinned batch at `hi` (any batch at `hi` when free); anything else is -260, and a
+//!   quorum certificate catches it up (applied, never signed).
+//!
 //! The clock is LIVE: every model enclave reads `Instant::now()`; nothing stalls or fixes it. The producer
 //! step is the one `produce_tick` runs (O-a, then `Follower::prepare_build`, then commit and
 //! `finish_own`), and the state transfer is the loop's (a repairable halt, an install, then
@@ -259,6 +269,40 @@ struct St {
     fenced_at: u64,
     /// the refusal record: (seq, chain) -> (prev, abandoned); `false` = NACKed
     refusals: HashMap<(u64, [u8; 32]), ([u8; 32], bool)>,
+    /// #282 the SIGNED records: every (seq, chain) this enclave signed an APPLIED share for
+    signed: HashSet<(u64, [u8; 32])>,
+    /// #282 the signing horizon of this start (None: no restart under test)
+    horizon: Option<Horizon>,
+}
+
+/// #282 (H): what a restarted node may sign (or apply live) at or below `hi`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Pin {
+    /// no report at hi may sign there: any batch at hi
+    Free,
+    /// only this batch at hi
+    One([u8; 32]),
+    /// nothing at hi
+    Closed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Horizon {
+    hi: u64,
+    pin: Pin,
+}
+
+impl Horizon {
+    /// perp_log_horizon_allows: above hi, or at hi inside the pin.
+    fn allows(&self, seq: u64, chain: &[u8; 32]) -> bool {
+        seq > self.hi
+            || (seq == self.hi
+                && match self.pin {
+                    Pin::Free => true,
+                    Pin::One(c) => c == *chain,
+                    Pin::Closed => false,
+                })
+    }
 }
 
 /// The model roster: one epoch and digest every member's enclave holds.
@@ -328,6 +372,12 @@ struct Sim {
     skew_ms: std::sync::atomic::AtomicU64,
     /// O-c receiver: the transfer header a put accepted, for the install.
     xfer_pending: Mutex<Option<crate::log_xfer::HeaderView>>,
+    /// #282: cosign calls this enclave was handed, and how many signed a share.
+    cosign_calls: std::sync::atomic::AtomicU64,
+    cosign_ok: std::sync::atomic::AtomicU64,
+    /// The RED baseline: the enclave's commit signs no share, and the host never calls cosign (the
+    /// model answers as an enclave without the route: the call does not run).
+    cosign_off: std::sync::atomic::AtomicBool,
 }
 
 impl Sim {
@@ -344,11 +394,67 @@ impl Sim {
                 fenced: false,
                 fenced_at: 0,
                 refusals: HashMap::new(),
+                signed: HashSet::new(),
+                horizon: None,
             }),
             abandon_calls: Mutex::new(0),
             skew_ms: std::sync::atomic::AtomicU64::new(0),
             xfer_pending: Mutex::new(None),
+            cosign_calls: std::sync::atomic::AtomicU64::new(0),
+            cosign_ok: std::sync::atomic::AtomicU64::new(0),
+            cosign_off: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    /// #282: the enclave started again on its sealed state (head, refusal and SIGNED records kept)
+    /// and rejoined with this horizon.
+    fn restart_with_horizon(&self, h: Horizon) {
+        self.st.lock().unwrap().horizon = Some(h);
+    }
+
+    /// #282 (W): the author's APPLIED share over its own head batch, against another member's share.
+    fn cosign(&self, b: &[u8], auth: &[u8], share: &[u8]) -> Result<Vec<u8>, i64> {
+        let mut st = self.st.lock().unwrap();
+        if st.fenced {
+            return Err(rc::FENCED);
+        }
+        if b.len() < 108 {
+            return Err(rc::MALFORMED);
+        }
+        let chain = sha(&[b]);
+        let seq = u64::from_be_bytes(b[8..16].try_into().unwrap());
+        let t = u64::from_be_bytes(b[16..24].try_into().unwrap());
+        let term = u64::from_be_bytes(b[100..108].try_into().unwrap());
+        if seq != st.seq || chain != st.chain {
+            return Err(rc::COSIGN_NOT_HEAD);
+        }
+        match batch_signer(auth, &chain) {
+            Some(k) if k == self.me => {}
+            Some(_) => return Err(rc::COSIGN_NOT_OWN),
+            None => return Err(rc::BAD_SIG),
+        }
+        let (Some(pkey), Some(&len)) = (share.get(..33), share.get(33)) else {
+            return Err(rc::MALFORMED);
+        };
+        let Some(sig) = share.get(34..34 + len as usize) else {
+            return Err(rc::MALFORMED);
+        };
+        let v = view_of(&chain);
+        let d = applied_digest(seq, term, &chain, &v);
+        match verify_entry(pkey, sig, &d) {
+            Some(k) if k == self.me => return Err(rc::COSIGN_SELF),
+            Some(_) => {}
+            None => return Err(rc::BAD_SIG),
+        }
+        if st.horizon.is_some_and(|h| !h.allows(seq, &chain)) {
+            return Err(rc::HORIZON);
+        }
+        if !self.live(t) {
+            return Err(rc::COSIGN_STALE);
+        }
+        st.signed.insert((seq, chain));
+        self.world.signs(self.me, seq, chain);
+        Ok(sig_entry(self.me, &d))
     }
 
     fn live(&self, t_batch: u64) -> bool {
@@ -408,6 +514,9 @@ impl Sim {
         if seq != st.seq || chain != st.chain {
             return Err(rc::ABANDON_NOT_HEAD);
         }
+        if st.signed.contains(&(seq, chain)) {
+            return Err(rc::ABANDON_SIGNED);
+        }
         if self.live(t) {
             return Err(rc::ABANDON_LIVE);
         }
@@ -445,7 +554,8 @@ impl Sim {
         self.st.lock().unwrap().clone()
     }
 
-    /// The leader's begin..commit: a batch over this enclave's head, signed and applied live.
+    /// The leader's begin..commit: a batch over this enclave's head, signed by its author and applied,
+    /// with NO APPLIED share (#282: the author's share is a cosign).
     fn commit(&self, term: u64) -> Result<(LogRecord, Applied), i64> {
         let mut st = self.st.lock().unwrap();
         if st.fenced {
@@ -462,12 +572,10 @@ impl Sim {
         st.chain = r.chain_hash;
         st.t_batch = t;
         let v = view_of(&r.chain_hash);
-        self.world.signs(self.me, seq, r.chain_hash);
-        let share = sig_entry(self.me, &applied_digest(seq, term, &r.chain_hash, &v));
         Ok((
             r,
             Applied {
-                share,
+                share: vec![],
                 view: Some(v),
             },
         ))
@@ -516,6 +624,7 @@ impl Sim {
             return Err(rc::XFER_CERT);
         }
         let refusals = std::mem::take(&mut st.refusals);
+        let signed = std::mem::take(&mut st.signed);
         *st = St {
             seq,
             term,
@@ -524,6 +633,8 @@ impl Sim {
             fenced: false,
             fenced_at: 0,
             refusals,
+            signed,
+            horizon: st.horizon,
         };
         Ok(())
     }
@@ -583,7 +694,13 @@ impl Enclave for Sim {
             return Err(err(rc::LOG_REFUSED));
         }
         let lag = u64::try_from(LAG.as_millis()).unwrap();
+        // #282 (H): a batch the horizon refuses is applied only with a certificate, never signed
         let live = self.now_ms().saturating_sub(t) <= lag;
+        let in_horizon = st.horizon.is_none_or(|h| h.allows(seq, &chain));
+        if live && !in_horizon && i.cert_view.is_none() {
+            return Err(err(rc::HORIZON));
+        }
+        let live = live && in_horizon;
         if !live {
             let Some(cv) = i.cert_view else {
                 return Err(err(rc::STALE));
@@ -618,6 +735,7 @@ impl Enclave for Sim {
             return Err(err(rc::DIVERGED));
         }
         let share = if live {
+            st.signed.insert((seq, chain));
             self.world.signs(self.me, seq, chain);
             sig_entry(self.me, &applied_digest(seq, term, &chain, &v))
         } else {
@@ -657,6 +775,19 @@ impl Enclave for Sim {
     async fn abandon(&self, batch: &[u8], nacks: &[u8]) -> Result<(), LogError> {
         *self.abandon_calls.lock().unwrap() += 1;
         Sim::abandon(self, batch, nacks).map_err(err)
+    }
+
+    async fn cosign(&self, batch: &[u8], auth: &[u8], share: &[u8]) -> Result<Vec<u8>, LogError> {
+        use std::sync::atomic::Ordering;
+        if self.cosign_off.load(Ordering::SeqCst) {
+            return Err(LogError::Enclave(LogOutcome::NotRun));
+        }
+        self.cosign_calls.fetch_add(1, Ordering::SeqCst);
+        let r = Sim::cosign(self, batch, auth, share).map_err(err);
+        if r.is_ok() {
+            self.cosign_ok.fetch_add(1, Ordering::SeqCst);
+        }
+        r
     }
 }
 
@@ -1047,6 +1178,8 @@ impl Cluster {
                         },
                     )
                     .await;
+                    // as the loop does after a checked share: the author cosigns on its witness
+                    n.f.cosign_pending(&*n.enc, &n.net, now).await;
                 }
             }
         }
@@ -1116,6 +1249,19 @@ impl Cluster {
                 );
             }
         }
+    }
+
+    /// #282: the shares the model enclaves signed by a cosign (the suites below are not vacuous about
+    /// the witnessed leader share only if this is non-zero).
+    fn cosigned(&self) -> u64 {
+        (0..3)
+            .map(|i| {
+                self.nodes[i]
+                    .enc
+                    .cosign_ok
+                    .load(std::sync::atomic::Ordering::SeqCst)
+            })
+            .sum()
     }
 
     fn cert_at(&self, i: usize, seq: u64) -> Option<Cert> {
@@ -1254,6 +1400,7 @@ async fn live_tie_at_one_seq_certifies_the_higher_term_and_reinstalls_the_orphan
         (0..3).map(|i| c.head(i)).collect::<Vec<_>>()
     );
     assert!(c.head(0).seq > n, "A follows past N");
+    assert!(c.cosigned() > 0, "leaders' shares came by cosign");
     c.world.check();
 }
 
@@ -1334,6 +1481,7 @@ async fn never_two_certificates_at_one_seq() {
         for seq in 1..=n + 1 {
             c.certs_are_the_quorate_batch(seq, &format!("{how:?}"));
         }
+        assert!(c.cosigned() > 0, "{how:?}: leaders' shares came by cosign");
     }
 }
 
@@ -1376,6 +1524,8 @@ async fn a_lower_term_batch_cannot_win_over_a_higher_term_one() {
         Step::Applied { seq: 1 }
     );
     assert_eq!(n.enc.st().chain, rb.chain_hash, "the higher term's batch");
+    // C's share reaches B, the author, which cosigns on it
+    c.deliver().await;
     assert_eq!(
         c.world.quorate(1),
         vec![rb.chain_hash],
@@ -1562,3 +1712,6 @@ mod abandon_loop;
 
 #[path = "log_second_batch_tests.rs"]
 mod second_batch;
+
+#[path = "log_cosign_tests.rs"]
+mod cosign;
