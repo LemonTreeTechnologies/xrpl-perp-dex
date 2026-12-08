@@ -607,6 +607,18 @@ impl CertCollector {
     }
 
     pub fn add(&mut self, s: Share, anchor: u64) -> ShareOutcome {
+        self.add_inner(s, anchor, false)
+    }
+
+    /// This node's OWN share: the batch it applied at that seq. The seq collects for that batch from
+    /// here on; shares gathered for another batch at the seq (one this node did not apply: a tied,
+    /// retired or orphaned batch whose holder still re-sends its share) are dropped and never block
+    /// the certificate of the batch this node holds.
+    pub fn add_own(&mut self, s: Share, anchor: u64) -> ShareOutcome {
+        self.add_inner(s, anchor, true)
+    }
+
+    fn add_inner(&mut self, s: Share, anchor: u64, own: bool) -> ShareOutcome {
         self.prune(anchor);
         let too_old = s.seq.saturating_add(self.window) <= anchor;
         let too_new = s.seq > anchor.saturating_add(self.window);
@@ -621,7 +633,10 @@ impl CertCollector {
             .entry(s.seq)
             .or_insert_with(|| (s.chain_hash, BTreeMap::new()));
         if entry.0 != s.chain_hash {
-            return ShareOutcome::Conflict { seq: s.seq };
+            if !own {
+                return ShareOutcome::Conflict { seq: s.seq };
+            }
+            *entry = (s.chain_hash, BTreeMap::new());
         }
         if entry
             .1
@@ -1092,6 +1107,30 @@ mod tests {
                 (vec![3; 33], vec![0x30; 70]),
             ]))
         );
+    }
+
+    #[test]
+    fn a_foreign_batch_seen_first_does_not_block_the_batch_this_node_applied() {
+        // A tied batch's holder re-sends its share (chain 8) before this node applies the batch the
+        // cluster goes on with (chain 7). The node's own share takes the seq; a peer's share for 7
+        // then completes the certificate, and the foreign batch's shares are not mixed in.
+        let mut c = CertCollector::new(2, 16);
+        assert_eq!(c.add(share(4, 9, 8), 3), ShareOutcome::Pending);
+        assert_eq!(c.add(share(4, 2, 7), 3), ShareOutcome::Conflict { seq: 4 });
+        assert_eq!(c.add_own(share(4, 3, 7), 3), ShareOutcome::Pending);
+        assert_eq!(c.add(share(4, 9, 8), 3), ShareOutcome::Conflict { seq: 4 });
+        assert_eq!(
+            c.add(share(4, 2, 7), 3),
+            ShareOutcome::Ready(crate::quorum_bundle::build(&[
+                (vec![3; 33], vec![0x30; 70]),
+                (vec![2; 33], vec![0x30; 70]),
+            ]))
+        );
+        // a peer's share never takes the seq from the batch already collected
+        let mut d = CertCollector::new(2, 16);
+        assert_eq!(d.add_own(share(5, 3, 7), 4), ShareOutcome::Pending);
+        assert_eq!(d.add(share(5, 9, 8), 4), ShareOutcome::Conflict { seq: 5 });
+        assert_eq!(d.add(share(5, 2, 8), 4), ShareOutcome::Conflict { seq: 5 });
     }
 
     #[test]

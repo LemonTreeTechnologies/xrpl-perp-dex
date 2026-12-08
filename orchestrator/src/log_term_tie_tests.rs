@@ -1086,6 +1086,23 @@ impl Cluster {
         false
     }
 
+    /// Every node's head, leadership, halt, stored tail and recent alarms (for a failure message).
+    fn diag(&self) -> String {
+        let now = Instant::now();
+        (0..3)
+            .map(|i| {
+                let n = &self.nodes[i];
+                let h = n.enc.st();
+                let last = n.f.store().last_seq();
+                format!(
+                    "\n node {i}: up {} seq {} term {} chain {} fenced {}; el term {} producing {}; halted {:?}; stored {:?} cert {}; frozen {} eligible {}; built {:?}; alarms {:?}",
+                    self.up(i), h.seq, h.term, hex::encode(&h.chain[..4]), h.fenced, n.el.term(), n.el.producing(now),
+                    n.f.halted(), last, last.is_some_and(|s| n.f.has_cert(s)), n.frozen, n.eligible, n.built, n.alarms
+                )
+            })
+            .collect()
+    }
+
     fn cert_at(&self, i: usize, seq: u64) -> Option<Cert> {
         self.nodes[i].f.store().get_cert(seq).ok().flatten()
     }
@@ -1103,14 +1120,25 @@ impl Cluster {
 
 /// Phase 1 of both shapes: node 0 (A) leads term T; C (node 2) is frozen at c0; A builds c0 + 1 = N - 1,
 /// which B (node 1) applies and certifies; then A builds N and is cut as `how` says. Returns N.
+///
+/// C is frozen only at a round boundary where all three members hold the SAME certified head c0: A and
+/// B are then exactly at c0 too, so A's next batch is c0 + 1 = N - 1. (Freezing C while A and B were
+/// already past it would make N - 1 a batch C never saw and leave B at N.)
 async fn the_live_shape(c: &mut Cluster, how: Cut) -> u64 {
     assert!(
-        c.run_until(Duration::from_secs(10), |c| c.leader() == Some(0)
-            && (0..3).all(
-                |i| c.head(i).seq >= 2 && c.cert_at(i, c.head(i).seq).is_some()
-            ))
+        c.run_until(Duration::from_secs(10), |c| {
+            let h = c.head(0);
+            c.leader() == Some(0)
+                && h.seq >= 2
+                && (0..3).all(|i| {
+                    c.head(i).seq == h.seq
+                        && c.head(i).chain == h.chain
+                        && c.cert_at(i, h.seq).is_some()
+                })
+        })
         .await,
-        "A leads and every member is at seq 2 or past it, certified"
+        "A leads and every member is at one certified head, seq 2 or past it: {}",
+        c.diag()
     );
     c.nodes[2].frozen = true;
     let c0 = c.head(2).seq;
@@ -1119,9 +1147,10 @@ async fn the_live_shape(c: &mut Cluster, how: Cut) -> u64 {
     assert!(
         c.run_until(Duration::from_secs(10), |c| c.head(0).seq == n)
             .await,
-        "A builds N"
+        "A builds N: {}",
+        c.diag()
     );
-    assert_eq!(c.head(1).seq, n - 1, "B is at N - 1");
+    assert_eq!(c.head(1).seq, n - 1, "B is at N - 1: {}", c.diag());
     assert!(c.cert_at(1, n - 1).is_some(), "N - 1 is certified");
     assert_eq!(c.head(2).seq, c0, "C is behind at N - 2");
     assert!(c.cert_at(0, n).is_none(), "A's batch N is uncertified");

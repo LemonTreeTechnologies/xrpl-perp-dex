@@ -932,17 +932,25 @@ impl Follower {
             ShareCheck::Bad { seq, author } => self.raise(Alarm::BadShare { seq, author }),
             ShareCheck::Verified(CheckedShare(s)) => {
                 if self.in_window(s.seq) {
-                    self.collect(enclave, s).await;
+                    self.collect(enclave, s, false).await;
                 }
             }
         }
     }
 
-    /// Add a verified share (a peer's checked one, or this node's own); store the certificate once it
-    /// verifies at quorum.
-    async fn collect(&mut self, enclave: &dyn Enclave, s: Share) {
+    /// Add a verified share (a peer's checked one, or this node's `own`); store the certificate once it
+    /// verifies at quorum. This node's own share is the batch it applied: the seq collects for that
+    /// batch even if a share for another batch at the seq arrived first (a tied or retired batch's
+    /// holder re-sends its share; it must not keep the applied batch from being certified).
+    async fn collect(&mut self, enclave: &dyn Enclave, s: Share, own: bool) {
         let (seq, term, chain, view) = (s.seq, s.term, s.chain_hash, s.view);
-        match self.collector.add(s, self.anchor()) {
+        let anchor = self.anchor();
+        let outcome = if own {
+            self.collector.add_own(s, anchor)
+        } else {
+            self.collector.add(s, anchor)
+        };
+        match outcome {
             ShareOutcome::Ready(bundle) => {
                 if enclave
                     .check_applied(seq, term, &chain, &view, &bundle, true)
@@ -1191,6 +1199,7 @@ impl Follower {
                             pubkey,
                             der,
                         },
+                        true,
                     )
                     .await;
                 }

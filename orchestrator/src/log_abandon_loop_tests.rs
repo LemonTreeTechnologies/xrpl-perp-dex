@@ -618,6 +618,27 @@ impl Loops {
         self.procs[i].as_ref().expect("running").health.snapshot()
     }
 
+    /// Node `i`'s status as its loop published it AFTER `after`, while its head stays uncertified since
+    /// a moment no earlier than `start`: the loop computes `abandon.uncertified_for_ms` when it
+    /// publishes, so a value above `after - start` proves the snapshot was taken after `after` (and so
+    /// reflects every retire round the loop had started by then).
+    async fn status_after(&self, i: usize, start: Instant, after: Instant) -> LogStatus {
+        let floor = u64::try_from(after.saturating_duration_since(start).as_millis()).unwrap();
+        let end = Instant::now() + LIMIT;
+        loop {
+            let s = self.status(i);
+            if s.abandon.uncertified_for_ms.is_some_and(|ms| ms > floor) {
+                return s;
+            }
+            assert!(
+                Instant::now() < end,
+                "node {i} published no status after the reading: {:?}",
+                s.abandon
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
     fn has_alarm(&self, i: usize, prefix: &str) -> bool {
         self.status(i)
             .recent_alarms
@@ -947,18 +968,32 @@ async fn killed_after_the_move_aside_before_the_transfer_it_recovers_on_restart(
 async fn a_lagging_enclave_clock_is_retried_at_the_pace_without_alarms_until_it_passes() {
     let mut l = Loops::new();
     let (a, b) = l.seed_tie();
-    // B's attested clock is 10 s behind: both batches are live on it
-    l.sim(1).skew_ms.store(10_000, Ordering::SeqCst);
+    // B's attested clock is 30 s behind: both batches stay live on it for the whole watch below,
+    // however slowly the test runs (the watch is 2 × LAG + 3 s)
+    l.sim(1).skew_ms.store(30_000, Ordering::SeqCst);
     let t0 = Instant::now();
     l.start_all();
     let watch = Duration::from_secs(3);
     tokio::time::sleep(l.abandon_after + watch).await;
+    assert!(
+        l.world.abandoned.lock().unwrap().is_empty(),
+        "nothing retired while B's clock lags"
+    );
+    // The counters are read FIRST, then each node's status as its loop published it after the
+    // reading: every round that had asked by then is in the status (rounds only grow), so the
+    // per-round bounds below compare one moment, not a counter that kept moving.
+    let read = Instant::now();
+    let asked = [0, 1].map(|i| l.sh.nack_asks[i].load(Ordering::SeqCst));
+    let calls = *l.sim(1).abandon_calls.lock().unwrap();
+    let (sa, sb) = (
+        l.status_after(0, t0, read).await,
+        l.status_after(1, t0, read).await,
+    );
     let span = t0.elapsed();
     assert!(
         l.world.abandoned.lock().unwrap().is_empty(),
         "nothing retired while B's clock lags"
     );
-    let (sa, sb) = (l.status(0), l.status(1));
     // A: C NACKs, B refuses with NACK_LIVE
     assert_eq!(sa.abandon.state, "short", "{}", l.diag());
     assert_eq!(sa.abandon.last_refusal, Some(rc::NACK_LIVE));
@@ -966,8 +1001,8 @@ async fn a_lagging_enclave_clock_is_retried_at_the_pace_without_alarms_until_it_
     // B: both NACK, its own enclave refuses with ABANDON_LIVE
     assert_eq!(sb.abandon.state, "refused", "{}", l.diag());
     assert_eq!(sb.abandon.last_refusal, Some(rc::ABANDON_LIVE));
-    let calls = *l.sim(1).abandon_calls.lock().unwrap();
-    // paced: at most one round per abandon_retry (200 ms) after the 2 × window wait
+    // paced: at most one round per abandon_retry (200 ms) after the 2 × window wait (both statuses
+    // were published before `span` was read)
     let pace = Duration::from_millis(200);
     let max_rounds =
         u64::try_from((span - l.abandon_after).as_millis() / pace.as_millis()).unwrap() + 2;
@@ -983,8 +1018,10 @@ async fn a_lagging_enclave_clock_is_retried_at_the_pace_without_alarms_until_it_
             s.abandon.rounds
         );
         assert!(
-            l.sh.nack_asks[i].load(Ordering::SeqCst) <= 2 * s.abandon.rounds,
-            "two asks per round"
+            asked[i] <= 2 * s.abandon.rounds,
+            "node {i}: two asks per round: {} asks, {} rounds",
+            asked[i],
+            s.abandon.rounds
         );
         assert_eq!(s.halted, None, "never halts for a refusal");
         assert!(
@@ -1060,8 +1097,8 @@ async fn after_an_abandon_with_no_certified_member_up_it_stays_fenced_and_recove
         "{}",
         l.diag()
     );
-    let asks0 = l.sh.xfer_asks[h].load(Ordering::SeqCst);
     let t0 = Instant::now();
+    let asks0 = l.sh.xfer_asks[h].load(Ordering::SeqCst);
     let mut alarms = 0;
     while t0.elapsed() < Duration::from_secs(3) {
         let s = l.status(h);
@@ -1077,11 +1114,15 @@ async fn after_an_abandon_with_no_certified_member_up_it_stays_fenced_and_recove
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     let asks = l.sh.xfer_asks[h].load(Ordering::SeqCst) - asks0;
-    // one round asks each of the two members once; rounds are at least `retry` (200 ms) apart
+    // read after the counter: the window the asks above were counted in is at most this long
+    let window = t0.elapsed();
+    // one round asks each of the two members once; rounds are at least `retry` (200 ms) apart, and a
+    // round already under way at `t0` adds one
+    let max_asks = 2 * (u64::try_from(window.as_millis() / 200).unwrap() + 2);
     assert!(asks >= 4, "keeps retrying: {asks} asks");
     assert!(
-        asks <= 2 * (3000 / 200 + 1),
-        "at its backoff, not a spin: {asks} asks"
+        asks <= max_asks,
+        "at its backoff, not a spin: {asks} asks in {window:?} (max {max_asks})"
     );
     assert!(alarms <= 6, "no alarm storm: {}", l.diag());
     // C is back

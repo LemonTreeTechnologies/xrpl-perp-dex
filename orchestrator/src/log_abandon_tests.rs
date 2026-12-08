@@ -114,8 +114,8 @@ async fn a_permanent_tie_is_retired_and_the_cluster_converges() {
                 && (0..3).all(|i| c.head(i).seq > n && c.nodes[i].f.halted().is_none())
         })
         .await,
-        "a fresh N is certified and every node is past it: {:?}",
-        (0..3).map(|i| c.head(i)).collect::<Vec<_>>()
+        "a fresh N is certified and every node is past it: {}",
+        c.diag()
     );
     let q = c.world.quorate(n);
     assert_eq!(q.len(), 1);
@@ -241,8 +241,14 @@ async fn hold_own(c: &mut Cluster, i: usize) -> LogRecord {
 }
 
 async fn try_abandon(c: &mut Cluster, i: usize) -> bool {
+    try_abandon_at(c, i, Instant::now()).await
+}
+
+/// The loop's retire step with the host's clock reading `now` (a test that asserts what the host does
+/// BEFORE one of its timers passes hands it that instant, so a slow scheduler cannot move it past).
+async fn try_abandon_at(c: &mut Cluster, i: usize, now: Instant) -> bool {
     let n = &mut c.nodes[i];
-    n.f.try_abandon(&*n.enc, &n.net, Instant::now()).await
+    n.f.try_abandon(&*n.enc, &n.net, now).await
 }
 
 fn asks(c: &Cluster) -> u64 {
@@ -255,9 +261,13 @@ fn asks(c: &Cluster) -> u64 {
 async fn nothing_is_asked_before_twice_the_window() {
     let (mut c, h) = settled().await;
     let r = hold_own(&mut c, 1).await;
-    assert!(!try_abandon(&mut c, 1).await);
+    // the host's timer starts at the first look
+    let t0 = Instant::now();
+    assert!(!try_abandon_at(&mut c, 1, t0).await);
+    // past the live window on every member's clock (the sleep is at least this long), but the host
+    // reads LAG + 300 ms since its first look: below 2 × LAG however long the sleep really took
     tokio::time::sleep(LAG + Duration::from_millis(300)).await;
-    assert!(!try_abandon(&mut c, 1).await);
+    assert!(!try_abandon_at(&mut c, 1, t0 + LAG + Duration::from_millis(300)).await);
     assert_eq!(asks(&c), 0, "nobody asked before 2 × LAG");
     assert_eq!(c.nodes[1].f.abandon_status().state, "waiting");
     assert_eq!(c.nodes[1].f.abandon_status().uncertified_seq, Some(h + 1));
@@ -335,16 +345,22 @@ async fn one_nack_is_not_enough() {
     assert!(!try_abandon(&mut c, 1).await);
     c.sh.no_nack.lock().unwrap()[0] = true;
     tokio::time::sleep(2 * LAG + Duration::from_millis(100)).await;
-    assert!(!try_abandon(&mut c, 1).await);
+    let t_short = Instant::now();
+    assert!(!try_abandon_at(&mut c, 1, t_short).await);
     let st = c.nodes[1].f.abandon_status();
     assert_eq!(st.state, "short");
     assert_eq!((st.nacks_collected, st.nacks_needed), (1, 2));
     assert_eq!(*c.nodes[1].enc.abandon_calls.lock().unwrap(), 0);
     assert!(!c.head(1).fenced);
     assert_eq!(c.nodes[1].f.halted(), None);
-    // the next round waits `abandon_retry`
+    // the next round waits `abandon_retry` (200 ms) from the short round's start
     c.sh.no_nack.lock().unwrap()[0] = false;
-    assert!(!try_abandon(&mut c, 1).await, "not before the retry");
+    let asked = asks(&c);
+    assert!(
+        !try_abandon_at(&mut c, 1, t_short + Duration::from_millis(150)).await,
+        "not before the retry"
+    );
+    assert_eq!(asks(&c), asked, "nobody asked before the retry");
     tokio::time::sleep(Duration::from_millis(250)).await;
     assert!(try_abandon(&mut c, 1).await);
     c.world.check();
