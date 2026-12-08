@@ -43,6 +43,16 @@ pub fn batch_term(batch: &[u8]) -> Option<u64> {
     Some(u64::from_be_bytes(b))
 }
 
+/// Where the enclave's batch header carries its seq: u64 BE at byte 8.
+const BATCH_SEQ_AT: usize = 8;
+
+/// The seq in a batch header, or `None` when the bytes are too short to hold one (read for logs and
+/// checks only; the enclave reads it again).
+pub fn batch_seq(batch: &[u8]) -> Option<u64> {
+    let b: [u8; 8] = batch.get(BATCH_SEQ_AT..BATCH_SEQ_AT + 8)?.try_into().ok()?;
+    Some(u64::from_be_bytes(b))
+}
+
 /// Where the enclave's batch header carries the chain hash of the batch before it: 32 bytes at byte 24
 /// (`perp_log_apply_batch` compares them with its head's chain hash; a mismatch is a fork and fences).
 const BATCH_PREV_AT: usize = 24;
@@ -470,6 +480,56 @@ impl LogStore {
         Ok(aside)
     }
 
+    /// This node's enclave retired its uncertified head batch at `seq` (ABANDON): the record is moved
+    /// aside (into a sibling directory named after the seq, kept, never deleted), so the store ends one
+    /// seq lower, as the enclave's certified parent will, and the retired batch is no longer served.
+    /// Only the last stored record, only with `chain_hash`, and only without a certificate (a certified
+    /// batch is never retired).
+    pub fn retire_last(&mut self, seq: u64, chain_hash: &[u8; 32]) -> Result<PathBuf> {
+        ensure!(
+            self.last == Some(seq),
+            "seq {seq} is not the last stored record ({:?})",
+            self.last
+        );
+        let r = self.get(seq)?.context("the last stored record vanished")?;
+        ensure!(
+            r.chain_hash == *chain_hash,
+            "the stored record at seq {seq} is another batch"
+        );
+        ensure!(
+            self.get_cert(seq)?.is_none(),
+            "the record at seq {seq} is certified; it is never retired"
+        );
+        let name = self
+            .dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .context("log store directory name")?;
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let aside = self
+            .dir
+            .with_file_name(format!("{name}.retired-at-{seq}-{stamp}"));
+        fs::create_dir(&aside).with_context(|| format!("creating {}", aside.display()))?;
+        let from = self.path(seq, REC_EXT);
+        let to = aside.join(from.file_name().context("file name")?);
+        fs::rename(&from, &to).with_context(|| format!("moving {} aside", from.display()))?;
+        for d in [&aside, &self.dir] {
+            File::open(d)
+                .and_then(|f| f.sync_all())
+                .with_context(|| format!("syncing {}", d.display()))?;
+        }
+        if self.first == Some(seq) {
+            self.first = None;
+            self.last = None;
+        } else {
+            self.last = seq.checked_sub(1);
+        }
+        Ok(aside)
+    }
+
     pub fn get(&self, seq: u64) -> Result<Option<LogRecord>> {
         let Some(bytes) = Self::read_bounded(&self.path(seq, REC_EXT), MAX_REC_FILE)? else {
             return Ok(None);
@@ -557,6 +617,56 @@ mod tests {
             rec(2),
             "the first record is kept"
         );
+    }
+
+    /// ABANDON: only the last, uncertified record of that batch is moved aside; the file is kept, the
+    /// store ends one seq lower (and serves nothing at that seq), and it reopens.
+    #[test]
+    fn retiring_moves_only_the_uncertified_last_record_aside() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("log");
+        let mut s = LogStore::open(&dir).unwrap();
+        for q in 1..=3 {
+            s.put(&rec(q)).unwrap();
+        }
+        let cert = Cert {
+            view: [4; 32],
+            bundle: vec![5; 80],
+        };
+        s.put_cert(2, &cert).unwrap();
+        assert!(s.retire_last(2, &[2; 32]).is_err(), "not the last");
+        assert!(s.retire_last(3, &[9; 32]).is_err(), "another batch");
+        let aside = s.retire_last(3, &[3; 32]).unwrap();
+        assert_eq!(s.last_seq(), Some(2));
+        assert_eq!(s.get(3).unwrap(), None);
+        assert!(
+            crate::log_transport::served(&dir, crate::log_wire::FetchKind::Record, 3).is_none(),
+            "no longer served"
+        );
+        let kept = decode_record(&fs::read(aside.join(format!("{:020}.rec", 3))).unwrap()).unwrap();
+        assert_eq!(kept, rec(3), "the retired record is kept whole");
+        assert!(
+            s.retire_last(2, &[2; 32]).is_err(),
+            "a certified record is never retired"
+        );
+        let s = LogStore::open(&dir).unwrap();
+        assert_eq!((s.first_seq(), s.last_seq()), (Some(1), Some(2)));
+        // the only record: the store is empty after it
+        let dir2 = root.path().join("one");
+        let mut s = LogStore::open(&dir2).unwrap();
+        s.put(&rec(7)).unwrap();
+        s.retire_last(7, &[7; 32]).unwrap();
+        assert_eq!((s.first_seq(), s.last_seq()), (None, None));
+        s.put(&rec(9)).unwrap();
+        assert_eq!(s.last_seq(), Some(9));
+        assert_eq!(batch_seq(&batch_with_seq(11)), Some(11));
+        assert_eq!(batch_seq(&[0u8; 15]), None);
+    }
+
+    fn batch_with_seq(q: u64) -> Vec<u8> {
+        let mut b = vec![0u8; 108];
+        b[8..16].copy_from_slice(&q.to_be_bytes());
+        b
     }
 
     #[test]

@@ -178,6 +178,11 @@ impl Enclave for EnclaveAdapter {
             .check_applied(seq, term, chain_hash, view, bundle, quorum)
             .await
     }
+    async fn abandon(&self, batch: &[u8], nacks: &[u8]) -> Result<(), LogError> {
+        self.client
+            .abandon(batch, nacks, &self.account_id, &self.session_key)
+            .await
+    }
 }
 
 #[async_trait]
@@ -248,6 +253,50 @@ pub async fn serve_head_reports(
     }
 }
 
+/// Answer member peers' NACK requests from this node's enclave: the enclave decides from its own head
+/// and clock; its refusal code goes back to the asker (an unreachable enclave is "no answer").
+pub async fn serve_nacks(
+    enclave: EnclaveAdapter,
+    mut asks: mpsc::Receiver<crate::log_transport::NackAsk>,
+) {
+    use crate::log_client::LogOutcome;
+    use crate::log_transport::NackResponse;
+    while let Some(a) = asks.recv().await {
+        let r = match enclave
+            .client
+            .nack(
+                &a.req.batch,
+                &a.req.sig_bundle,
+                &enclave.account_id,
+                &enclave.session_key,
+            )
+            .await
+        {
+            Ok(n) => {
+                tracing::info!(
+                    seq = crate::log_store::batch_seq(&a.req.batch),
+                    "log: this node's enclave signed a NACK for a member's uncertified batch"
+                );
+                NackResponse::Nack(n)
+            }
+            Err(LogError::Enclave(o)) => match o {
+                LogOutcome::Halted(c) | LogOutcome::Refused(c) | LogOutcome::Transient(c) => {
+                    NackResponse::Refused(c)
+                }
+                LogOutcome::Off => NackResponse::Refused(crate::log_client::rc::OFF),
+                LogOutcome::Ok | LogOutcome::AlreadyApplied | LogOutcome::NotRun => {
+                    NackResponse::None
+                }
+            },
+            Err(e) => {
+                tracing::warn!("NACK request: this node's enclave did not answer: {e}");
+                NackResponse::None
+            }
+        };
+        let _ = a.reply.send(r);
+    }
+}
+
 /// The network, as the follower sees it: the p2p node's log channel.
 pub struct NetAdapter {
     pub tx: mpsc::Sender<LogOutbound>,
@@ -281,6 +330,22 @@ impl Net for NetAdapter {
     async fn publish(&self, out: Outgoing) {
         if self.tx.send(LogOutbound::Publish(out)).await.is_err() {
             tracing::warn!("p2p log channel closed; publish dropped");
+        }
+    }
+    async fn nack(
+        &self,
+        peer: PeerId,
+        req: crate::log_transport::NackRequest,
+    ) -> anyhow::Result<crate::log_transport::NackResponse> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(LogOutbound::Nack { req, peer, reply })
+            .await
+            .map_err(|_| anyhow::anyhow!("p2p log channel closed"))?;
+        match tokio::time::timeout(self.fetch_timeout, rx).await {
+            Ok(Ok(r)) => r,
+            Ok(Err(_)) => bail!("NACK request dropped"),
+            Err(_) => bail!("NACK request timed out"),
         }
     }
 }
@@ -468,6 +533,9 @@ pub struct LogStatus {
     /// How old that knowledge is when the status is served (u64::MAX before the first probe). The
     /// probe repeats every few seconds while quiesced.
     pub amnesic_age_ms: u64,
+    /// Retiring an uncertified head batch of this node's own (NACK / ABANDON): its state, the NACKs
+    /// collected, the last refusal code and the last batch retired.
+    pub abandon: crate::log_follower::AbandonStatus,
     #[serde(skip)]
     amnesic_at: Option<Instant>,
 }
@@ -638,6 +706,7 @@ impl LogHealth {
                 s.last_step = format!("{step:?}");
             }
             s.view_hold = hold;
+            s.abandon = f.abandon_status();
             for a in alarms {
                 s.alarms_total = s.alarms_total.saturating_add(1);
                 if s.recent_alarms.len() == RECENT_ALARMS {
@@ -1635,6 +1704,14 @@ pub async fn run_follower(
                 }
                 // F4: certificates the transport dropped are fetched from the peers
                 if f.halted().is_none() && f.sweep_certs(p.enclave, p.net, Instant::now()).await > 0 {
+                    p.health.record(&mut f, None, None, views.hold());
+                }
+                // an own head batch uncertified past twice the live window: retire it with the
+                // members' NACKs (it halts as fenced; the state transfer below repairs that)
+                if f.halted().is_none() {
+                    if f.try_abandon(p.enclave, p.net, Instant::now()).await {
+                        views.clear();
+                    }
                     p.health.record(&mut f, None, None, views.hold());
                 }
                 if xrpl_check.is_none() {

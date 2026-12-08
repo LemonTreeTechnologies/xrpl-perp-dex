@@ -168,6 +168,199 @@ pub enum LogOutbound {
         peer: libp2p::PeerId,
         reply: oneshot::Sender<anyhow::Result<HeadReportResponse>>,
     },
+    /// Ask one member peer for a NACK over this node's uncertified head batch.
+    Nack {
+        req: NackRequest,
+        peer: libp2p::PeerId,
+        reply: oneshot::Sender<anyhow::Result<NackResponse>>,
+    },
+}
+
+// ── Retiring an uncertified batch: the NACK protocol ──────────────────
+//
+// A member whose own head batch has stayed without a certificate past twice the live window asks the
+// other members for a NACK over it: each asked member's ENCLAVE decides, from its own head and clock,
+// whether it can sign that it never applied that batch live and never will (the host only carries
+// bytes). The holder's enclave then retires its batch only with enough NACKs from distinct other
+// members. A request is the batch and its member signature; a response is one flag byte and either the
+// NACK or the refusal code. Both are read bounded before anything is allocated.
+
+/// The longest batch a NACK request carries (the store's record cap for a batch).
+pub const NACK_REQ_MAX_BATCH: usize = crate::log_store::MAX_BATCH_LEN;
+/// The longest batch signature bundle a NACK request carries.
+pub const NACK_REQ_MAX_SIG: usize = crate::log_store::MAX_SIG_BUNDLE_LEN;
+
+/// One NACK request: a batch and the member signature over its chain hash, as the holder stores them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NackRequest {
+    pub batch: Vec<u8>,
+    pub sig_bundle: Vec<u8>,
+}
+
+/// A NACK answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NackResponse {
+    /// The asked member's enclave signed a NACK ([`crate::log_client::NACK_LEN`] bytes).
+    Nack(Vec<u8>),
+    /// Its enclave refused, with the code (the batch is live there, it holds the batch, ...).
+    Refused(i64),
+    /// No answer from its enclave (not served here, too many in flight, the enclave unreachable).
+    None,
+}
+
+/// The protocol name, per cluster.
+pub fn nack_protocol(cluster_ns: &str) -> anyhow::Result<StreamProtocol> {
+    StreamProtocol::try_from_owned(format!("/perp-dex/{cluster_ns}/log-nack/1"))
+        .map_err(|e| anyhow::anyhow!("log NACK protocol name: {e}"))
+}
+
+/// A member peer's NACK request, handed to the task that asks this node's enclave.
+#[derive(Debug)]
+pub struct NackAsk {
+    pub req: NackRequest,
+    pub reply: oneshot::Sender<NackResponse>,
+}
+
+const NACK_FLAG_NONE: u8 = 0;
+const NACK_FLAG_REFUSED: u8 = 1;
+const NACK_FLAG_NACK: u8 = 2;
+
+/// batch length u32 BE | batch | signature length u32 BE | signature.
+pub fn encode_nack_request(r: &NackRequest) -> anyhow::Result<Vec<u8>> {
+    anyhow::ensure!(
+        !r.batch.is_empty() && r.batch.len() <= NACK_REQ_MAX_BATCH,
+        "a NACK request's batch is {} bytes",
+        r.batch.len()
+    );
+    anyhow::ensure!(
+        !r.sig_bundle.is_empty() && r.sig_bundle.len() <= NACK_REQ_MAX_SIG,
+        "a NACK request's signature is {} bytes",
+        r.sig_bundle.len()
+    );
+    let bl = u32::try_from(r.batch.len())?;
+    let sl = u32::try_from(r.sig_bundle.len())?;
+    let cap = r
+        .batch
+        .len()
+        .checked_add(r.sig_bundle.len())
+        .and_then(|n| n.checked_add(8))
+        .ok_or_else(|| anyhow::anyhow!("NACK request length"))?;
+    let mut v = Vec::with_capacity(cap);
+    v.extend_from_slice(&bl.to_be_bytes());
+    v.extend_from_slice(&r.batch);
+    v.extend_from_slice(&sl.to_be_bytes());
+    v.extend_from_slice(&r.sig_bundle);
+    Ok(v)
+}
+
+/// One length-prefixed field, its length checked against `cap` (and never zero) before it is read.
+async fn read_field<T: AsyncRead + Unpin + Send>(io: &mut T, cap: usize) -> io::Result<Vec<u8>> {
+    let mut l = [0u8; 4];
+    io.read_exact(&mut l).await?;
+    let n = usize::try_from(u32::from_be_bytes(l)).map_err(invalid)?;
+    if n == 0 || n > cap {
+        return Err(invalid(format!("a NACK request field of {n} bytes")));
+    }
+    let mut b = vec![0u8; n];
+    io.read_exact(&mut b).await?;
+    Ok(b)
+}
+
+pub fn encode_nack_response(r: &NackResponse) -> anyhow::Result<Vec<u8>> {
+    Ok(match r {
+        NackResponse::None => vec![NACK_FLAG_NONE],
+        NackResponse::Refused(c) => {
+            let mut v = vec![NACK_FLAG_REFUSED];
+            v.extend_from_slice(&c.to_be_bytes());
+            v
+        }
+        NackResponse::Nack(b) => {
+            anyhow::ensure!(
+                b.len() == crate::log_client::NACK_LEN,
+                "a NACK is {} bytes, got {}",
+                crate::log_client::NACK_LEN,
+                b.len()
+            );
+            let mut v = Vec::with_capacity(1 + b.len());
+            v.push(NACK_FLAG_NACK);
+            v.extend_from_slice(b);
+            v
+        }
+    })
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct NackCodec;
+
+#[async_trait::async_trait]
+impl libp2p::request_response::Codec for NackCodec {
+    type Protocol = StreamProtocol;
+    type Request = NackRequest;
+    type Response = NackResponse;
+
+    async fn read_request<T>(&mut self, _: &Self::Protocol, io: &mut T) -> io::Result<NackRequest>
+    where
+        T: AsyncRead + Unpin + Send,
+    {
+        let batch = read_field(io, NACK_REQ_MAX_BATCH).await?;
+        let sig_bundle = read_field(io, NACK_REQ_MAX_SIG).await?;
+        // exactly the two fields: a trailing byte is malformed
+        let mut extra = [0u8; 1];
+        if io.read(&mut extra).await? != 0 {
+            return Err(invalid("trailing bytes after a NACK request"));
+        }
+        Ok(NackRequest { batch, sig_bundle })
+    }
+
+    async fn read_response<T>(&mut self, _: &Self::Protocol, io: &mut T) -> io::Result<NackResponse>
+    where
+        T: AsyncRead + Unpin + Send,
+    {
+        let mut f = [0u8; 1];
+        io.read_exact(&mut f).await?;
+        match f[0] {
+            NACK_FLAG_NONE => Ok(NackResponse::None),
+            NACK_FLAG_REFUSED => {
+                let mut c = [0u8; 8];
+                io.read_exact(&mut c).await?;
+                Ok(NackResponse::Refused(i64::from_be_bytes(c)))
+            }
+            NACK_FLAG_NACK => {
+                let mut b = vec![0u8; crate::log_client::NACK_LEN];
+                io.read_exact(&mut b).await?;
+                Ok(NackResponse::Nack(b))
+            }
+            x => Err(invalid(format!("NACK response flag {x}"))),
+        }
+    }
+
+    async fn write_request<T>(
+        &mut self,
+        _: &Self::Protocol,
+        io: &mut T,
+        req: NackRequest,
+    ) -> io::Result<()>
+    where
+        T: AsyncWrite + Unpin + Send,
+    {
+        let bytes = encode_nack_request(&req).map_err(invalid)?;
+        io.write_all(&bytes).await?;
+        io.close().await
+    }
+
+    async fn write_response<T>(
+        &mut self,
+        _: &Self::Protocol,
+        io: &mut T,
+        res: NackResponse,
+    ) -> io::Result<()>
+    where
+        T: AsyncWrite + Unpin + Send,
+    {
+        let bytes = encode_nack_response(&res).map_err(invalid)?;
+        io.write_all(&bytes).await?;
+        io.close().await
+    }
 }
 
 // ── D11.3 rejoin: the head-report protocol ─────────────────────────────
@@ -180,8 +373,8 @@ pub enum LogOutbound {
 //
 // Two report lengths are carried, because the orchestrator is deployed onto the enclave it already runs
 // and must keep working once that enclave is swapped: the flag names the length (1 = the earlier report,
-// 2 = the report that also binds the allowlist head). An earlier orchestrator knows only flag 1, which is
-// all an earlier enclave produces.
+// 2 = the report that also binds the allowlist head, 3 = the report that also carries the reporter's clock).
+// An earlier orchestrator knows only the flags of the enclaves it was built for.
 
 /// `perp_log.h` PERP_LOG_HEAD_REPORT_LEN before the allowlist head was bound: seq u64 | term u64 |
 /// chain_hash 32 | roster_epoch u64 | roster_digest 32 (the reporter's signer set, so a rejoin targets
@@ -191,6 +384,9 @@ pub const HEAD_REPORT_LEN_V2: usize = 194;
 /// u64 BE (offset 88) and allowlist digest 32 (offset 96) before the signature entry (domain
 /// PERPLOG3-HEAD-REPORT).
 pub const HEAD_REPORT_LEN_V3: usize = 234;
+/// `perp_log.h` PERP_LOG_HEAD_REPORT_LEN with the reporter's clock: the V3 fields, then its attested
+/// clock u64 BE (offset 128) before the signature entry (domain PERPLOG4-HEAD-REPORT).
+pub const HEAD_REPORT_LEN_V4: usize = 242;
 pub const HEAD_REPORT_CHALLENGE_LEN: usize = 32;
 
 /// A head-report answer: the peer's report, or `None` when it would not give one (not a member, its
@@ -212,7 +408,7 @@ pub struct HeadReportAsk {
 
 /// A head report of either length an enclave produces.
 pub fn head_report_len_ok(n: usize) -> bool {
-    n == HEAD_REPORT_LEN_V2 || n == HEAD_REPORT_LEN_V3
+    n == HEAD_REPORT_LEN_V2 || n == HEAD_REPORT_LEN_V3 || n == HEAD_REPORT_LEN_V4
 }
 
 /// The flag byte that announces a report of this length.
@@ -220,6 +416,7 @@ fn head_report_flag_for(n: usize) -> Option<u8> {
     match n {
         HEAD_REPORT_LEN_V2 => Some(1),
         HEAD_REPORT_LEN_V3 => Some(2),
+        HEAD_REPORT_LEN_V4 => Some(3),
         _ => None,
     }
 }
@@ -230,7 +427,7 @@ pub fn encode_head_report_response(r: Option<&[u8]>) -> anyhow::Result<Vec<u8>> 
         Some(b) => {
             let Some(flag) = head_report_flag_for(b.len()) else {
                 anyhow::bail!(
-                    "a head report is {HEAD_REPORT_LEN_V2} or {HEAD_REPORT_LEN_V3} bytes, got {}",
+                    "a head report is {HEAD_REPORT_LEN_V2}, {HEAD_REPORT_LEN_V3} or {HEAD_REPORT_LEN_V4} bytes, got {}",
                     b.len()
                 );
             };
@@ -243,12 +440,13 @@ pub fn encode_head_report_response(r: Option<&[u8]>) -> anyhow::Result<Vec<u8>> 
 }
 
 /// The flag byte: 0 = no report, 1 = a report of [`HEAD_REPORT_LEN_V2`] follows, 2 = one of
-/// [`HEAD_REPORT_LEN_V3`]. Anything else is malformed.
+/// [`HEAD_REPORT_LEN_V3`], 3 = one of [`HEAD_REPORT_LEN_V4`]. Anything else is malformed.
 pub fn head_report_flag(b: u8) -> anyhow::Result<Option<usize>> {
     match b {
         0 => Ok(None),
         1 => Ok(Some(HEAD_REPORT_LEN_V2)),
         2 => Ok(Some(HEAD_REPORT_LEN_V3)),
+        3 => Ok(Some(HEAD_REPORT_LEN_V4)),
         x => anyhow::bail!("head report flag {x}"),
     }
 }
@@ -388,6 +586,7 @@ mod tests {
             (None, 0u8),
             (Some(vec![9u8; HEAD_REPORT_LEN_V2]), 1),
             (Some(vec![9u8; HEAD_REPORT_LEN_V3]), 2),
+            (Some(vec![9u8; HEAD_REPORT_LEN_V4]), 3),
         ] {
             let mut buf = Cursor::new(Vec::new());
             c.write_response(&p, &mut buf, res.clone()).await.unwrap();
@@ -402,6 +601,8 @@ mod tests {
             HEAD_REPORT_LEN_V2 + 1,
             HEAD_REPORT_LEN_V3 - 1,
             HEAD_REPORT_LEN_V3 + 1,
+            HEAD_REPORT_LEN_V4 - 1,
+            HEAD_REPORT_LEN_V4 + 1,
         ] {
             assert!(!head_report_len_ok(n));
             let mut buf = Cursor::new(Vec::new());
@@ -411,16 +612,20 @@ mod tests {
                 .is_err());
         }
         // an unknown flag is malformed; a short body is an error, never a short report
-        let mut bad = vec![3u8];
-        bad.extend_from_slice(&[0u8; HEAD_REPORT_LEN_V3]);
+        let mut bad = vec![4u8];
+        bad.extend_from_slice(&[0u8; HEAD_REPORT_LEN_V4]);
         let mut r = Cursor::new(bad);
         assert!(
             c.read_response(&p, &mut r).await.is_err(),
-            "flag 3 with a full body"
+            "flag 4 with a full body"
         );
-        for (flag, n) in [(1u8, HEAD_REPORT_LEN_V2), (2, HEAD_REPORT_LEN_V3)] {
+        for (flag, n) in [
+            (1u8, HEAD_REPORT_LEN_V2),
+            (2, HEAD_REPORT_LEN_V3),
+            (3, HEAD_REPORT_LEN_V4),
+        ] {
             let mut short = vec![flag];
-            short.extend_from_slice(&[0u8; HEAD_REPORT_LEN_V3][..n - 1]);
+            short.extend_from_slice(&[0u8; HEAD_REPORT_LEN_V4][..n - 1]);
             let mut r = Cursor::new(short);
             assert!(c.read_response(&p, &mut r).await.is_err(), "flag {flag}");
         }
@@ -436,6 +641,98 @@ mod tests {
         let mut r = Cursor::new(vec![0u8; 31]);
         assert!(c.read_request(&p, &mut r).await.is_err());
         assert_ne!(p, proto(), "its own protocol name");
+    }
+
+    #[tokio::test]
+    async fn nack_requests_and_responses_round_trip_and_are_bounded() {
+        let mut c = NackCodec;
+        let p = nack_protocol("rTest").unwrap();
+        assert_ne!(p, proto(), "its own protocol name");
+        let req = NackRequest {
+            batch: vec![5u8; 300],
+            sig_bundle: vec![6u8; 106],
+        };
+        let mut buf = Cursor::new(Vec::new());
+        c.write_request(&p, &mut buf, req.clone()).await.unwrap();
+        let bytes = buf.into_inner();
+        let mut r = Cursor::new(bytes.clone());
+        assert_eq!(c.read_request(&p, &mut r).await.unwrap(), req);
+        // a trailing byte, a short body, an empty or oversized field are refused
+        let mut long = bytes.clone();
+        long.push(0);
+        assert!(c.read_request(&p, &mut Cursor::new(long)).await.is_err());
+        let short = bytes[..bytes.len() - 1].to_vec();
+        assert!(c.read_request(&p, &mut Cursor::new(short)).await.is_err());
+        for (bl, sl) in [
+            (0u32, 4u32),
+            (4, 0),
+            (u32::try_from(NACK_REQ_MAX_BATCH + 1).unwrap(), 4),
+        ] {
+            // only the header exists: a reader that trusted the length would wait for the body
+            let mut b = bl.to_be_bytes().to_vec();
+            if bl > 0 && bl as usize <= NACK_REQ_MAX_BATCH {
+                b.extend(vec![1u8; bl as usize]);
+                b.extend_from_slice(&sl.to_be_bytes());
+            }
+            assert!(
+                c.read_request(&p, &mut Cursor::new(b)).await.is_err(),
+                "{bl}/{sl}"
+            );
+        }
+        let mut b = 4u32.to_be_bytes().to_vec();
+        b.extend([1u8; 4]);
+        b.extend_from_slice(&u32::try_from(NACK_REQ_MAX_SIG + 1).unwrap().to_be_bytes());
+        assert!(c.read_request(&p, &mut Cursor::new(b)).await.is_err());
+        // a request this node would never send is not written either
+        for bad in [
+            NackRequest {
+                batch: vec![],
+                sig_bundle: vec![1],
+            },
+            NackRequest {
+                batch: vec![1; NACK_REQ_MAX_BATCH + 1],
+                sig_bundle: vec![1],
+            },
+            NackRequest {
+                batch: vec![1],
+                sig_bundle: vec![1; NACK_REQ_MAX_SIG + 1],
+            },
+        ] {
+            assert!(c
+                .write_request(&p, &mut Cursor::new(Vec::new()), bad)
+                .await
+                .is_err());
+        }
+        for res in [
+            NackResponse::None,
+            NackResponse::Refused(-244),
+            NackResponse::Nack(vec![7u8; crate::log_client::NACK_LEN]),
+        ] {
+            let mut buf = Cursor::new(Vec::new());
+            c.write_response(&p, &mut buf, res.clone()).await.unwrap();
+            let mut r = Cursor::new(buf.into_inner());
+            assert_eq!(c.read_response(&p, &mut r).await.unwrap(), res);
+        }
+        assert!(c
+            .write_response(
+                &p,
+                &mut Cursor::new(Vec::new()),
+                NackResponse::Nack(vec![7u8; crate::log_client::NACK_LEN - 1])
+            )
+            .await
+            .is_err());
+        let mut r = Cursor::new(vec![3u8; 300]);
+        assert!(c.read_response(&p, &mut r).await.is_err(), "unknown flag");
+        let mut short = vec![NACK_FLAG_NACK];
+        short.extend([0u8; 205]);
+        assert!(c.read_response(&p, &mut Cursor::new(short)).await.is_err());
+        let mut long = vec![NACK_FLAG_NACK];
+        long.extend([4u8; 300]);
+        assert_eq!(
+            c.read_response(&p, &mut Cursor::new(long)).await.unwrap(),
+            NackResponse::Nack(vec![4u8; 206]),
+            "the flag bounds the read"
+        );
     }
 
     #[tokio::test]

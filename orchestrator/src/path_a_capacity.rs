@@ -127,12 +127,18 @@ pub mod limits {
     pub const PERP_META_B23_LEN: u64 = 248;
 
     // ── The incremental sealed-state store (enclave perp_state_manifest.h) ──
-    /// `PERP_MANIFEST_V1_PLAIN_LEN` (`perp_state_sections.h`, static_assert == 14356): the
+    /// `PERP_MANIFEST_V1_PLAIN_LEN` (`perp_state_sections.h`, static_assert == 14944): the
     /// plaintext of `s<shard>_perp_manifest.sealed`, which carries PerpMeta and the log snapshot
     /// inline plus one 56-byte entry per chunk. After an enclave on this store has saved once,
     /// the legacy `s<shard>_perp_meta.sealed` is removed (its S8 cleanup), so the manifest is the
     /// meta carrier. Mirrored by `scripts/check-meta-sizes-vs-enclave.sh`.
-    pub const PERP_MANIFEST_V1_PLAIN_LEN: u64 = 14356;
+    /// The log snapshot inside the manifest grew by the node's refusal record (the batches it
+    /// retired or refused), so the manifest plaintext grew with it.
+    pub const PERP_MANIFEST_V1_PLAIN_LEN: u64 = 14944;
+    /// The manifest v1 plaintext before that: an enclave on the earlier build saved this length,
+    /// and the current enclave loads it (the log snapshot reads both). Classified as the same
+    /// meta carrier.
+    pub const PERP_MANIFEST_V1_PREV_PLAIN_LEN: u64 = 14356;
 }
 
 /// One limit check with the numbers behind the verdict.
@@ -421,7 +427,9 @@ pub fn logical_set<'a>(
 /// Classify a store manifest by its exact plaintext length.
 fn classify_manifest(payload_len: Option<u64>) -> MetaSchema {
     match payload_len {
-        Some(limits::PERP_MANIFEST_V1_PLAIN_LEN) => MetaSchema::ManifestV1,
+        Some(limits::PERP_MANIFEST_V1_PLAIN_LEN | limits::PERP_MANIFEST_V1_PREV_PLAIN_LEN) => {
+            MetaSchema::ManifestV1
+        }
         _ => MetaSchema::Unknown,
     }
 }
@@ -628,7 +636,7 @@ pub fn render(report: &CapacityReport) -> String {
                 MetaSchema::LegacyB21 => "β21 (232B) → upgrades to β22 (240B): zero-fills bad_debt (no shortfall booked yet)",
                 MetaSchema::LegacyB22 => "β22 (240B) → upgrades to β23 (248B): zero-fills the appended trailing u64",
                 MetaSchema::AlreadyB23 => "β23 (248B) → already current schema (no-op)",
-                MetaSchema::ManifestV1 => "incremental-store manifest v1 (14356B) → meta carrier; PerpMeta and the log ride inline, the export reads them through it",
+                MetaSchema::ManifestV1 => "incremental-store manifest v1 (14944B, or 14356B from the earlier build) → meta carrier; PerpMeta and the log ride inline, the export reads them through it",
                 MetaSchema::Unknown => {
                     "UNKNOWN size → NON-migratable — current load HARD-FAILS (STOP)"
                 }
@@ -851,7 +859,8 @@ mod tests {
         assert_eq!(limits::PERP_META_B21_LEN, 232);
         assert_eq!(limits::PERP_META_B22_LEN, 240);
         assert_eq!(limits::PERP_META_B23_LEN, 248);
-        assert_eq!(limits::PERP_MANIFEST_V1_PLAIN_LEN, 14356);
+        assert_eq!(limits::PERP_MANIFEST_V1_PLAIN_LEN, 14944);
+        assert_eq!(limits::PERP_MANIFEST_V1_PREV_PLAIN_LEN, 14356);
         // Each bump appends whole u64 fields, so the sizes must be strictly increasing and
         // 8-aligned. A new entry that breaks either is a transcription error, not a schema.
         let all = [
@@ -1283,9 +1292,25 @@ mod tests {
         assert_eq!(r.perp_meta_findings.len(), 1, "{:?}", r.perp_meta_findings);
         assert_eq!(r.perp_meta_findings[0].file, "s0_perp_manifest.sealed");
         assert_eq!(r.perp_meta_findings[0].schema, MetaSchema::ManifestV1);
-        assert_eq!(r.perp_meta_findings[0].payload_len, Some(14356));
+        assert_eq!(r.perp_meta_findings[0].payload_len, Some(14944));
         assert!(render(&r).contains("meta carrier"));
         assert!(!render(&r).contains("fresh / no perp state"));
+    }
+
+    #[test]
+    fn a_manifest_saved_by_the_earlier_build_is_the_meta_carrier_too() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = tmp.path();
+        write_sealed_meta_aad(
+            d,
+            "s0_perp_manifest.sealed",
+            limits::PERP_MANIFEST_V1_PREV_PLAIN_LEN,
+            MANIFEST_AAD,
+        );
+        let r = assess_accounts_dir(d).unwrap();
+        assert_eq!(r.perp_meta_findings[0].schema, MetaSchema::ManifestV1);
+        assert_eq!(r.perp_meta_findings[0].payload_len, Some(14356));
+        assert!(meta_check(&r).ok, "{}", render(&r));
     }
 
     #[test]

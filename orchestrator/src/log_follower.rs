@@ -11,7 +11,13 @@
 //! - STALE → fetch a quorum certificate (checked in the enclave) and retry with it; while none exists,
 //!   wait, and alarm once the seq has been stale for `stale_alarm_after`;
 //! - NOT_YET / GAP / enclave unavailable → wait and retry;
-//! - DIVERGED / FENCED / a prologue failure → halt: nothing more is applied on this node.
+//! - DIVERGED / FENCED / a prologue failure → halt: nothing more is applied on this node;
+//! - REFUSED (this node NACKed that exact batch) → skip that copy, like a badly signed one, with no alarm.
+//!
+//! An uncertified head batch of this node's own that stays without a certificate for
+//! `abandon_after` (twice the enclave's live window) is retired ([`Follower::try_abandon`]): the other
+//! members' enclaves are asked for NACKs over it, and with enough of them this node's enclave retires
+//! it and fences; the certified state transfer then takes the node to the certified parent view.
 //!
 //! APPLIED shares from peers are verified in the enclave one by one before they are collected, and the
 //! assembled certificate is verified at quorum before it is stored, so a stored certificate is one the
@@ -20,7 +26,7 @@
 
 use crate::log_client::{Applied, ApplyInput, Head, LogError, LogOutcome};
 use crate::log_store::{decode_cert, decode_record, Cert, LogRecord, LogStore};
-use crate::log_transport::{LogInbound, Outgoing};
+use crate::log_transport::{LogInbound, NackRequest, NackResponse, Outgoing};
 use crate::log_wire::{
     parse_sig_entry, verify_fetched, Announce, CertCollector, FetchKind, FetchPlan, Parsed, Share,
     ShareOutcome,
@@ -52,6 +58,12 @@ pub trait Enclave: Send + Sync {
         bundle: &[u8],
         quorum: bool,
     ) -> Result<(), LogError>;
+    /// Retire this node's own uncertified head batch `batch` with the other members' NACKs over it
+    /// (concatenated). On `Ok` the enclave is fenced at that head. A fake that does not model it
+    /// does not run it.
+    async fn abandon(&self, _batch: &[u8], _nacks: &[u8]) -> Result<(), LogError> {
+        Err(LogError::Enclave(LogOutcome::NotRun))
+    }
 }
 
 /// A peer's APPLIED share the enclave has not checked yet. It cannot be collected (see [`check_share`]).
@@ -106,6 +118,10 @@ pub trait Net: Send + Sync {
         peer: PeerId,
     ) -> anyhow::Result<Option<Vec<u8>>>;
     async fn publish(&self, out: Outgoing);
+    /// Ask one member peer for a NACK over a batch (its enclave decides). A fake without it has none.
+    async fn nack(&self, _peer: PeerId, _req: NackRequest) -> anyhow::Result<NackResponse> {
+        anyhow::bail!("no NACK transport")
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -162,6 +178,12 @@ pub enum Alarm {
     /// commit's outcome is unknown). The node stopped and resigned; an operator must RESTART THE ENCLAVE
     /// (the unsealed batch is dropped, nothing was signed or published) and the node rejoins.
     ProducerWedged { seq: u64, why: String },
+    /// This node's own head batch `seq` stayed without a certificate past twice the live window, the
+    /// other members' enclaves NACKed it (`nacks` of them), and this node's enclave retired it: the
+    /// node is fenced at `seq` until the certified state transfer takes it to the certified parent
+    /// view (or a later certified view). The batch's orders are not in the cluster's history; the
+    /// record is kept aside in the store.
+    Abandoned { seq: u64, nacks: usize },
     /// 10d-1c P4.3: the enclave refused this node's matcher proposal for `taker` twice, after a book
     /// re-read: a host matcher bug (the enclave refused it, so nothing wrong was applied).
     MatcherRefused { seq: u64, taker: u64, code: i64 },
@@ -213,6 +235,12 @@ pub struct FollowerCfg {
     /// With no announcement of the next seq, the peers are still asked for it this often (an
     /// announcement can be lost), never by the producing leader (its head is the tip).
     pub idle_probe: Duration,
+    /// This node's own head batch without a certificate this long is retired with the members' NACKs
+    /// ([`Follower::try_abandon`]): twice the enclave's live window (PERP_LOG_LAG_SECS = 60), after
+    /// which no member can still apply it live, so no certificate for it can still form.
+    pub abandon_after: Duration,
+    /// Between two NACK rounds for one batch (a round that found too few NACKs, or a refusal).
+    pub abandon_retry: Duration,
 }
 
 impl Default for FollowerCfg {
@@ -226,8 +254,33 @@ impl Default for FollowerCfg {
             peer_backoff: Duration::from_secs(30),
             peer_backoff_max: Duration::from_secs(300),
             idle_probe: Duration::from_secs(5),
+            abandon_after: Duration::from_secs(120),
+            abandon_retry: Duration::from_secs(10),
         }
     }
+}
+
+/// The NACK / ABANDON state, for the operator status.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+pub struct AbandonStatus {
+    /// "idle" (the head is certified, or no own batch at the head), "waiting" (an own uncertified head,
+    /// younger than `abandon_after`), "collecting" (asking the members for NACKs), "short" (the last
+    /// round found too few), "refused" (this node's enclave refused the ABANDON), "abandoned" (retired;
+    /// the state transfer takes the node on).
+    pub state: &'static str,
+    /// This node's own uncertified head batch: its seq and how long it has stayed without a certificate.
+    pub uncertified_seq: Option<u64>,
+    pub uncertified_for_ms: Option<u64>,
+    /// NACK rounds run (all batches).
+    pub rounds: u64,
+    /// NACKs the last round collected, and how many the enclave needs.
+    pub nacks_collected: usize,
+    pub nacks_needed: usize,
+    /// The last refusal code: a member's enclave refusing a NACK, or this node's refusing the ABANDON.
+    pub last_refusal: Option<i64>,
+    /// The last batch this node retired: its seq and chain hash (hex).
+    pub last_abandoned_seq: Option<u64>,
+    pub last_abandoned_chain: Option<String>,
 }
 
 pub struct Follower {
@@ -273,6 +326,11 @@ pub struct Follower {
     raised: HashSet<Alarm>,
     alarms: Vec<Alarm>,
     halted: Option<i64>,
+    /// This node's own uncertified head batch (seq, chain hash) and since when it has been that.
+    uncertified_head: Option<(u64, [u8; 32], Instant)>,
+    /// When the next NACK round may run.
+    abandon_next: Option<Instant>,
+    abandon: AbandonStatus,
 }
 
 impl Follower {
@@ -303,6 +361,12 @@ impl Follower {
             raised: HashSet::new(),
             alarms: Vec::new(),
             halted: None,
+            uncertified_head: None,
+            abandon_next: None,
+            abandon: AbandonStatus {
+                state: "idle",
+                ..AbandonStatus::default()
+            },
         }
     }
 
@@ -570,6 +634,11 @@ impl Follower {
         self.build_ok = None;
         self.build_probe = None;
         self.halted = None;
+        self.uncertified_head = None;
+        self.abandon_next = None;
+        self.abandon.state = "idle";
+        self.abandon.uncertified_seq = None;
+        self.abandon.uncertified_for_ms = None;
         self.raised.clear();
         self.raise(Alarm::Reinstalled { seq: r.seq, peer });
         Ok(aside)
@@ -582,6 +651,188 @@ impl Follower {
         use crate::log_client::rc;
         matches!(self.halted, Some(c) if c == rc::DIVERGED || c == rc::FENCED || c == rc::ERR_FENCED || c == rc::REJOIN_FORK
             || c == rc::REJOIN_SET_FORK)
+    }
+
+    /// The NACK / ABANDON state, for the status.
+    pub fn abandon_status(&self) -> AbandonStatus {
+        let mut a = self.abandon.clone();
+        if let Some((_, _, since)) = self.uncertified_head {
+            a.uncertified_for_ms =
+                Some(u64::try_from(since.elapsed().as_millis()).unwrap_or(u64::MAX));
+        }
+        a
+    }
+
+    /// The distinct NACKs from other members an ABANDON needs: n − t + 1 (n members, t the quorum).
+    fn nacks_needed(&self) -> usize {
+        self.members
+            .len()
+            .saturating_add(1)
+            .saturating_sub(self.cfg.quorum_shares)
+            .saturating_add(1)
+    }
+
+    fn forget_uncertified_head(&mut self) {
+        self.uncertified_head = None;
+        self.abandon_next = None;
+        self.abandon.uncertified_seq = None;
+        self.abandon.uncertified_for_ms = None;
+        if self.abandon.state != "abandoned" {
+            self.abandon.state = "idle";
+        }
+    }
+
+    /// Retire this node's own uncertified head batch once it has stayed without a certificate for
+    /// `abandon_after` (a tie at one seq that no live apply can break: two members hold different
+    /// uncertified batches, or the third reached the seq only after both left the live window).
+    ///
+    /// Only this node's OWN head batch, only while the enclave head is that stored, uncertified record
+    /// and the node is not halted. The other members' enclaves are asked for NACKs over it (each
+    /// decides from its own head and clock; a member that holds the batch, or for which it is still
+    /// live, refuses). With `n − t + 1` NACKs this node's enclave retires the batch and fences; the
+    /// record is moved aside, and the node halts as fenced, which the certified state transfer repairs
+    /// (to the certified parent view, or a later certified view). Whether the batch may be retired is
+    /// the enclaves' decision alone; the host only times the attempt. Returns whether it retired one.
+    pub async fn try_abandon(
+        &mut self,
+        enclave: &dyn Enclave,
+        net: &dyn Net,
+        now: Instant,
+    ) -> bool {
+        if self.halted.is_some() {
+            return false;
+        }
+        let Ok(head) = enclave.head().await else {
+            return false;
+        };
+        if !head.on || head.fenced || head.seq == 0 || self.store.last_seq() != Some(head.seq) {
+            self.forget_uncertified_head();
+            return false;
+        }
+        if self.has_cert(head.seq) {
+            self.forget_uncertified_head();
+            return false;
+        }
+        let Ok(Some(rec)) = self.store.get(head.seq) else {
+            self.forget_uncertified_head();
+            return false;
+        };
+        if rec.chain_hash != head.chain_hash {
+            self.forget_uncertified_head();
+            return false;
+        }
+        let since = match self.uncertified_head {
+            Some((q, c, t)) if q == head.seq && c == head.chain_hash => t,
+            _ => {
+                self.uncertified_head = Some((head.seq, head.chain_hash, now));
+                self.abandon_next = None;
+                now
+            }
+        };
+        self.abandon.uncertified_seq = Some(head.seq);
+        if now.saturating_duration_since(since) < self.cfg.abandon_after {
+            self.abandon.state = "waiting";
+            return false;
+        }
+        if self.abandon_next.is_some_and(|t| now < t) {
+            return false;
+        }
+        self.abandon_next = now.checked_add(self.cfg.abandon_retry);
+        self.abandon.state = "collecting";
+        self.abandon.rounds = self.abandon.rounds.saturating_add(1);
+        let need = self.nacks_needed();
+        self.abandon.nacks_needed = need;
+        let req = NackRequest {
+            batch: rec.batch.clone(),
+            sig_bundle: rec.sig_bundle.clone(),
+        };
+        let mut nacks: Vec<Vec<u8>> = Vec::new();
+        let members = self.members.clone();
+        for p in members {
+            if nacks.len() >= crate::log_client::NACK_MAX {
+                break;
+            }
+            match net.nack(p, req.clone()).await {
+                // only a NACK over exactly this batch is carried (the enclave checks it again)
+                Ok(NackResponse::Nack(b))
+                    if b.len() == crate::log_client::NACK_LEN
+                        && b.get(..8) == Some(&head.seq.to_be_bytes()[..])
+                        && b.get(8..40) == Some(&head.chain_hash[..]) =>
+                {
+                    nacks.push(b)
+                }
+                Ok(NackResponse::Nack(_)) => {
+                    tracing::warn!(peer = %p, seq = head.seq, "log: a member's NACK names another batch; dropped");
+                }
+                Ok(NackResponse::Refused(c)) => {
+                    tracing::info!(peer = %p, seq = head.seq, code = c, "log: a member's enclave refused a NACK");
+                    self.abandon.last_refusal = Some(c);
+                }
+                Ok(NackResponse::None) => {}
+                Err(e) => {
+                    tracing::debug!(peer = %p, "log: NACK request: {e:#}");
+                }
+            }
+        }
+        self.abandon.nacks_collected = nacks.len();
+        if nacks.len() < need {
+            self.abandon.state = "short";
+            tracing::warn!(
+                seq = head.seq,
+                nacks = nacks.len(),
+                need,
+                "log: this node's head batch is still uncertified; too few NACKs to retire it yet"
+            );
+            return false;
+        }
+        let all = nacks.concat();
+        match enclave.abandon(&rec.batch, &all).await {
+            Ok(()) => {}
+            Err(e) => {
+                if let LogError::Enclave(
+                    LogOutcome::Refused(c) | LogOutcome::Halted(c) | LogOutcome::Transient(c),
+                ) = e
+                {
+                    self.abandon.last_refusal = Some(c);
+                }
+                self.abandon.state = "refused";
+                tracing::warn!(
+                    seq = head.seq,
+                    "log: this node's enclave refused to retire its head batch: {e}"
+                );
+                return false;
+            }
+        }
+        // the enclave retired the batch and fenced: this node no longer serves it, and its store ends
+        // where the certified parent will put the enclave
+        match self.store.retire_last(head.seq, &head.chain_hash) {
+            Ok(aside) => {
+                tracing::warn!(seq = head.seq, nacks = nacks.len(), aside = %aside.display(), "log: this node's uncertified head batch is retired; the state transfer takes the certified view")
+            }
+            Err(e) => {
+                tracing::error!(
+                    seq = head.seq,
+                    "log: the retired batch could not be moved aside: {e:#}"
+                );
+                self.raise(Alarm::StoreFailed { seq: head.seq });
+            }
+        }
+        self.abandon.state = "abandoned";
+        self.abandon.last_abandoned_seq = Some(head.seq);
+        self.abandon.last_abandoned_chain = Some(hex::encode(head.chain_hash));
+        self.uncertified_head = None;
+        self.abandon_next = None;
+        self.abandon.uncertified_seq = None;
+        self.abandon.uncertified_for_ms = None;
+        self.own_shares.remove(&head.seq);
+        self.halt_with(
+            Alarm::Abandoned {
+                seq: head.seq,
+                nacks: nacks.len(),
+            },
+            crate::log_client::rc::FENCED,
+        );
+        true
     }
 
     fn halt(&mut self, seq: u64, code: i64) -> Step {
@@ -624,7 +875,7 @@ impl Follower {
             Alarm::ViewMinority { .. } => true,
             Alarm::Halted { .. } => true,
             Alarm::Fenced | Alarm::RejoinFork | Alarm::RejoinStuck { .. } => true,
-            Alarm::Orphaned { .. } => true,
+            Alarm::Orphaned { .. } | Alarm::Abandoned { .. } => true,
             Alarm::BatchLeftOpen { .. } => true,
             Alarm::Reinstalled { .. } | Alarm::XferFailed { .. } => true,
         });
@@ -1206,6 +1457,8 @@ impl Follower {
         // member's copy of it is the same batch and gets the same answer
         let mut stale_chains: HashSet<[u8; 32]> = HashSet::new();
         let mut stale = false;
+        // a copy this node's enclave refused because it NACKed that exact batch
+        let mut refused_nacked = false;
         let mut cert: Option<Cert> = pending_cert.clone();
         // the chain hash a certificate in `cert` was fetched for (None: the pending one, or none)
         let mut cert_chain: Option<[u8; 32]> = None;
@@ -1295,6 +1548,10 @@ impl Follower {
                     }
                     LogOutcome::Off => return Step::Off,
                     LogOutcome::NotRun => return Step::Wait("enclave unavailable"),
+                    LogOutcome::Refused(c) if c == crate::log_client::rc::LOG_REFUSED => {
+                        refused_nacked = true;
+                        continue;
+                    }
                     LogOutcome::Refused(c) => {
                         only_bad_sig = false;
                         last_code = c;
@@ -1320,6 +1577,11 @@ impl Follower {
                 });
             }
             return Step::Wait("stale: no quorum certificate yet");
+        }
+        if refused_nacked && last_code == 0 {
+            // every copy was a batch this node NACKed (it never applies one): the cluster's next batch
+            // at n has not reached this node yet
+            return Step::Wait("only a retired batch at the next seq");
         }
         if !any_copy {
             return Step::Idle;

@@ -74,6 +74,32 @@ pub mod rc {
     pub const XFER_BACKWARD: i64 = -451;
     pub const XFER_AEAD: i64 = -452;
     pub const XFER_ECDH: i64 = -453;
+    /// Retiring an uncertified batch (NACK / ABANDON). Apply: this node refused this exact batch
+    /// before (it signed a NACK for it, or retired it as its own head); another copy may apply. Never a halt.
+    pub const LOG_REFUSED: i64 = -242;
+    /// NACK: the batch is still inside the live window on the asked member's clock.
+    pub const NACK_LIVE: i64 = -243;
+    /// NACK: the asked member holds that batch, or is past its seq.
+    pub const NACK_HEAD: i64 = -244;
+    /// NACK: the asked member built that batch and retired it itself.
+    pub const NACK_SIGNED: i64 = -245;
+    /// The member's refusal record has no free slot.
+    pub const REFUSALS_FULL: i64 = -246;
+    /// ABANDON: the batch is not this node's head batch.
+    pub const ABANDON_NOT_HEAD: i64 = -247;
+    /// ABANDON: the head batch is still inside the live window on this node's clock.
+    pub const ABANDON_LIVE: i64 = -248;
+    /// ABANDON: fewer distinct NACKs from other members than the rule needs.
+    pub const ABANDON_SHORT: i64 = -249;
+    /// ABANDON: a NACK names another seq, chain or member.
+    pub const ABANDON_NACK: i64 = -250;
+    /// ABANDON: a NACK names another roster epoch or signer set.
+    pub const ABANDON_EPOCH: i64 = -251;
+    /// ABANDON: a NACK by this node itself, or two by one member.
+    pub const ABANDON_DUP: i64 = -252;
+    /// Install after ABANDON: the parent seq on another chain than the retired batch's parent, or the
+    /// retired batch itself.
+    pub const INSTALL_PARENT: i64 = -253;
     /// The ecall did not run (enclave not initialised, SGX status, malformed account on the host side).
     pub const NOT_RUN: i64 = -1000;
     /// HOST code, never an enclave's: 10d-1c Q-P5, this node's producer left a batch open in its
@@ -81,6 +107,12 @@ pub mod rc {
     /// restarts the enclave (which drops the unsealed batch; the node rejoins).
     pub const PRODUCER_WEDGED: i64 = -1001;
 }
+
+/// `perp_log.h` PERP_LOG_NACK_LEN: seq u64 | chain hash 32 | member account 20 | roster epoch u64 |
+/// roster digest 32 | a member signature entry padded to its maximum.
+pub const NACK_LEN: usize = 206;
+/// `perp_log.h` PERP_LOG_NACK_MAX: the NACKs one ABANDON may carry.
+pub const NACK_MAX: usize = 16;
 
 /// What a log call came back with, classified for the caller's loop.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -931,6 +963,46 @@ impl LogClient {
         Ok(())
     }
 
+    /// Ask this node's enclave for a NACK over another member's batch (`batch` and its member signature
+    /// `sig_bundle`): the enclave's signed word that it never applied that batch live and never will.
+    /// `Ok` is the [`NACK_LEN`]-byte NACK; a refusal comes back with its code.
+    pub async fn nack(
+        &self,
+        batch: &[u8],
+        sig_bundle: &[u8],
+        account_id: &str,
+        session_key: &[u8; 32],
+    ) -> Result<Vec<u8>, LogError> {
+        let v = self
+            .post(
+                "/perp/log/nack",
+                json!({"batch": hex::encode(batch), "sig_bundle": hex::encode(sig_bundle), "account_id": account_id, "session_key": hex::encode(session_key)}),
+            )
+            .await?;
+        Self::shape(v, |v| {
+            let n = hexv(v, "nack")?;
+            anyhow::ensure!(n.len() == NACK_LEN, "a NACK of {} bytes", n.len());
+            Ok(n)
+        })
+    }
+
+    /// Retire this node's own head batch `batch` with the other members' NACKs over it (concatenated).
+    /// On `Ok` the enclave is fenced at that head; the certified state transfer takes it on.
+    pub async fn abandon(
+        &self,
+        batch: &[u8],
+        nacks: &[u8],
+        account_id: &str,
+        session_key: &[u8; 32],
+    ) -> Result<(), LogError> {
+        self.post(
+            "/perp/log/abandon",
+            json!({"batch": hex::encode(batch), "nacks": hex::encode(nacks), "account_id": account_id, "session_key": hex::encode(session_key)}),
+        )
+        .await?;
+        Ok(())
+    }
+
     /// Inc 11: seed the log (one-way) from the owner-signed 52-byte genesis descriptor.
     pub async fn genesis_seed(&self, descriptor: &[u8], gov_sigs: &[u8]) -> Result<(), LogError> {
         self.post(
@@ -1077,6 +1149,37 @@ mod tests {
         }
         assert_eq!(LogOutcome::from_rc(-229), LogOutcome::Refused(-229));
         assert_eq!(LogOutcome::from_rc(-242), LogOutcome::Refused(-242));
+    }
+
+    /// NACK / ABANDON codes are refusals with their code: none is a retry the follower loops on, none
+    /// is a halt (a retired batch is skipped like a badly signed copy; the fence after an ABANDON is
+    /// read from the head).
+    #[test]
+    fn the_retire_codes_are_refusals() {
+        for c in -253..=-242 {
+            assert_eq!(LogOutcome::from_rc(c), LogOutcome::Refused(c), "code {c}");
+        }
+        let named = [
+            rc::LOG_REFUSED,
+            rc::NACK_LIVE,
+            rc::NACK_HEAD,
+            rc::NACK_SIGNED,
+            rc::REFUSALS_FULL,
+            rc::ABANDON_NOT_HEAD,
+            rc::ABANDON_LIVE,
+            rc::ABANDON_SHORT,
+            rc::ABANDON_NACK,
+            rc::ABANDON_EPOCH,
+            rc::ABANDON_DUP,
+            rc::INSTALL_PARENT,
+        ];
+        assert_eq!(named.to_vec(), (-253..=-242).rev().collect::<Vec<i64>>());
+        for c in named {
+            assert!(
+                crate::enclave_store_codes::lookup(c).is_none(),
+                "{c} is not a store code"
+            );
+        }
     }
 
     #[test]
@@ -1248,6 +1351,69 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn nack_and_abandon_routes_carry_the_wire_contract() {
+        let app = Router::new()
+            .route(
+                "/v1/perp/log/nack",
+                post(|Json(b): Json<Value>| async move {
+                    assert_eq!(b["account_id"], "rMe");
+                    assert_eq!(b["session_key"], "11".repeat(32));
+                    assert_eq!(b["sig_bundle"], "22".repeat(67));
+                    match b["batch"].as_str().unwrap() {
+                        "aa" => (
+                            StatusCode::OK,
+                            Json(json!({"status":"success","nack":"cd".repeat(NACK_LEN)})),
+                        ),
+                        "bb" => (
+                            StatusCode::OK,
+                            Json(json!({"status":"success","nack":"cd".repeat(NACK_LEN - 1)})),
+                        ),
+                        _ => (
+                            StatusCode::CONFLICT,
+                            Json(json!({"status":"error","ret":-244})),
+                        ),
+                    }
+                }),
+            )
+            .route(
+                "/v1/perp/log/abandon",
+                post(|Json(b): Json<Value>| async move {
+                    assert_eq!(b["account_id"], "rMe");
+                    assert_eq!(b["batch"], "aa");
+                    if b["nacks"] == "cd".repeat(2 * NACK_LEN) {
+                        (StatusCode::OK, Json(json!({"status":"success"})))
+                    } else {
+                        (
+                            StatusCode::CONFLICT,
+                            Json(json!({"status":"error","ret":-249})),
+                        )
+                    }
+                }),
+            );
+        let c = LogClient::new(&serve(app).await).unwrap();
+        let sk = [0x11; 32];
+        assert_eq!(
+            c.nack(&[0xaa], &[0x22; 67], "rMe", &sk).await.unwrap(),
+            vec![0xcd; NACK_LEN]
+        );
+        assert!(
+            c.nack(&[0xbb], &[0x22; 67], "rMe", &sk).await.is_err(),
+            "a NACK of another length is refused"
+        );
+        assert!(matches!(
+            c.nack(&[0xcc], &[0x22; 67], "rMe", &sk).await,
+            Err(LogError::Enclave(LogOutcome::Refused(rc::NACK_HEAD)))
+        ));
+        c.abandon(&[0xaa], &[0xcd; 2 * NACK_LEN], "rMe", &sk)
+            .await
+            .unwrap();
+        assert!(matches!(
+            c.abandon(&[0xaa], &[0xcd; NACK_LEN], "rMe", &sk).await,
+            Err(LogError::Enclave(LogOutcome::Refused(rc::ABANDON_SHORT)))
+        ));
+    }
+
+    #[tokio::test]
     async fn rejoin_and_genesis_routes_carry_the_wire_contract() {
         let app = Router::new()
             .route(
@@ -1259,7 +1425,7 @@ mod tests {
                 post(|Json(b): Json<Value>| async move {
                     assert_eq!(b["account_id"], "rMe");
                     assert_eq!(b["session_key"], "11".repeat(32));
-                    let n = if b["challenge"] == "07".repeat(32) { 194 } else if b["challenge"] == "08".repeat(32) { 234 } else { 0 };
+                    let n = if b["challenge"] == "07".repeat(32) { 194 } else if b["challenge"] == "08".repeat(32) { 234 } else if b["challenge"] == "09".repeat(32) { 242 } else { 0 };
                     Json(json!({"status":"success","report":"ab".repeat(n)}))
                 }),
             )
@@ -1305,6 +1471,11 @@ mod tests {
         assert_eq!(
             c.head_report(&[8; 32], "rMe", &[0x11; 32]).await.unwrap(),
             vec![0xab; 234]
+        );
+        // and the report that also carries the reporter's clock
+        assert_eq!(
+            c.head_report(&[9; 32], "rMe", &[0x11; 32]).await.unwrap(),
+            vec![0xab; 242]
         );
         c.rejoin(&[], "rMe", &[0x11; 32]).await.unwrap();
         assert!(matches!(

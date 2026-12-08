@@ -3287,6 +3287,18 @@ async fn main() -> Result<()> {
                     session_key,
                 };
                 tokio::spawn(log_node::serve_head_reports(reporter, ask_rx));
+                // Retiring an uncertified batch: answer the other members' NACK requests from this
+                // enclave (it alone decides whether it may sign one).
+                let (nack_tx, nack_rx) = tokio::sync::mpsc::channel(4);
+                p2p_node.enable_nack_serve(nack_tx)?;
+                tokio::spawn(log_node::serve_nacks(
+                    log_node::EnclaveAdapter {
+                        client: log_client::LogClient::new(&cli.enclave_url)?,
+                        account_id: account_id.clone(),
+                        session_key,
+                    },
+                    nack_rx,
+                ));
                 // O-c: serve the other members' state-transfer requests from this enclave (never while
                 // this node is the producing leader).
                 let (xfer_tx, xfer_rx) = tokio::sync::mpsc::channel(4);

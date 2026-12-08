@@ -237,17 +237,17 @@ impl Rejoiner {
     }
 }
 
-/// The one report length to hand the enclave: the more common one, the newer on a tie; `None` with no
+/// The one report length to hand the enclave: the most common one, the newest on a tie; `None` with no
 /// report.
 pub fn report_len_to_send(lens: &[usize]) -> Option<usize> {
-    use crate::log_transport::{HEAD_REPORT_LEN_V2, HEAD_REPORT_LEN_V3};
-    let v2 = lens.iter().filter(|n| **n == HEAD_REPORT_LEN_V2).count();
-    let v3 = lens.iter().filter(|n| **n == HEAD_REPORT_LEN_V3).count();
-    match (v2, v3) {
-        (0, 0) => None,
-        (a, b) if a > b => Some(HEAD_REPORT_LEN_V2),
-        _ => Some(HEAD_REPORT_LEN_V3),
-    }
+    use crate::log_transport::{HEAD_REPORT_LEN_V2, HEAD_REPORT_LEN_V3, HEAD_REPORT_LEN_V4};
+    // oldest first: a later length wins a tie because `max_by_key` keeps the last maximum
+    [HEAD_REPORT_LEN_V2, HEAD_REPORT_LEN_V3, HEAD_REPORT_LEN_V4]
+        .into_iter()
+        .map(|v| (v, lens.iter().filter(|n| **n == v).count()))
+        .filter(|(_, c)| *c > 0)
+        .max_by_key(|(_, c)| *c)
+        .map(|(v, _)| v)
 }
 
 #[cfg(test)]
@@ -437,6 +437,13 @@ mod tests {
         assert_eq!(report_len_to_send(&[V2, V3]), Some(V3));
         assert_eq!(report_len_to_send(&[V2, V3, V2]), Some(V2));
         assert_eq!(report_len_to_send(&[V3, V2, V3]), Some(V3));
+        use crate::log_transport::HEAD_REPORT_LEN_V4 as V4;
+        assert_eq!(report_len_to_send(&[V4]), Some(V4));
+        assert_eq!(report_len_to_send(&[V3, V4]), Some(V4));
+        assert_eq!(report_len_to_send(&[V2, V4]), Some(V4));
+        assert_eq!(report_len_to_send(&[V3, V4, V3]), Some(V3));
+        assert_eq!(report_len_to_send(&[V4, V2, V4]), Some(V4));
+        assert_eq!(report_len_to_send(&[V2, V3, V4]), Some(V4));
     }
 
     /// Reports from enclaves before the swap (194 bytes) still rejoin, and a mixed set hands the

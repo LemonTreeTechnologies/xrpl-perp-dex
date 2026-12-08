@@ -12,7 +12,15 @@
 //! - a batch of a lower term than the head's: STALE_TERM; a batch that does not extend the head: fork,
 //!   fence (DIVERGED);
 //! - an install is forward only (fenced: seq >= fenced_at; else seq > head) and needs a quorum
-//!   certificate.
+//!   certificate;
+//! - NACK / ABANDON (perp_log.cpp `perp_log_nack_verdict` / `perp_log_abandon_verdict` /
+//!   `perp_log_install_verdict`): a member NACKs a batch only if it is not fenced, the batch is signed
+//!   by a member, is NOT live on its clock, and its head is below the seq or at it on another chain, and
+//!   it did not retire that batch itself; the NACK is recorded and that batch is never applied there
+//!   again (REFUSED, never a fence). The holder retires its head batch only with NACKs over exactly
+//!   that batch from n − t + 1 distinct OTHER members and only once the batch is not live on its own
+//!   clock; it then fences, and an install takes it only to the batch's certified parent (N − 1 on the
+//!   batch's prev chain) or a certified view above — never back to the retired batch.
 //!
 //! The clock is LIVE: every model enclave reads `Instant::now()`; nothing stalls or fixes it. The producer
 //! step is the one `produce_tick` runs (O-a, then `Follower::prepare_build`, then commit and
@@ -27,6 +35,7 @@ use crate::log_client::{rc, Applied, Head, LogOutcome};
 use crate::log_election::{Election, ElectionCfg, Msg, TermStore};
 use crate::log_follower::{BuildGate, FollowerCfg};
 use crate::log_store::{decode_cert, encode_record, Cert, LogRecord, LogStore};
+use crate::log_transport::{NackRequest, NackResponse};
 use crate::log_wire::{parse_gossip, LogGossip};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
@@ -140,6 +149,9 @@ fn record(signer: u8, b: Vec<u8>) -> LogRecord {
 /// seq -> chain -> the members that signed APPLIED for it
 type Signers = HashMap<u64, HashMap<[u8; 32], HashSet<u8>>>;
 
+/// (seq, chain) -> the members that signed a NACK for it
+type Nacked = HashMap<(u64, [u8; 32]), HashSet<u8>>;
+
 /// What every model enclave signed or certified: the oracle.
 #[derive(Default)]
 struct World {
@@ -147,6 +159,10 @@ struct World {
     signed: Mutex<Signers>,
     /// seq -> the chains a quorum certificate was accepted for
     certified: Mutex<HashMap<u64, HashSet<[u8; 32]>>>,
+    /// (seq, chain) -> the members that signed a NACK for it
+    nacked: Mutex<Nacked>,
+    /// the batches a holder retired by ABANDON
+    abandoned: Mutex<HashSet<(u64, [u8; 32])>>,
 }
 
 impl World {
@@ -189,6 +205,34 @@ impl World {
         for (s, c) in self.certified.lock().unwrap().iter() {
             assert!(c.len() <= 1, "two certificates accepted at seq {s}");
         }
+        // a retired batch is never certified, and no member signs APPLIED for a batch it NACKed
+        for (s, c) in self.abandoned.lock().unwrap().iter() {
+            assert!(
+                !self.quorate(*s).contains(c),
+                "a retired batch has a quorum of signers at seq {s}"
+            );
+            assert!(
+                !self
+                    .certified
+                    .lock()
+                    .unwrap()
+                    .get(s)
+                    .is_some_and(|x| x.contains(c)),
+                "a retired batch was certified at seq {s}"
+            );
+        }
+        let signed = self.signed.lock().unwrap();
+        for ((s, c), who) in self.nacked.lock().unwrap().iter() {
+            let signers = signed
+                .get(s)
+                .and_then(|m| m.get(c))
+                .cloned()
+                .unwrap_or_default();
+            assert!(
+                signers.is_disjoint(who),
+                "a member signed APPLIED for a batch it NACKed at seq {s}"
+            );
+        }
     }
 }
 
@@ -200,6 +244,63 @@ struct St {
     t_batch: u64,
     fenced: bool,
     fenced_at: u64,
+    /// the refusal record: (seq, chain) -> (prev, abandoned); `false` = NACKed
+    refusals: HashMap<(u64, [u8; 32]), ([u8; 32], bool)>,
+}
+
+/// The model roster: one epoch and digest every member's enclave holds.
+const ROSTER_EPOCH: u64 = 1;
+const ROSTER_DIGEST: [u8; 32] = [0xee; 32];
+
+fn account(k: u8) -> [u8; 20] {
+    [k; 20]
+}
+
+fn nack_digest(seq: u64, chain: &[u8; 32], acct: &[u8; 20]) -> [u8; 32] {
+    sha(&[
+        b"PERPLOG1-NACK",
+        &seq.to_be_bytes(),
+        chain,
+        acct,
+        &ROSTER_EPOCH.to_be_bytes(),
+        &ROSTER_DIGEST,
+    ])
+}
+
+/// The 206-byte NACK: seq | chain | account | roster epoch | roster digest | signature entry, padded.
+fn encode_nack(k: u8, seq: u64, chain: &[u8; 32]) -> Vec<u8> {
+    let acct = account(k);
+    let mut v = Vec::with_capacity(crate::log_client::NACK_LEN);
+    v.extend_from_slice(&seq.to_be_bytes());
+    v.extend_from_slice(chain);
+    v.extend_from_slice(&acct);
+    v.extend_from_slice(&ROSTER_EPOCH.to_be_bytes());
+    v.extend_from_slice(&ROSTER_DIGEST);
+    v.extend(sig_entry(k, &nack_digest(seq, chain, &acct)));
+    v.resize(crate::log_client::NACK_LEN, 0);
+    v
+}
+
+/// The member a NACK names and its signature verify for, with the (seq, chain) it is over.
+fn verify_nack(b: &[u8]) -> Result<(u8, u64, [u8; 32], u64), i64> {
+    if b.len() != crate::log_client::NACK_LEN {
+        return Err(rc::BAD_INPUT);
+    }
+    let seq = u64::from_be_bytes(b[..8].try_into().unwrap());
+    let chain: [u8; 32] = b[8..40].try_into().unwrap();
+    let acct: [u8; 20] = b[40..60].try_into().unwrap();
+    let epoch = u64::from_be_bytes(b[60..68].try_into().unwrap());
+    if b[68..100] != ROSTER_DIGEST {
+        return Err(rc::ABANDON_EPOCH);
+    }
+    let e = &b[100..];
+    let len = e[33] as usize;
+    let k = verify_entry(&e[..33], &e[34..34 + len], &nack_digest(seq, &chain, &acct))
+        .ok_or(rc::BAD_SIG)?;
+    if acct != account(k) {
+        return Err(rc::ABANDON_NACK);
+    }
+    Ok((k, seq, chain, epoch))
 }
 
 /// One member's enclave (the rules in the module comment). Its clock is the live wall of the test.
@@ -208,6 +309,8 @@ struct Sim {
     epoch: Instant,
     world: Arc<World>,
     st: Mutex<St>,
+    /// ABANDON calls this enclave was handed
+    abandon_calls: Mutex<u64>,
 }
 
 impl Sim {
@@ -223,8 +326,98 @@ impl Sim {
                 t_batch: 0,
                 fenced: false,
                 fenced_at: 0,
+                refusals: HashMap::new(),
             }),
+            abandon_calls: Mutex::new(0),
         }
+    }
+
+    fn live(&self, t_batch: u64) -> bool {
+        let lag = u64::try_from(LAG.as_millis()).unwrap();
+        self.now_ms().saturating_sub(t_batch) <= lag
+    }
+
+    /// The member's NACK over a batch (the rules in the module comment).
+    fn nack(&self, b: &[u8], sig_bundle: &[u8]) -> Result<Vec<u8>, i64> {
+        let mut st = self.st.lock().unwrap();
+        if st.fenced {
+            return Err(rc::FENCED);
+        }
+        if b.len() < 108 {
+            return Err(rc::MALFORMED);
+        }
+        let chain = sha(&[b]);
+        let (Some(pkey), Some(&len)) = (sig_bundle.get(..33), sig_bundle.get(33)) else {
+            return Err(rc::BAD_SIG);
+        };
+        let sig = sig_bundle.get(34..34 + len as usize).unwrap_or_default();
+        if verify_entry(pkey, sig, &chain).is_none() {
+            return Err(rc::BAD_SIG);
+        }
+        let seq = u64::from_be_bytes(b[8..16].try_into().unwrap());
+        let t = u64::from_be_bytes(b[16..24].try_into().unwrap());
+        let prev: [u8; 32] = b[24..56].try_into().unwrap();
+        if self.live(t) {
+            return Err(rc::NACK_LIVE);
+        }
+        if st.seq > seq || (st.seq == seq && st.chain == chain) {
+            return Err(rc::NACK_HEAD);
+        }
+        if st.refusals.get(&(seq, chain)).is_some_and(|(_, ab)| *ab) {
+            return Err(rc::NACK_SIGNED);
+        }
+        st.refusals.insert((seq, chain), (prev, false));
+        self.world
+            .nacked
+            .lock()
+            .unwrap()
+            .entry((seq, chain))
+            .or_default()
+            .insert(self.me);
+        Ok(encode_nack(self.me, seq, &chain))
+    }
+
+    /// The holder retires its head batch with the members' NACKs (the rules in the module comment).
+    fn abandon(&self, b: &[u8], nacks: &[u8]) -> Result<(), i64> {
+        let mut st = self.st.lock().unwrap();
+        if st.fenced {
+            return Err(rc::FENCED);
+        }
+        if b.len() < 108 || nacks.len() % crate::log_client::NACK_LEN != 0 {
+            return Err(rc::BAD_INPUT);
+        }
+        let chain = sha(&[b]);
+        let seq = u64::from_be_bytes(b[8..16].try_into().unwrap());
+        let t = u64::from_be_bytes(b[16..24].try_into().unwrap());
+        let prev: [u8; 32] = b[24..56].try_into().unwrap();
+        if seq != st.seq || chain != st.chain {
+            return Err(rc::ABANDON_NOT_HEAD);
+        }
+        if self.live(t) {
+            return Err(rc::ABANDON_LIVE);
+        }
+        let mut seen = HashSet::new();
+        for k in nacks.chunks(crate::log_client::NACK_LEN) {
+            let (who, s, c, epoch) = verify_nack(k)?;
+            if s != seq || c != chain {
+                return Err(rc::ABANDON_NACK);
+            }
+            if epoch != ROSTER_EPOCH {
+                return Err(rc::ABANDON_EPOCH);
+            }
+            if who == self.me || !seen.insert(who) {
+                return Err(rc::ABANDON_DUP);
+            }
+        }
+        // n − t + 1 = 3 − 2 + 1
+        if seen.len() < 2 {
+            return Err(rc::ABANDON_SHORT);
+        }
+        st.refusals.insert((seq, chain), (prev, true));
+        st.fenced = true;
+        st.fenced_at = seq;
+        self.world.abandoned.lock().unwrap().insert((seq, chain));
+        Ok(())
     }
 
     fn now_ms(&self) -> u64 {
@@ -273,19 +466,39 @@ impl Sim {
         cert: &[u8],
     ) -> Result<(), i64> {
         let mut st = self.st.lock().unwrap();
-        let forward = if st.fenced {
-            seq >= st.fenced_at
+        // the ABANDONED record naming the fenced head: back by exactly one seq, to its certified
+        // parent; never the retired batch again
+        let ab = st
+            .refusals
+            .get(&(st.seq, st.chain))
+            .filter(|(_, ab)| *ab && st.fenced)
+            .map(|(prev, _)| *prev);
+        if let Some(prev) = ab {
+            let Some(parent) = st.seq.checked_sub(1) else {
+                return Err(rc::XFER_BACKWARD);
+            };
+            if seq < parent {
+                return Err(rc::XFER_BACKWARD);
+            }
+            if (seq == parent && chain != prev) || (seq == st.seq && chain == st.chain) {
+                return Err(rc::INSTALL_PARENT);
+            }
         } else {
-            seq > st.seq
-        };
-        if seq < st.seq || !forward {
-            return Err(rc::XFER_BACKWARD);
+            let forward = if st.fenced {
+                seq >= st.fenced_at
+            } else {
+                seq > st.seq
+            };
+            if seq < st.seq || !forward {
+                return Err(rc::XFER_BACKWARD);
+            }
         }
         if view != view_of(&chain)
             || bundle_signers(cert, &applied_digest(seq, term, &chain, &view)).len() < 2
         {
             return Err(rc::XFER_CERT);
         }
+        let refusals = std::mem::take(&mut st.refusals);
         *st = St {
             seq,
             term,
@@ -293,6 +506,7 @@ impl Sim {
             t_batch: st.t_batch,
             fenced: false,
             fenced_at: 0,
+            refusals,
         };
         Ok(())
     }
@@ -351,6 +565,9 @@ impl Enclave for Sim {
         }
         if seq != st.seq + 1 {
             return Err(err(rc::GAP));
+        }
+        if st.refusals.contains_key(&(seq, chain)) {
+            return Err(err(rc::LOG_REFUSED));
         }
         let lag = u64::try_from(LAG.as_millis()).unwrap();
         let live = self.now_ms().saturating_sub(t) <= lag;
@@ -423,6 +640,11 @@ impl Enclave for Sim {
         }
         Ok(())
     }
+
+    async fn abandon(&self, batch: &[u8], nacks: &[u8]) -> Result<(), LogError> {
+        *self.abandon_calls.lock().unwrap() += 1;
+        Sim::abandon(self, batch, nacks).map_err(err)
+    }
 }
 
 /// The members' network: record and certificate fetches read the peer's store directory (as the
@@ -435,6 +657,13 @@ struct Shared {
     bus: Mutex<Vec<(usize, LogGossip)>>,
     /// Drop what this node publishes (its gossip is lost; it can still be fetched from).
     mute: Mutex<Vec<bool>>,
+    /// Every member's enclave, for the NACK requests its p2p task answers (a frozen follower's
+    /// enclave still answers: the NACK server is not the follower).
+    encs: Vec<Arc<Sim>>,
+    /// Members whose NACK server is off (an orchestrator before NACKs).
+    no_nack: Mutex<Vec<bool>>,
+    /// NACK requests sent (by anyone).
+    nack_asks: Mutex<u64>,
 }
 
 struct SimNet {
@@ -464,6 +693,20 @@ impl Net for SimNet {
                 .unwrap()
                 .push((self.me, out.gossip().clone()));
         }
+    }
+    async fn nack(&self, peer: PeerId, req: NackRequest) -> Result<NackResponse> {
+        let Some(j) = self.sh.ids.iter().position(|p| *p == peer) else {
+            bail!("not a member");
+        };
+        *self.sh.nack_asks.lock().unwrap() += 1;
+        let up = self.sh.up.lock().unwrap().clone();
+        if !up[self.me] || !up[j] || self.sh.no_nack.lock().unwrap()[j] {
+            bail!("unreachable");
+        }
+        Ok(match self.sh.encs[j].nack(&req.batch, &req.sig_bundle) {
+            Ok(b) => NackResponse::Nack(b),
+            Err(c) => NackResponse::Refused(c),
+        })
     }
 }
 
@@ -509,6 +752,8 @@ struct Cluster {
     cut: Option<(usize, u64, Cut)>,
     /// no producer builds (to let the cluster settle before comparing heads)
     quiet: bool,
+    /// the loop as it was before NACK / ABANDON (the RED baseline): no node retires its head batch
+    no_abandon: bool,
     _dirs: Vec<tempfile::TempDir>,
 }
 
@@ -518,12 +763,18 @@ impl Cluster {
         let world = Arc::new(World::default());
         let ids: Vec<PeerId> = (0..3).map(|_| PeerId::random()).collect();
         let dirs: Vec<tempfile::TempDir> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+        let encs: Vec<Arc<Sim>> = (0..3)
+            .map(|i| Arc::new(Sim::new(MEMBERS[i], epoch, world.clone())))
+            .collect();
         let sh = Arc::new(Shared {
             ids: ids.clone(),
             dirs: dirs.iter().map(|d| d.path().to_path_buf()).collect(),
             up: Mutex::new(vec![true; 3]),
             bus: Mutex::new(vec![]),
             mute: Mutex::new(vec![false; 3]),
+            encs: encs.clone(),
+            no_nack: Mutex::new(vec![false; 3]),
+            nack_asks: Mutex::new(0),
         });
         let now = Instant::now();
         let nodes = (0..3)
@@ -534,6 +785,9 @@ impl Cluster {
                     peer_backoff: Duration::from_millis(100),
                     peer_backoff_max: Duration::from_millis(400),
                     idle_probe: Duration::from_millis(50),
+                    // twice the live window, as on the real cluster (2 × 60 s)
+                    abandon_after: 2 * LAG,
+                    abandon_retry: Duration::from_millis(200),
                     ..FollowerCfg::default()
                 };
                 let peers: Vec<PeerId> = ids.iter().copied().filter(|p| *p != ids[i]).collect();
@@ -545,7 +799,7 @@ impl Cluster {
                 Node {
                     f: Follower::new(cfg, peers, LogStore::open(dirs[i].path()).unwrap()),
                     el: Election::new(ec, Box::new(MemTerm::default()), 0, now).unwrap(),
-                    enc: Arc::new(Sim::new(MEMBERS[i], epoch, world.clone())),
+                    enc: encs[i].clone(),
                     net: SimNet {
                         me: i,
                         sh: sh.clone(),
@@ -564,6 +818,7 @@ impl Cluster {
             world,
             cut: None,
             quiet: false,
+            no_abandon: false,
             _dirs: dirs,
         }
     }
@@ -734,6 +989,10 @@ impl Cluster {
             }
         }
         n.f.sweep_certs(&*n.enc, &n.net, Instant::now()).await;
+        // the loop's tick: an own head batch uncertified past twice the live window is retired
+        if n.f.halted().is_none() && !self.no_abandon {
+            n.f.try_abandon(&*n.enc, &n.net, Instant::now()).await;
+        }
         if n.f.halted().is_some() {
             self.transfer(i).await;
         }
@@ -1245,3 +1504,6 @@ async fn the_gate_never_hands_its_enclave_a_batch_off_its_head() {
     assert!(n.f.halted().is_none(), "not halted");
     assert!(!n.enc.st().fenced, "the enclave was not handed the fork");
 }
+
+#[path = "log_abandon_tests.rs"]
+mod abandon;

@@ -1181,6 +1181,8 @@ const LOG_FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 const LOG_FETCH_MAX_STREAMS: usize = 16;
 /// D11.3 head reports in flight (inbound waiting on the enclave, per direction): a rejoin needs n − 1.
 const LOG_HEAD_REPORT_MAX_STREAMS: usize = 8;
+/// NACK requests in flight (inbound waiting on the enclave, per direction): a holder asks n − 1.
+const LOG_NACK_MAX_STREAMS: usize = 4;
 /// O-c state transfer: one request may take this long (an export runs the receiver's quote through QvE
 /// and encodes the view; a chunk is up to 1 MiB).
 const LOG_XFER_TIMEOUT: Duration = Duration::from_secs(60);
@@ -1255,6 +1257,7 @@ struct PerpBehaviour {
     identify: identify::Behaviour,
     log_fetch: request_response::Behaviour<crate::log_transport::LogFetchCodec>,
     log_head_report: request_response::Behaviour<crate::log_transport::HeadReportCodec>,
+    log_nack: request_response::Behaviour<crate::log_transport::NackCodec>,
     log_xfer: request_response::Behaviour<crate::log_xfer::XferCodec>,
 }
 
@@ -1406,6 +1409,18 @@ pub struct P2PNode {
     head_report_next: u64,
     head_report_done_tx: mpsc::Sender<(u64, crate::log_transport::HeadReportResponse)>,
     head_report_done_rx: Option<mpsc::Receiver<(u64, crate::log_transport::HeadReportResponse)>>,
+    /// NACK requests, the same shape as head reports: requests this node sent, and the task that
+    /// answers members' requests from this node's enclave (off until [`P2PNode::enable_nack_serve`]).
+    log_nacks: HashMap<
+        request_response::OutboundRequestId,
+        tokio::sync::oneshot::Sender<anyhow::Result<crate::log_transport::NackResponse>>,
+    >,
+    nack_ask_tx: Option<mpsc::Sender<crate::log_transport::NackAsk>>,
+    nack_pending:
+        HashMap<u64, request_response::ResponseChannel<crate::log_transport::NackResponse>>,
+    nack_next: u64,
+    nack_done_tx: mpsc::Sender<(u64, crate::log_transport::NackResponse)>,
+    nack_done_rx: Option<mpsc::Receiver<(u64, crate::log_transport::NackResponse)>>,
     /// O-c state transfer, the same shape as head reports: requests this node sent, and the task that
     /// serves members' requests from this node's enclave (off until [`P2PNode::enable_xfer_serve`]).
     log_xfers: HashMap<
@@ -1499,6 +1514,8 @@ impl P2PNode {
         let log_fetch_protocol = crate::log_transport::fetch_protocol(cluster_ns)?;
         let head_report_protocol = crate::log_transport::head_report_protocol(cluster_ns)?;
         let (head_report_done_tx, head_report_done_rx) = mpsc::channel(LOG_HEAD_REPORT_MAX_STREAMS);
+        let nack_protocol = crate::log_transport::nack_protocol(cluster_ns)?;
+        let (nack_done_tx, nack_done_rx) = mpsc::channel(LOG_NACK_MAX_STREAMS);
         let xfer_protocol = crate::log_xfer::protocol(cluster_ns)?;
         let (xfer_done_tx, xfer_done_rx) = mpsc::channel(LOG_XFER_MAX_STREAMS);
         let swarm = SwarmBuilder::with_existing_identity(keypair)
@@ -1561,6 +1578,16 @@ impl P2PNode {
                         .with_max_concurrent_streams(LOG_HEAD_REPORT_MAX_STREAMS),
                 );
 
+                // NACKs: one bounded request (a batch and its signature), one bounded answer,
+                // members only.
+                let log_nack = request_response::Behaviour::with_codec(
+                    crate::log_transport::NackCodec,
+                    [(nack_protocol, request_response::ProtocolSupport::Full)],
+                    request_response::Config::default()
+                        .with_request_timeout(LOG_FETCH_TIMEOUT)
+                        .with_max_concurrent_streams(LOG_NACK_MAX_STREAMS),
+                );
+
                 // O-c state transfer: bounded requests and responses (the codec), members only.
                 let log_xfer = request_response::Behaviour::with_codec(
                     crate::log_xfer::XferCodec,
@@ -1575,6 +1602,7 @@ impl P2PNode {
                     identify,
                     log_fetch,
                     log_head_report,
+                    log_nack,
                     log_xfer,
                 }
             })?
@@ -1656,6 +1684,12 @@ impl P2PNode {
             head_report_next: 0,
             head_report_done_tx,
             head_report_done_rx: Some(head_report_done_rx),
+            log_nacks: HashMap::new(),
+            nack_ask_tx: None,
+            nack_pending: HashMap::new(),
+            nack_next: 0,
+            nack_done_tx,
+            nack_done_rx: Some(nack_done_rx),
             log_xfers: HashMap::new(),
             xfer_ask_tx: None,
             xfer_pending: HashMap::new(),
@@ -2057,6 +2091,17 @@ impl P2PNode {
         Ok(())
     }
 
+    /// Answer member peers' NACK requests through `asks` (a task that asks this node's enclave).
+    /// Without it, requests are refused (the requester sees a failed attempt).
+    pub fn enable_nack_serve(
+        &mut self,
+        asks: mpsc::Sender<crate::log_transport::NackAsk>,
+    ) -> Result<()> {
+        anyhow::ensure!(self.member_peers.is_some(), "NACKs need --member-peers");
+        self.nack_ask_tx = Some(asks);
+        Ok(())
+    }
+
     /// O-c: serve member peers' state-transfer requests through `asks` (a task that asks this node's
     /// enclave). Without it, requests are refused.
     pub fn enable_xfer_serve(
@@ -2148,6 +2193,91 @@ impl P2PNode {
             }
             Event::InboundFailure { peer, error, .. } => {
                 debug!(peer = %peer, "state transfer inbound: {error}")
+            }
+            Event::ResponseSent { .. } => {}
+        }
+    }
+
+    fn on_nack_event(
+        &mut self,
+        ev: request_response::Event<
+            crate::log_transport::NackRequest,
+            crate::log_transport::NackResponse,
+        >,
+    ) {
+        use request_response::{Event, Message};
+        match ev {
+            Event::Message {
+                peer,
+                message:
+                    Message::Request {
+                        request, channel, ..
+                    },
+                ..
+            } => {
+                let member = self
+                    .member_peers
+                    .as_ref()
+                    .is_some_and(|m| m.contains(&peer));
+                let Some(tx) = self.nack_ask_tx.clone().filter(|_| member) else {
+                    warn!(peer = %peer, "NACK request refused (not served here or not a member)");
+                    return;
+                };
+                if self.nack_pending.len() >= LOG_NACK_MAX_STREAMS {
+                    warn!(peer = %peer, "NACK request refused (too many in flight)");
+                    return;
+                }
+                let id = self.nack_next;
+                self.nack_next = self.nack_next.wrapping_add(1);
+                self.nack_pending.insert(id, channel);
+                let (reply, rx) = tokio::sync::oneshot::channel();
+                let done = self.nack_done_tx.clone();
+                if tx
+                    .try_send(crate::log_transport::NackAsk {
+                        req: request,
+                        reply,
+                    })
+                    .is_err()
+                {
+                    self.nack_pending.remove(&id);
+                    warn!(peer = %peer, "NACK request refused (the enclave task is busy or gone)");
+                    return;
+                }
+                tokio::spawn(async move {
+                    let r = tokio::time::timeout(LOG_FETCH_TIMEOUT, rx)
+                        .await
+                        .ok()
+                        .and_then(|r| r.ok())
+                        .unwrap_or(crate::log_transport::NackResponse::None);
+                    let _ = done.send((id, r)).await;
+                });
+            }
+            Event::Message {
+                message:
+                    Message::Response {
+                        request_id,
+                        response,
+                    },
+                ..
+            } => {
+                if let Some(tx) = self.log_nacks.remove(&request_id) {
+                    let _ = tx.send(Ok(response));
+                }
+            }
+            Event::OutboundFailure {
+                peer,
+                request_id,
+                error,
+                ..
+            } => {
+                if let Some(tx) = self.log_nacks.remove(&request_id) {
+                    let _ = tx.send(Err(anyhow::anyhow!(
+                        "NACK request to {peer} failed: {error}"
+                    )));
+                }
+            }
+            Event::InboundFailure { peer, error, .. } => {
+                debug!(peer = %peer, "NACK inbound: {error}")
             }
             Event::ResponseSent { .. } => {}
         }
@@ -2353,6 +2483,18 @@ impl P2PNode {
                     .log_head_report
                     .send_request(&peer, challenge);
                 self.log_head_reports.insert(id, reply);
+            }
+            LogOutbound::Nack { req, peer, reply } => {
+                if !self
+                    .member_peers
+                    .as_ref()
+                    .is_some_and(|m| m.contains(&peer))
+                {
+                    let _ = reply.send(Err(anyhow::anyhow!("{peer} is not a member peer")));
+                    return;
+                }
+                let id = self.swarm.behaviour_mut().log_nack.send_request(&peer, req);
+                self.log_nacks.insert(id, reply);
             }
             LogOutbound::Xfer { req, peer, reply } => {
                 if !self
@@ -4225,6 +4367,7 @@ impl P2PNode {
         let mut dkg_step_rx = self.dkg_step_publish_rx.take();
         let mut log_outbound_rx = self.log_outbound_rx.take();
         let mut head_report_done_rx = self.head_report_done_rx.take();
+        let mut nack_done_rx = self.nack_done_rx.take();
         let mut xfer_done_rx = self.xfer_done_rx.take();
 
         let orders_topic_hash = self.orders_topic.hash();
@@ -4843,6 +4986,18 @@ impl P2PNode {
                 } => {
                     if let Some(ch) = self.head_report_pending.remove(&id) {
                         let _ = self.swarm.behaviour_mut().log_head_report.send_response(ch, report);
+                    }
+                }
+
+                // This node's enclave answered a member's NACK request.
+                Some((id, nack)) = async {
+                    match &mut nack_done_rx {
+                        Some(rx) => rx.recv().await,
+                        None => std::future::pending::<Option<(u64, crate::log_transport::NackResponse)>>().await,
+                    }
+                } => {
+                    if let Some(ch) = self.nack_pending.remove(&id) {
+                        let _ = self.swarm.behaviour_mut().log_nack.send_response(ch, nack);
                     }
                 }
 
@@ -5760,6 +5915,9 @@ impl P2PNode {
                 }
                 SwarmEvent::Behaviour(PerpBehaviourEvent::LogHeadReport(ev)) => {
                     self.on_head_report_event(ev);
+                }
+                SwarmEvent::Behaviour(PerpBehaviourEvent::LogNack(ev)) => {
+                    self.on_nack_event(ev);
                 }
                 SwarmEvent::Behaviour(PerpBehaviourEvent::LogXfer(ev)) => {
                     self.on_xfer_event(ev);
@@ -7894,6 +8052,20 @@ mod tests {
                 ]));
             }
         });
+        // NACKs: this node's "enclave" NACKs a batch whose first byte is even (the NACK carries that
+        // byte) and refuses an odd one with -244.
+        let (nack_tx, mut nack_rx) = mpsc::channel::<crate::log_transport::NackAsk>(4);
+        node.enable_nack_serve(nack_tx).expect("NACKs on");
+        tokio::spawn(async move {
+            while let Some(a) = nack_rx.recv().await {
+                let b = a.req.batch[0];
+                let _ = a.reply.send(if b % 2 == 0 {
+                    crate::log_transport::NackResponse::Nack(vec![b; crate::log_client::NACK_LEN])
+                } else {
+                    crate::log_transport::NackResponse::Refused(-244)
+                });
+            }
+        });
         let (election_out, election_out_rx) = mpsc::channel(64);
         node.set_election_publish_channel(election_out_rx);
         for d in dial {
@@ -8041,6 +8213,92 @@ mod tests {
             .await
             .expect("head report answered")
             .unwrap()
+    }
+
+    async fn nack_req(
+        n: &LogTestNode,
+        first: u8,
+        peer: PeerId,
+    ) -> anyhow::Result<crate::log_transport::NackResponse> {
+        let (reply, rx) = tokio::sync::oneshot::channel();
+        n.outbound
+            .send(crate::log_transport::LogOutbound::Nack {
+                req: crate::log_transport::NackRequest {
+                    batch: vec![first; 200],
+                    sig_bundle: vec![1; 67],
+                },
+                peer,
+                reply,
+            })
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(20), rx)
+            .await
+            .expect("NACK request answered")
+            .unwrap()
+    }
+
+    /// NACKs on real swarms: a member's request reaches the peer's enclave task and its answer (a NACK
+    /// or a refusal code) comes back; a node the peer does not list gets nothing, and a node does not
+    /// ask a peer it does not list.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn nacks_are_served_to_members_only() {
+        let (ka, kb, kc) = (
+            Keypair::generate_ed25519(),
+            Keypair::generate_ed25519(),
+            Keypair::generate_ed25519(),
+        );
+        let (ia, ib, ic) = (
+            ka.public().to_peer_id(),
+            kb.public().to_peer_id(),
+            kc.public().to_peer_id(),
+        );
+        let (da, db, dc) = (
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+        );
+        let a = spawn_log_node(&[], vec![ia, ib], ka, da.path()).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let b = spawn_log_node(&[&a.node.addr], vec![ia, ib], kb, db.path()).await;
+        let c = spawn_log_node(
+            &[&a.node.addr, &b.node.addr],
+            vec![ia, ib, ic],
+            kc,
+            dc.path(),
+        )
+        .await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        let got = loop {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "B never got A's NACK"
+            );
+            if let Ok(r) = nack_req(&b, 0x42, ia).await {
+                break r;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        };
+        assert_eq!(
+            got,
+            crate::log_transport::NackResponse::Nack(vec![0x42; crate::log_client::NACK_LEN])
+        );
+        assert_eq!(
+            nack_req(&b, 0x43, ia).await.unwrap(),
+            crate::log_transport::NackResponse::Refused(-244),
+            "the refusal code comes back"
+        );
+        assert!(
+            nack_req(&c, 0x44, ia).await.is_err(),
+            "A does not answer a non-member"
+        );
+        assert!(
+            nack_req(&b, 0x46, ic).await.is_err(),
+            "B does not ask a non-member"
+        );
+        a.node.task.abort();
+        b.node.task.abort();
+        c.node.task.abort();
     }
 
     /// D11.3 on real swarms: a member gets the peer's report over ITS challenge; a node the peer does not
