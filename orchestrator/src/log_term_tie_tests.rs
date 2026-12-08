@@ -1362,6 +1362,9 @@ impl Cluster {
 /// B are then exactly at c0 too, so A's next batch is c0 + 1 = N - 1. (Freezing C while A and B were
 /// already past it would make N - 1 a batch C never saw and leave B at N.)
 async fn the_live_shape(c: &mut Cluster, how: Cut) -> u64 {
+    // deterministic: only A may lead until it has built N (no election race over the first leader)
+    c.nodes[1].eligible = false;
+    c.nodes[2].eligible = false;
     assert!(
         c.run_until(Duration::from_secs(10), |c| {
             let h = c.head(0);
@@ -1387,6 +1390,8 @@ async fn the_live_shape(c: &mut Cluster, how: Cut) -> u64 {
         "A builds N: {}",
         c.diag()
     );
+    c.nodes[1].eligible = true;
+    c.nodes[2].eligible = true;
     assert_eq!(c.head(1).seq, n - 1, "B is at N - 1: {}", c.diag());
     assert!(c.cert_at(1, n - 1).is_some(), "N - 1 is certified");
     assert_eq!(c.head(2).seq, c0, "C is behind at N - 2");
@@ -1395,20 +1400,25 @@ async fn the_live_shape(c: &mut Cluster, how: Cut) -> u64 {
 }
 
 /// The live shape with the holder of N cut off: B leads the next term while C is still behind; C
-/// reaches N - 1 only after A's batch has left the live window. N is certified (B's, the higher term),
-/// A's lower-term batch is orphaned, O-c reinstalls A, and all three converge — no operator step.
+/// reaches N - 1 only after A's batch has left the live window. Exactly one batch is certified at N,
+/// and it is not A's (A is down and its gossip of N was lost, so A's batch can gain no second share):
+/// a later term's. A's batch is orphaned, O-c reinstalls A (the repair of a DIVERGED halt: the only
+/// way A gets past N), and all three converge — no operator step.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn live_tie_at_one_seq_certifies_the_higher_term_and_reinstalls_the_orphan() {
     let mut c = Cluster::new();
     let n = the_live_shape(&mut c, Cut::Partition).await;
     let term_a = c.head(0).term;
+    let chain_a = c.head(0).chain;
 
-    // A leader change: B wins the next term (C, behind, votes for it; A is cut off)
+    // A leader change: B wins the next term (deterministic: C may not lead until B does; A is cut off)
+    c.nodes[2].eligible = false;
     assert!(
         c.run_until(Duration::from_secs(10), |c| c.leader() == Some(1))
             .await,
         "B leads"
     );
+    c.nodes[2].eligible = true;
     let term_b = c.nodes[1].el.term();
     assert!(term_b > term_a, "a real later term: {term_b} > {term_a}");
 
@@ -1431,15 +1441,20 @@ async fn live_tie_at_one_seq_certifies_the_higher_term_and_reinstalls_the_orphan
             .await,
         "N is certified with no operator step"
     );
+    // the invariant: exactly one batch certified at N, and not A's (a later term's; which leader's
+    // term it is depends on the elections the run went through, so no particular term is asserted)
     let q = c.world.quorate(n);
-    assert_eq!(q.len(), 1);
+    assert_eq!(q.len(), 1, "exactly one certified batch at N: {q:?}");
     let winner = q[0];
+    assert_ne!(
+        winner, chain_a,
+        "A's batch (down, its gossip lost) is never certified"
+    );
     let rec = c.nodes[1].f.store().get(n).unwrap().unwrap();
     assert_eq!(rec.chain_hash, winner);
-    assert_eq!(
-        crate::log_store::batch_term(&rec.batch),
-        Some(term_b),
-        "the certified N is the higher term's"
+    assert!(
+        crate::log_store::batch_term(&rec.batch).is_some_and(|t| t > term_a),
+        "the certified N is a later term's than A's"
     );
 
     // A comes back: its lower-term N is orphaned and O-c reinstalls it
