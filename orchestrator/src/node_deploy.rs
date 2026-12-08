@@ -1698,11 +1698,19 @@ mod tests {
     fn count_files_counts_logical_files_on_disk() {
         let tmp = tempfile::tempdir().unwrap();
         let mut list = upgraded_new();
-        list.push("s0_perp_users_0.b.sealed".into());
+        list.extend(names(&[
+            "s0_perp_users_0.b.sealed",
+            "s0_perp_users_1.b.sealed",
+            "s0_perp_book_0.b.sealed",
+        ]));
         for n in &list {
             std::fs::write(tmp.path().join(n), b"x").unwrap();
         }
         let dir = tmp.path().to_str().unwrap();
+        // 11 files on disk; logically 9: two non-perp files, the migration manifest, meta and log
+        // (both carried by the store manifest), vaults, users_0, users_1, book_0
+        assert_eq!(list.len(), 11);
+        assert_eq!(count_files(dir), 9);
         assert_eq!(
             count_files(dir),
             logical_file_names(&legacy_old()).len() + 1
