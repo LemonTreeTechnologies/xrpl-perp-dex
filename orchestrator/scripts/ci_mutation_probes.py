@@ -51,6 +51,8 @@ CO = TT + "cosign::"
 SB = TT + "second_batch::"
 AB = TT + "abandon::"
 AL = TT + "abandon_loop::"
+SD = TT + "step_down::"
+REJ = "src/log_rejoin.rs"
 
 
 def M(mid, origin, what, file, edits, tests):
@@ -70,6 +72,45 @@ def M(mid, origin, what, file, edits, tests):
 # The table. `origin` is the PR whose guard the row breaks.
 # ---------------------------------------------------------------------------------------------
 MUTANTS = [
+    # ---- gen16: the leader's step-down over a stale, promised own head; the re-rejoin cadence ---
+    M("E1", "gen16", "the step-down is off: a leader never yields over its own head", FOL,
+      [("        self.abandon.short_rounds >= self.cfg.yield_after_short\n"
+        "            && self.cosign_book.promised() == Some((seq, chain))",
+        "        false\n            && self.abandon.short_rounds >= self.cfg.yield_after_short\n"
+        "            && self.cosign_book.promised() == Some((seq, chain))")],
+      {SD + "g11b_the_leader_steps_down_and_a_member_without_its_batch_builds_the_seq":
+       "B yields leadership over its stale, promised, short head",
+       SD + "the_step_down_needs_k_short_rounds_and_the_promise_over_this_head":
+       "promised and short for K rounds"}),
+    M("E2", "gen16", "the election input ignores the step-down (yielding still stands)", FOL,
+      [("        self.halted.is_none() && !self.yields_leadership()\n",
+        "        self.halted.is_none()\n")],
+      {SD + "g11b_the_leader_steps_down_and_a_member_without_its_batch_builds_the_seq":
+       "A leads after B stepped down"}),
+    M("E3", "gen16", "the step-down without the promise (any short head yields)", FOL,
+      [("        self.abandon.short_rounds >= self.cfg.yield_after_short\n"
+        "            && self.cosign_book.promised() == Some((seq, chain))",
+        "        self.abandon.short_rounds >= self.cfg.yield_after_short")],
+      {SD + "the_step_down_needs_k_short_rounds_and_the_promise_over_this_head":
+       "no promise: never"}),
+    M("E4", "gen16", "the head-report server does not note the promise", NODE,
+      [("                cosigns.note_promise(h);\n", "                let _ = h;\n")],
+      {SD + "g11b_the_leader_steps_down_and_a_member_without_its_batch_builds_the_seq":
+       "B yields leadership over its stale, promised, short head"}),
+    M("E5", "gen16", "the re-rejoin is off: an accepted amnesic member waits the 60 s recheck", REJ,
+      [("                        + if matches!(r, Round::Accepted { .. }) {\n"
+        "                            self.off_recheck",
+        "                        + if matches!(r, Round::Accepted { .. }) {\n"
+        "                            self.recheck")],
+      {"log_rejoin::tests::an_amnesic_member_keeps_rejoining_at_the_accepted_pace":
+       "an amnesic member is rejoined at least every",
+       "log_node::tests::the_loop_re_rejoins_an_amnesic_member_periodically":
+       "an amnesic member is not re-rejoined"}),
+    M("E6", "gen16", "the loop stops rejoining once one rejoin was accepted", NODE,
+      [("                if f.halted().is_none() && (rejoiner.due(Instant::now()) || quiesced_probe) {",
+        "                if f.halted().is_none() && !rejoin_accepted && (rejoiner.due(Instant::now()) || quiesced_probe) {")],
+      {"log_node::tests::the_loop_re_rejoins_an_amnesic_member_periodically":
+       "an amnesic member is not re-rejoined"}),
     # ---- #187: the leader's share by cosign, the signing horizon, head report v5 -----------
     M("P1", "#187", "a member share is never noted as a witness (no cosign)", FOL,
       [("                    self.note_witness(&s);\n", "")],
