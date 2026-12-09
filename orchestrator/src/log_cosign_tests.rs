@@ -35,6 +35,23 @@ fn signers(c: &Cluster, seq: u64, chain: &[u8; 32]) -> HashSet<u8> {
         .unwrap_or_default()
 }
 
+/// The node (0-based) that built the batch stored at `seq` on node `i`: the member whose signature over
+/// the batch the record carries (verified), which is also a producer that built `seq`.
+fn author(c: &Cluster, i: usize, seq: u64) -> usize {
+    let r = c.nodes[i].f.store().get(seq).unwrap().unwrap();
+    let b = &r.sig_bundle;
+    let len = usize::from(b[33]);
+    let k = verify_entry(&b[..33], &b[34..34 + len], &r.chain_hash)
+        .expect("the record carries its author's signature");
+    let a = MEMBERS.iter().position(|&m| m == k).unwrap();
+    assert!(
+        c.nodes[a].built.iter().any(|(s, _)| *s == seq),
+        "node {a} signed seq {seq} and built it: {}",
+        c.diag()
+    );
+    a
+}
+
 /// Every member at one certified head with every node up, then `down` is taken down: the leader and
 /// the one other member that is up. Returns (leader, follower, the head seq).
 async fn one_member_down(c: &mut Cluster) -> (usize, usize, u64) {
@@ -65,6 +82,11 @@ async fn one_member_down(c: &mut Cluster) -> (usize, usize, u64) {
 /// does not certify, although the leader and the member that is up both hold it live. Only when the
 /// third member comes back while the batch is still live, and applies it, is it certified, by the two
 /// followers alone.
+///
+/// N's author is read from N's record, not assumed to be `l`: a pause of the test's scheduler longer
+/// than the election timeout makes `l` step down (CheckQuorum: no fresh ack), and `f` may then lead and
+/// build N, with `l` applying it. Either way the author signs nothing and the members that apply N live
+/// sign it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn red_without_cosign_a_batch_certifies_only_with_both_followers() {
     let mut c = Cluster::new();
@@ -82,6 +104,16 @@ async fn red_without_cosign_a_batch_certifies_only_with_both_followers() {
         c.diag()
     );
     let x = c.head(l).chain;
+    assert_eq!(
+        c.head(f).chain,
+        x,
+        "both up members hold the same N: {}",
+        c.diag()
+    );
+    // the author of N is one of the two up members; the other one applied N
+    let a = author(&c, l, n);
+    assert!(a == l || a == f, "an up member built N: {}", c.diag());
+    let w = l + f - a;
     c.run_until(Duration::from_millis(200), |_| false).await;
     assert!(
         c.cert_at(l, n).is_none() && c.cert_at(f, n).is_none(),
@@ -89,27 +121,34 @@ async fn red_without_cosign_a_batch_certifies_only_with_both_followers() {
         c.diag()
     );
     assert!(c.world.quorate(n).is_empty(), "N has one signer");
-    assert_eq!(signers(&c, n, &x), HashSet::from([MEMBERS[f]]));
+    assert_eq!(
+        signers(&c, n, &x),
+        HashSet::from([MEMBERS[w]]),
+        "only the member that applied N signed it, its author (node {a}) signed nothing: {}",
+        c.diag()
+    );
     assert_eq!(c.cosigned(), 0);
-    assert_eq!(c.nodes[l].f.cosign_status().state, "retrying");
+    assert_eq!(c.nodes[a].f.cosign_status().state, "retrying");
     // the third member comes back while N is still live and applies it: both followers certify it
     c.set_up(down, true);
     assert!(
-        c.run_until(Duration::from_millis(800), |c| c.cert_at(l, n).is_some())
+        c.run_until(Duration::from_millis(800), |c| c.cert_at(a, n).is_some())
             .await,
         "N certifies once both followers shared: {}",
         c.diag()
     );
     assert_eq!(
         signers(&c, n, &x),
-        HashSet::from([MEMBERS[f], MEMBERS[down]]),
-        "certified by the two followers, the leader signed nothing"
+        HashSet::from([MEMBERS[w], MEMBERS[down]]),
+        "certified by the two followers, the author (node {a}) signed nothing: {}",
+        c.diag()
     );
     c.world.check();
 }
 
 /// GREEN: the leader cosigns on the first follower share. With one member down the leader and the
-/// member that is up certify every batch, and the log moves on.
+/// member that is up certify every batch, and the log moves on. Each batch's author is read from its
+/// record (leadership may move between the two up members, as in the RED test above).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn with_cosign_the_leader_and_one_follower_certify_with_a_member_down() {
     let mut c = Cluster::new();
@@ -123,17 +162,31 @@ async fn with_cosign_the_leader_and_one_follower_certify_with_a_member_down() {
         "three more batches certify with one member down: {}",
         c.diag()
     );
+    // how many of the three batches each up member built
+    let mut built = [0u64; 3];
     for q in h + 1..=h + 3 {
         let x = c.chain_at(l, q).unwrap();
+        let a = author(&c, l, q);
+        assert!(
+            a == l || a == f,
+            "seq {q}: an up member built it: {}",
+            c.diag()
+        );
+        built[a] += 1;
         assert_eq!(
             signers(&c, q, &x),
             HashSet::from([MEMBERS[l], MEMBERS[f]]),
             "seq {q}: the follower's live share and the leader's cosign"
         );
     }
-    assert!(cosign_ok(&c, l) >= 3);
-    let st = c.nodes[l].f.cosign_status();
-    assert!(st.cosigned >= 3 && st.stale == 0, "{st:?}");
+    for a in [l, f] {
+        assert!(
+            cosign_ok(&c, a) >= built[a],
+            "node {a} cosigned each batch it built"
+        );
+        let st = c.nodes[a].f.cosign_status();
+        assert!(st.cosigned >= built[a] && st.stale == 0, "node {a}: {st:?}");
+    }
     c.world.check();
 }
 
