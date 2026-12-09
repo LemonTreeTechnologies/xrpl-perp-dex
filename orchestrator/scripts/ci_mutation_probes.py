@@ -122,12 +122,12 @@ MUTANTS = [
       {"log_node::tests::the_status_never_leaves_amnesia_while_the_enclave_is_amnesic":
        "the status left amnesia while the enclave is amnesic"}),
     M("V1", "#189", "the view alarms are not quieted at a retired batch", NODE,
-      [("        if views.from_retired(&e, &retired) {",
-        "        if false && views.from_retired(&e, &retired) {")],
+      [("        if views.made_by_retired(&e, retired) {",
+        "        if false && views.made_by_retired(&e, retired) {")],
       {"log_node::tests::no_view_alarm_for_the_batch_a_retire_resolved":
        "a peer odd only by the retired batch raises no alarm"}),
     M("V2", "#189", "every view alarm is quieted (not only the retired batch's)", NODE,
-      [("        if views.from_retired(&e, &retired) {",
+      [("        if views.made_by_retired(&e, retired) {",
         "        if { let _ = &retired; !matches!(e, ViewEvent::Agreed { .. } | ViewEvent::SelfOdd { .. }) } {")],
       {"log_node::tests::a_view_difference_beside_a_retired_batch_still_alarms":
        "a genuine equivocation at another seq alarms"}),

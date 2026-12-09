@@ -153,7 +153,7 @@ impl ViewBook {
     ///
     /// Anything else, at that seq or any other, is not (it alarms as before). Read-only: the
     /// decisions, the named odd members and the commit hold are unchanged.
-    pub fn from_retired(&self, e: &ViewEvent, retired: impl Fn(u64, &[u8; 32]) -> bool) -> bool {
+    pub fn made_by_retired(&self, e: &ViewEvent, retired: impl Fn(u64, &[u8; 32]) -> bool) -> bool {
         match *e {
             ViewEvent::PeerOdd { seq, peer } | ViewEvent::Equivocation { seq, peer } => self
                 .by_seq
@@ -371,7 +371,7 @@ mod tests {
         }
         assert_eq!(ev, vec![ViewEvent::Split { seq: 1 }]);
         assert!(
-            !k.from_retired(&ev[0], retired),
+            !k.made_by_retired(&ev[0], retired),
             "four other views split without the retired one"
         );
         let mut k = ViewBook::new(ps[0], ps.clone(), 16);
@@ -381,12 +381,12 @@ mod tests {
         }
         assert_eq!(ev, vec![ViewEvent::Split { seq: 1 }]);
         assert!(
-            k.from_retired(&ev[0], retired),
+            k.made_by_retired(&ev[0], retired),
             "a 2-2 with the retired fifth: the retired report made the split"
         );
         assert!(
-            !k.from_retired(&ViewEvent::Agreed { seq: 1 }, |_, _| true)
-                && !k.from_retired(&ViewEvent::SelfOdd { seq: 1 }, |_, _| true),
+            !k.made_by_retired(&ViewEvent::Agreed { seq: 1 }, |_, _| true)
+                && !k.made_by_retired(&ViewEvent::SelfOdd { seq: 1 }, |_, _| true),
             "agreement and this node's own minority are never quieted"
         );
     }

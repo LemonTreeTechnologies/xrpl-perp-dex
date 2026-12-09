@@ -1548,12 +1548,12 @@ impl ElectState {
 ///
 /// #189: the alarms (a peer odd, a split, a peer reporting two views) are observability only; nothing
 /// halts on them. A report of a batch this node's enclave NACKed (it is being retired) raises none of
-/// them: only that batch at that seq (see [`ViewBook::from_retired`]); every other difference alarms.
+/// them: only that batch at that seq (see [`ViewBook::made_by_retired`]); every other difference alarms.
 fn on_view_events(f: &mut Follower, views: &ViewBook, health: &LogHealth, events: Vec<ViewEvent>) {
     let book = f.witness_book();
     let retired = |seq: u64, chain: &[u8; 32]| book.nacked(seq, chain);
     for e in events {
-        if views.from_retired(&e, &retired) {
+        if views.made_by_retired(&e, retired) {
             tracing::info!(event = ?e, "log: a view difference at a retired batch; no alarm");
             continue;
         }
