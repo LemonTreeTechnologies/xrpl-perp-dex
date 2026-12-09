@@ -142,6 +142,45 @@ impl ViewBook {
         vec![]
     }
 
+    /// #189: whether `e` (a peer odd, a split, a peer reporting two views) comes only from a report
+    /// of a batch that is being retired: `retired(seq, chain)` names it (this node's enclave NACKed
+    /// exactly that batch). Scoped to that batch at that seq:
+    /// - a peer odd: the peer's report at `seq` is of a retired batch;
+    /// - two views from one peer: the one that stands (its first) is of a retired batch, i.e. the peer
+    ///   moved off it;
+    /// - a split: some report at `seq` is of a retired batch, and with those reports left out the rest
+    ///   could still reach a majority (the split is the retired batch's alone).
+    ///
+    /// Anything else, at that seq or any other, is not (it alarms as before). Read-only: the
+    /// decisions, the named odd members and the commit hold are unchanged.
+    pub fn from_retired(&self, e: &ViewEvent, retired: impl Fn(u64, &[u8; 32]) -> bool) -> bool {
+        match *e {
+            ViewEvent::PeerOdd { seq, peer } | ViewEvent::Equivocation { seq, peer } => self
+                .by_seq
+                .get(&seq)
+                .and_then(|slot| slot.get(&peer))
+                .is_some_and(|(chain, _)| retired(seq, chain)),
+            ViewEvent::Split { seq } => {
+                let Some(slot) = self.by_seq.get(&seq) else {
+                    return false;
+                };
+                let mut gone = 0usize;
+                let mut groups: HashMap<Value, usize> = HashMap::new();
+                for v in slot.values() {
+                    if retired(seq, &v.0) {
+                        gone += 1;
+                    } else {
+                        *groups.entry(*v).or_default() += 1;
+                    }
+                }
+                let missing = self.members.len().saturating_sub(slot.len());
+                let best = groups.values().copied().max().unwrap_or(0);
+                gone > 0 && best + missing + gone >= self.majority()
+            }
+            ViewEvent::Agreed { .. } | ViewEvent::SelfOdd { .. } => false,
+        }
+    }
+
     /// Whether the leader must hold its next commit: some recent seq has views that disagree with no
     /// majority (yet or ever). `anchor` as in [`add`](Self::add).
     pub fn hold(&self) -> bool {
@@ -308,5 +347,47 @@ mod tests {
         // The last report agrees: ps[3] is not named again, and the seq is not "agreed".
         assert!(k.add(ps[4], v(1, 7), 1).is_empty());
         assert!(k.add(ps[4], v(1, 7), 1).is_empty());
+    }
+
+    fn at(seq: u64, chain: u8) -> ViewReport {
+        ViewReport {
+            seq,
+            chain_hash: [chain; 32],
+            digest: [chain; 32],
+        }
+    }
+
+    /// #189: a split is the retired batch's alone only if, with its reports left out, the rest could
+    /// still reach a majority. Five members (majority 3): one retired report among five different
+    /// views leaves four singletons, a split still; among a 2-2 the retired fifth made the split.
+    #[test]
+    fn a_split_is_quieted_only_when_the_retired_batch_alone_made_it() {
+        let ps: Vec<PeerId> = (0..5).map(|_| PeerId::random()).collect();
+        let retired = |seq: u64, c: &[u8; 32]| seq == 1 && *c == [0xAA; 32];
+        let mut k = ViewBook::new(ps[0], ps.clone(), 16);
+        let mut ev = vec![];
+        for (p, c) in ps.iter().zip([0xAA, 1, 2, 3, 4]) {
+            ev.extend(k.add(*p, at(1, c), 1));
+        }
+        assert_eq!(ev, vec![ViewEvent::Split { seq: 1 }]);
+        assert!(
+            !k.from_retired(&ev[0], retired),
+            "four other views split without the retired one"
+        );
+        let mut k = ViewBook::new(ps[0], ps.clone(), 16);
+        let mut ev = vec![];
+        for (p, c) in ps.iter().zip([0xAA, 1, 1, 2, 2]) {
+            ev.extend(k.add(*p, at(1, c), 1));
+        }
+        assert_eq!(ev, vec![ViewEvent::Split { seq: 1 }]);
+        assert!(
+            k.from_retired(&ev[0], retired),
+            "a 2-2 with the retired fifth: the retired report made the split"
+        );
+        assert!(
+            !k.from_retired(&ViewEvent::Agreed { seq: 1 }, |_, _| true)
+                && !k.from_retired(&ViewEvent::SelfOdd { seq: 1 }, |_, _| true),
+            "agreement and this node's own minority are never quieted"
+        );
     }
 }

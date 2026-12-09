@@ -309,6 +309,17 @@ pub async fn head_report_after_cosigns<E: HeadReportEnclave + ?Sized>(
     }
 }
 
+/// The batch a NACK names: its seq (bytes 0..8, big-endian) and chain hash (8..40), as the member
+/// that asked checks them.
+fn nack_names(n: &[u8]) -> Option<(u64, [u8; 32])> {
+    if n.len() != crate::log_client::NACK_LEN {
+        return None;
+    }
+    let seq = u64::from_be_bytes(n.get(..8)?.try_into().ok()?);
+    let chain: [u8; 32] = n.get(8..40)?.try_into().ok()?;
+    Some((seq, chain))
+}
+
 /// Answer member peers' NACK requests from this node's enclave: the enclave decides from its own head
 /// and clock; its refusal code goes back to the asker (an unreachable enclave is "no answer").
 pub async fn serve_nacks(
@@ -344,6 +355,10 @@ pub async fn serve_nacks(
                     seq = crate::log_store::batch_seq(&a.req.batch),
                     "log: this node's enclave signed a NACK for a member's uncertified batch"
                 );
+                // #189: the batch it names (seq, chain hash), for the view compare
+                if let Some((seq, chain)) = nack_names(&n) {
+                    witnesses.note_nacked(seq, chain);
+                }
                 NackResponse::Nack(n)
             }
             Err(LogError::Enclave(o)) => match o {
@@ -593,8 +608,9 @@ pub struct LogStatus {
     /// The enclave's MRENCLAVE allowlist head (in log mode: the log's replicated allowlist).
     pub allowlist: Option<AllowlistRead>,
     /// D11.3, as this orchestrator knows it: true until a rejoin probe of its own enclave answered
-    /// "not amnesic" (`rejoin` with no reports succeeded), and true again whenever a later probe did
-    /// not (the enclave restarted under this host, a round is still catching up, or failed). It
+    /// "not amnesic" (`rejoin` with no reports succeeded; a rejoin round's or a follow round's), and
+    /// true again whenever a later probe did not (the enclave restarted under this host, a round is
+    /// still catching up, or failed). It
     /// starts true: nothing is known before the first probe. The upgrade preflight requires false.
     pub amnesic: bool,
     /// How old that knowledge is when the status is served (u64::MAX before the first probe). The
@@ -706,7 +722,12 @@ impl LogHealth {
 
     /// A rejoin probe's answer about this node's amnesia (see [`LogStatus::amnesic`]).
     fn record_amnesia(&self, r: &crate::log_rejoin::Round) {
-        let amnesic = !amnesia_ended(r);
+        self.record_amnesic(!amnesia_ended(r));
+    }
+
+    /// What this node's latest probe of its enclave showed about amnesia (a rejoin round, or the
+    /// follow round's local probe).
+    fn record_amnesic(&self, amnesic: bool) {
         self.update(|s| {
             s.amnesic = amnesic;
             s.amnesic_at = Some(Instant::now());
@@ -1524,8 +1545,18 @@ impl ElectState {
 }
 
 /// Act on the view compare's findings: a minority of one halts this node; the rest are alarms.
-fn on_view_events(f: &mut Follower, health: &LogHealth, events: Vec<ViewEvent>) {
+///
+/// #189: the alarms (a peer odd, a split, a peer reporting two views) are observability only; nothing
+/// halts on them. A report of a batch this node's enclave NACKed (it is being retired) raises none of
+/// them: only that batch at that seq (see [`ViewBook::from_retired`]); every other difference alarms.
+fn on_view_events(f: &mut Follower, views: &ViewBook, health: &LogHealth, events: Vec<ViewEvent>) {
+    let book = f.witness_book();
+    let retired = |seq: u64, chain: &[u8; 32]| book.nacked(seq, chain);
     for e in events {
+        if views.from_retired(&e, &retired) {
+            tracing::info!(event = ?e, "log: a view difference at a retired batch; no alarm");
+            continue;
+        }
         match e {
             ViewEvent::Agreed { seq } => health.update(|s| s.view_agreed_seq = Some(seq)),
             ViewEvent::SelfOdd { seq } => f.halt_view_minority(seq),
@@ -1641,7 +1672,7 @@ pub async fn run_follower(
                 Some(LogInbound { author, msg: Parsed::View(r) }) => {
                     let anchor = f.store().last_seq().unwrap_or(0);
                     let ev = views.add(author, r, anchor);
-                    on_view_events(&mut f, p.health, ev);
+                    on_view_events(&mut f, &views, p.health, ev);
                     p.health.record(&mut f, None, None, views.hold());
                 }
                 Some(m) => {
@@ -1882,6 +1913,10 @@ pub async fn run_follower(
                                 rejoin_accepted = false; // the target is reached; a later amnesia is a restart
                             }
                             el.not_amnesic = not_amnesic;
+                            // the status follows this probe too: a rejoin round that ends Accepted may
+                            // have ended the amnesia at once (no catching up), and its own record says
+                            // amnesic until the next round (`off_recheck` later)
+                            p.health.record_amnesic(!not_amnesic);
                         }
                     }
                     (Gate::Hold(why), seen) => {
@@ -1921,7 +1956,7 @@ pub async fn run_follower(
                                 let r = ViewReport { seq, chain_hash: v.chain_hash, digest: v.digest };
                                 p.net.publish(Outgoing::view(&r)).await;
                                 let ev = views.add(p.me, r, seq);
-                                on_view_events(&mut f, p.health, ev);
+                                on_view_events(&mut f, &views, p.health, ev);
                             }
                         }
                     }
@@ -2191,7 +2226,7 @@ async fn produce_tick(
                     };
                     p.net.publish(Outgoing::view(&r)).await;
                     let ev = views.add(p.me, r, seq);
-                    on_view_events(f, p.health, ev);
+                    on_view_events(f, views, p.health, ev);
                 }
             }
             p.health
@@ -2522,7 +2557,7 @@ async fn produce_tick(
                 };
                 p.net.publish(Outgoing::view(&r)).await;
                 let ev = views.add(p.me, r, head.seq);
-                on_view_events(f, p.health, ev);
+                on_view_events(f, views, p.health, ev);
             } else {
                 // P7: committed in the enclave but not durable here: no success reply, stop (sticky)
                 f.halt_with(
@@ -2668,6 +2703,12 @@ mod tests {
         assert!(matches!(ask(other).await, NackResponse::Nack(_)));
         assert!(matches!(ask(batch(8)).await, NackResponse::Nack(_)));
         assert_eq!(asked.load(Ordering::SeqCst), 2);
+        // #189: a signed NACK is noted by the batch it names (its seq and chain hash)
+        assert!(
+            book.nacked(u64::from_be_bytes([0xab; 8]), &[0xab; 32]),
+            "the NACK server notes the batch its enclave NACKed"
+        );
+        assert!(!book.nacked(7, &Sha256::digest(&held).into()));
     }
 
     fn head(on: bool) -> Probe {
@@ -3240,6 +3281,329 @@ mod tests {
             );
         }
         assert!(health.snapshot().amnesic, "still amnesic");
+    }
+
+    /// A restarted enclave whose probe (`rejoin` with no challenge outstanding) is refused until a
+    /// rejoin over a fresh challenge is accepted. With `clears` that accepted rejoin ends the amnesia at
+    /// once (its target is the head it already holds: every later probe answers OK); without it the
+    /// enclave stays amnesic (its target is never reached here).
+    #[derive(Default)]
+    struct Latch {
+        clears: bool,
+        challenged: std::sync::atomic::AtomicBool,
+        cleared: std::sync::atomic::AtomicBool,
+        accepted: Mutex<Vec<Instant>>,
+        /// probes refused after the first accepted rejoin (the follow round's gate asks them)
+        refused_after: std::sync::atomic::AtomicU64,
+    }
+
+    #[async_trait]
+    impl crate::log_rejoin::RejoinEnclave for Latch {
+        async fn rejoin_challenge(&self) -> Result<[u8; 32], LogError> {
+            self.challenged
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok([3; 32])
+        }
+        async fn rejoin(&self, _: &[u8]) -> Result<(), LogError> {
+            use std::sync::atomic::Ordering::SeqCst;
+            if self.cleared.load(SeqCst) {
+                return Ok(());
+            }
+            if self.challenged.swap(false, SeqCst) {
+                self.accepted.lock().unwrap().push(Instant::now());
+                if self.clears {
+                    self.cleared.store(true, SeqCst);
+                }
+                return Ok(());
+            }
+            if !self.accepted.lock().unwrap().is_empty() {
+                self.refused_after.fetch_add(1, SeqCst);
+            }
+            Err(LogError::Enclave(crate::log_client::LogOutcome::from_rc(
+                rc::AMNESIC,
+            )))
+        }
+    }
+
+    /// The follow loop over `rj` (one member of three, XRPL in sync, nothing to apply past seq 0).
+    fn latch_loop<'a>(
+        rj: &'a Latch,
+        health: &'a LogHealth,
+        e: &'a OneApply,
+        net: &'a Serves,
+        x: &'a FixedXrpl,
+        d: &tempfile::TempDir,
+    ) -> impl std::future::Future<Output = ()> + 'a {
+        let me = PeerId::random();
+        let members = vec![me, PeerId::random(), PeerId::random()];
+        let f = Follower::new(
+            FollowerCfg::default(),
+            other_members(&members, &me),
+            LogStore::open(d.path()).unwrap(),
+        );
+        let (tx, rx) = mpsc::channel(16);
+        let parts = LoopParts {
+            enclave: e,
+            net,
+            xrpl: x,
+            health,
+            me,
+            tick: Duration::from_millis(50),
+            rejoin_enclave: rj,
+            rejoin_net: net,
+            peers: other_members(&members, &me),
+            election: None,
+            producer: None,
+            xfer: None,
+            proposals: None,
+            proposal_drops: None,
+            quiesce: Default::default(),
+            allowlist: None,
+        };
+        let run = run_follower(
+            f,
+            ViewBook::new(me, members, 16),
+            SyncGate::new(Default::default()),
+            rx,
+            parts,
+        );
+        async move {
+            let _keep = tx;
+            run.await
+        }
+    }
+
+    /// #189: a rejoin round that ends Accepted while its rejoin ended the amnesia at once records
+    /// "amnesic" (an accepted round is still catching up, as far as the round knows). The follow round's
+    /// local probe sees the enclave out of amnesia right after, and the status shows that at once, not
+    /// at the next rejoin round (`off_recheck`, 5 s later).
+    #[tokio::test]
+    async fn the_status_leaves_amnesia_right_after_an_accepted_round_that_ended_it() {
+        let d = tempfile::tempdir().unwrap();
+        let health = LogHealth::new("follow");
+        let e = OneApply {
+            code: 0,
+            seq: Mutex::new(0),
+        };
+        let net = Serves::default();
+        let x: FixedXrpl = synced().into();
+        let rj = Latch {
+            clears: true,
+            ..Latch::default()
+        };
+        let run = latch_loop(&rj, &health, &e, &net, &x, &d);
+        tokio::pin!(run);
+        let bound = Duration::from_secs(2);
+        assert!(bound < crate::log_rejoin::Rejoiner::new(Instant::now()).off_recheck);
+        tokio::select! {
+            _ = &mut run => panic!("the loop ended"),
+            _ = async {
+                let t0 = Instant::now();
+                let at = loop {
+                    if let Some(t) = rj.accepted.lock().unwrap().first().copied() {
+                        break t;
+                    }
+                    assert!(t0.elapsed() < Duration::from_secs(5), "no rejoin was accepted");
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                };
+                loop {
+                    let s = health.snapshot();
+                    if !s.amnesic {
+                        assert!(s.amnesic_age_ms < 5_000, "{s:?}");
+                        break;
+                    }
+                    assert!(
+                        at.elapsed() < bound,
+                        "the status still says amnesic {:?} after the accepted round that ended the amnesia: {s:?}",
+                        at.elapsed()
+                    );
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                assert_eq!(rj.accepted.lock().unwrap().len(), 1, "one rejoin round so far");
+            } => {}
+        }
+    }
+
+    /// #189, the conservative direction: while the enclave stays amnesic after an accepted rejoin (its
+    /// target not reached), the follow round's probe keeps seeing it amnesic and the status never says
+    /// otherwise, at any moment it is read.
+    #[tokio::test]
+    async fn the_status_never_leaves_amnesia_while_the_enclave_is_amnesic() {
+        let d = tempfile::tempdir().unwrap();
+        let health = LogHealth::new("follow");
+        let e = OneApply {
+            code: 0,
+            seq: Mutex::new(0),
+        };
+        let net = Serves::default();
+        let x: FixedXrpl = synced().into();
+        let rj = Latch::default();
+        let run = latch_loop(&rj, &health, &e, &net, &x, &d);
+        tokio::pin!(run);
+        tokio::select! {
+            _ = &mut run => panic!("the loop ended"),
+            _ = async {
+                let t0 = Instant::now();
+                let mut reads = 0u64;
+                while t0.elapsed() < Duration::from_secs(3) {
+                    let s = health.snapshot();
+                    assert!(s.amnesic, "the status left amnesia while the enclave is amnesic: {s:?}");
+                    reads += 1;
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+                assert!(reads > 100, "{reads} reads");
+            } => {}
+        }
+        assert!(
+            !rj.accepted.lock().unwrap().is_empty(),
+            "a rejoin was accepted"
+        );
+        assert!(
+            rj.refused_after.load(std::sync::atomic::Ordering::SeqCst) >= 5,
+            "the follow rounds probed the enclave after the accepted rejoin"
+        );
+        assert!(health.snapshot().amnesic);
+    }
+
+    /// #189: a follower (`me`, of `me`, `a`, `b`) whose enclave NACKed the batches in `nacked`, and its
+    /// view compare; `feed` adds reports and returns the view alarms raised.
+    struct ViewRig {
+        me: PeerId,
+        a: PeerId,
+        b: PeerId,
+        f: Follower,
+        views: ViewBook,
+        health: LogHealth,
+        _d: tempfile::TempDir,
+    }
+
+    impl ViewRig {
+        fn new(nacked: &[(u64, [u8; 32])]) -> Self {
+            let (me, a, b) = (PeerId::random(), PeerId::random(), PeerId::random());
+            let d = tempfile::tempdir().unwrap();
+            let f = Follower::new(
+                FollowerCfg::default(),
+                vec![a, b],
+                LogStore::open(d.path()).unwrap(),
+            );
+            for (seq, chain) in nacked {
+                f.witness_book().note_nacked(*seq, *chain);
+            }
+            Self {
+                me,
+                a,
+                b,
+                f,
+                views: ViewBook::new(me, vec![me, a, b], 64),
+                health: LogHealth::new("follow"),
+                _d: d,
+            }
+        }
+
+        /// `who` reports batch `chain` at `seq` (the state digest follows the batch).
+        fn feed(&mut self, who: PeerId, seq: u64, chain: [u8; 32]) -> Vec<String> {
+            let r = ViewReport {
+                seq,
+                chain_hash: chain,
+                digest: chain,
+            };
+            let ev = self.views.add(who, r, 10);
+            on_view_events(&mut self.f, &self.views, &self.health, ev);
+            self.f
+                .take_alarms()
+                .iter()
+                .map(|a| format!("{a:?}"))
+                .filter(|a| a.starts_with("View"))
+                .collect()
+        }
+    }
+
+    const RETIRED: [u8; 32] = [0xAA; 32];
+    const CERTIFIED: [u8; 32] = [0xC0; 32];
+
+    /// #189: after a member retires its uncertified batch at a seq (this node's enclave NACKed it), the
+    /// reports around it raise no view alarm: the peer that still reports the retired batch (odd), the
+    /// same peer reporting the certified batch once reinstalled (two views), and a three-way split whose
+    /// third view is the retired batch. These alarms never halt anything; the commit hold is unchanged.
+    #[test]
+    fn no_view_alarm_for_the_batch_a_retire_resolved() {
+        let mut r = ViewRig::new(&[(5, RETIRED), (6, [0xAB; 32])]);
+        let (me, a, b) = (r.me, r.a, r.b);
+        // seq 5: `a` holds the batch it retires, the others the certified one
+        assert_eq!(r.feed(a, 5, RETIRED), Vec::<String>::new());
+        assert_eq!(r.feed(me, 5, CERTIFIED), Vec::<String>::new());
+        assert_eq!(
+            r.feed(b, 5, CERTIFIED),
+            Vec::<String>::new(),
+            "a peer odd only by the retired batch raises no alarm"
+        );
+        // `a` retired it and was reinstalled: it reports the certified batch at 5
+        assert_eq!(
+            r.feed(a, 5, CERTIFIED),
+            Vec::<String>::new(),
+            "a peer that moved off the retired batch raises no alarm"
+        );
+        // seq 6: three views, one of them the retired batch there
+        assert_eq!(r.feed(a, 6, [0xAB; 32]), Vec::<String>::new());
+        assert_eq!(r.feed(b, 6, [0xB0; 32]), Vec::<String>::new());
+        assert_eq!(
+            r.feed(me, 6, [0xD0; 32]),
+            Vec::<String>::new(),
+            "a split made by the retired batch raises no alarm"
+        );
+        assert_eq!(r.f.halted(), None);
+    }
+
+    /// #189, the negative side: the quieting is that batch at that seq only. A peer reporting two
+    /// views at another seq, a peer that moved ONTO the retired batch from another one, a peer odd by
+    /// another batch at the retired seq, a split with no retired report, and the retired chain hash at
+    /// another seq all still alarm.
+    #[test]
+    fn a_view_difference_beside_a_retired_batch_still_alarms() {
+        let mut r = ViewRig::new(&[(5, RETIRED), (7, RETIRED), (8, RETIRED)]);
+        let (me, a, b) = (r.me, r.a, r.b);
+        let eq = |p: PeerId, seq: u64| {
+            format!("ViewEquivocation {{ seq: {seq}, peer: PeerId(\"{p}\") }}")
+        };
+        let odd =
+            |p: PeerId, seq: u64| format!("ViewPeerOdd {{ seq: {seq}, peer: PeerId(\"{p}\") }}");
+        // another seq: two views from `a`
+        assert!(r.feed(a, 4, [0x41; 32]).is_empty());
+        assert_eq!(
+            r.feed(a, 4, [0x42; 32]),
+            vec![eq(a, 4)],
+            "a genuine equivocation at another seq alarms"
+        );
+        // the retired seq, another batch: `b` reported the certified batch first, then the retired one
+        assert!(r.feed(b, 5, CERTIFIED).is_empty());
+        assert_eq!(
+            r.feed(b, 5, RETIRED),
+            vec![eq(b, 5)],
+            "a peer that moved onto the retired batch alarms"
+        );
+        // the retired seq 7, a peer odd by another batch
+        assert!(r.feed(a, 7, [0x71; 32]).is_empty());
+        assert!(r.feed(me, 7, CERTIFIED).is_empty());
+        assert_eq!(
+            r.feed(b, 7, CERTIFIED),
+            vec![odd(a, 7)],
+            "a peer odd by another batch at the retired seq alarms"
+        );
+        // the retired seq 8, a split with no retired report
+        assert!(r.feed(a, 8, [0x81; 32]).is_empty());
+        assert!(r.feed(b, 8, [0x82; 32]).is_empty());
+        assert_eq!(
+            r.feed(me, 8, [0x83; 32]),
+            vec!["ViewSplit { seq: 8 }".to_string()],
+            "a split with no retired report alarms"
+        );
+        // the retired chain hash at another seq (9) is not the retired batch
+        assert!(r.feed(a, 9, RETIRED).is_empty());
+        assert_eq!(
+            r.feed(a, 9, CERTIFIED),
+            vec![eq(a, 9)],
+            "the retired chain hash at another seq alarms"
+        );
     }
 
     #[async_trait]

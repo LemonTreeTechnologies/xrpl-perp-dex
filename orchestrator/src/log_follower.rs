@@ -106,11 +106,19 @@ type SeqChain = (u64, [u8; 32]);
 /// over such a batch is not asked of the enclave, because this node applies the batch on that share
 /// (the witnessed apply) instead, and a NACK signed first would leave the batch neither certifiable nor
 /// retirable.
+///
+/// #189: the same server notes here every batch its enclave signed a NACK over (`nacked`). That NACK
+/// is this node's enclave declaring it will never sign that batch: the batch is being retired, and the
+/// view compare raises no alarm for a member's report of exactly that batch at that seq.
 #[derive(Debug, Clone, Default)]
 pub struct WitnessBook(
     std::sync::Arc<std::sync::Mutex<HashSet<SeqChain>>>,
     std::sync::Arc<std::sync::atomic::AtomicU64>,
+    std::sync::Arc<std::sync::Mutex<std::collections::BTreeSet<SeqChain>>>,
 );
+
+/// #189: at most this many NACKed batches are remembered (the lowest seqs leave first).
+const NACKED_MAX: usize = 256;
 
 impl WitnessBook {
     /// The NACK server's rule: true (and counted) iff this node holds a witness for `batch`, so its
@@ -151,6 +159,26 @@ impl WitnessBook {
     fn keep_above(&self, anchor: u64) {
         if let Ok(mut b) = self.0.lock() {
             b.retain(|(q, _)| *q > anchor);
+        }
+    }
+    /// #189: the NACK server's note: this node's enclave signed a NACK over the batch at `seq` with
+    /// chain hash `chain`.
+    pub fn note_nacked(&self, seq: u64, chain: [u8; 32]) {
+        if let Ok(mut b) = self.2.lock() {
+            b.insert((seq, chain));
+            while b.len() > NACKED_MAX {
+                b.pop_first();
+            }
+        }
+    }
+    /// #189: whether this node's enclave signed a NACK over exactly that batch (seq and chain hash).
+    pub fn nacked(&self, seq: u64, chain: &[u8; 32]) -> bool {
+        self.2.lock().is_ok_and(|b| b.contains(&(seq, *chain)))
+    }
+    /// Keep only the NACKed batches above `floor` (the view compare's window below this node's head).
+    fn keep_nacked_above(&self, floor: u64) {
+        if let Ok(mut b) = self.2.lock() {
+            b.retain(|(q, _)| *q > floor);
         }
     }
 }
@@ -1591,6 +1619,7 @@ impl Follower {
         let anchor = self.anchor();
         self.witnesses.retain(|&q, _| q > anchor);
         self.witness_book.keep_above(anchor);
+        self.witness_book.keep_nacked_above(floor);
         self.announced.retain(|&q, _| q > floor);
         self.pending_certs.retain(|&q, _| q > floor);
         self.raised.retain(|a| match a {
