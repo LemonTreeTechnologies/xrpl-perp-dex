@@ -54,6 +54,48 @@ pub trait Enclave: Send + Sync {
     ) -> Result<(), LogError>;
 }
 
+/// A peer's APPLIED share the enclave has not checked yet. It cannot be collected (see [`check_share`]).
+#[derive(Debug, Clone)]
+pub struct UncheckedShare {
+    share: Share,
+    author: PeerId,
+}
+
+impl UncheckedShare {
+    pub fn seq(&self) -> u64 {
+        self.share.seq
+    }
+}
+
+/// A peer's APPLIED share the enclave verified. The field is private: only [`check_share`] makes one.
+#[derive(Debug, Clone)]
+pub struct CheckedShare(Share);
+
+/// The enclave's verdict on one peer share.
+#[derive(Debug, Clone)]
+pub enum ShareCheck {
+    Verified(CheckedShare),
+    Bad { seq: u64, author: PeerId },
+}
+
+/// Check one peer's APPLIED share in the enclave (on its own, not at quorum). Holds no follower state, so
+/// the node loop runs it in flight beside its other branches. The assembled certificate is checked again
+/// at quorum before it is stored, against the enclave's state at that moment.
+pub async fn check_share(enclave: &dyn Enclave, u: UncheckedShare) -> ShareCheck {
+    let s = u.share;
+    let one = crate::quorum_bundle::build(&[(s.pubkey.to_vec(), s.der.clone())]);
+    match enclave
+        .check_applied(s.seq, s.term, &s.chain_hash, &s.view, &one, false)
+        .await
+    {
+        Ok(()) => ShareCheck::Verified(CheckedShare(s)),
+        Err(_) => ShareCheck::Bad {
+            seq: s.seq,
+            author: u.author,
+        },
+    }
+}
+
 /// What the follower needs from the network.
 #[async_trait]
 pub trait Net: Send + Sync {
@@ -562,8 +604,21 @@ impl Follower {
         });
     }
 
-    /// A message from a member peer (already gated by the transport).
+    /// A message from a member peer (already gated by the transport), with a peer's APPLIED share checked
+    /// in the enclave inline. The node loop uses [`Follower::on_inbound_deferred`] instead, so that a
+    /// slow enclave does not hold its inbound branch.
     pub async fn on_inbound(&mut self, enclave: &dyn Enclave, m: LogInbound) {
+        if let Some(u) = self.on_inbound_deferred(m) {
+            let c = check_share(enclave, u).await;
+            self.on_share_checked(enclave, c).await;
+        }
+    }
+
+    /// A message from a member peer, handled WITHOUT an enclave call. A peer's APPLIED share within the
+    /// window is returned unchecked: it reaches the collector only through [`check_share`] and
+    /// [`Follower::on_share_checked`] (the collector takes a [`CheckedShare`], which only `check_share`
+    /// makes), so no share is counted toward a certificate before the enclave verified it.
+    pub fn on_inbound_deferred(&mut self, m: LogInbound) -> Option<UncheckedShare> {
         match m.msg {
             Parsed::Announce(a) => {
                 if self.in_window(a.seq) && Some(a.seq) > self.max_announced {
@@ -581,27 +636,32 @@ impl Follower {
             | Parsed::ShareRequest(_)
             | Parsed::Propose { .. } => {}
             Parsed::Applied(s) => {
-                if !self.in_window(s.seq) {
-                    return;
-                }
-                let one = crate::quorum_bundle::build(&[(s.pubkey.to_vec(), s.der.clone())]);
-                if enclave
-                    .check_applied(s.seq, s.term, &s.chain_hash, &s.view, &one, false)
-                    .await
-                    .is_err()
-                {
-                    self.raise(Alarm::BadShare {
-                        seq: s.seq,
+                if self.in_window(s.seq) {
+                    return Some(UncheckedShare {
+                        share: s,
                         author: m.author,
                     });
-                    return;
                 }
-                self.collect(enclave, s).await;
+            }
+        }
+        None
+    }
+
+    /// The enclave's verdict on a peer's share ([`check_share`]): a share that did not verify raises
+    /// BadShare and is dropped; a verified one is collected if it is still in the window.
+    pub async fn on_share_checked(&mut self, enclave: &dyn Enclave, c: ShareCheck) {
+        match c {
+            ShareCheck::Bad { seq, author } => self.raise(Alarm::BadShare { seq, author }),
+            ShareCheck::Verified(CheckedShare(s)) => {
+                if self.in_window(s.seq) {
+                    self.collect(enclave, s).await;
+                }
             }
         }
     }
 
-    /// Add a verified share; store the certificate once it verifies at quorum.
+    /// Add a verified share (a peer's checked one, or this node's own); store the certificate once it
+    /// verifies at quorum.
     async fn collect(&mut self, enclave: &dyn Enclave, s: Share) {
         let (seq, term, chain, view) = (s.seq, s.term, s.chain_hash, s.view);
         match self.collector.add(s, self.anchor()) {
@@ -783,15 +843,18 @@ impl Follower {
         rec: LogRecord,
         out: Applied,
     ) -> Step {
-        self.finish_applied(enclave, net, rec, out).await
+        self.finish_applied(enclave, net, rec, out, None).await
     }
 
+    /// `caught_up`: the quorum certificate the enclave accepted in THIS apply (a STALE batch retried
+    /// with a fetched certificate), stored with the record. Never one that was only fetched.
     async fn finish_applied(
         &mut self,
         enclave: &dyn Enclave,
         net: &dyn Net,
         rec: LogRecord,
         out: Applied,
+        caught_up: Option<Cert>,
     ) -> Step {
         let seq = rec.seq;
         // Durable FIRST: only the proof `put` returns can be announced or signed for.
@@ -832,7 +895,9 @@ impl Follower {
                 ),
             }
         }
-        if let Some(cert) = self.pending_certs.remove(&seq) {
+        // after the durable `put`: a certificate is stored only beside its record
+        let pending = self.pending_certs.remove(&seq);
+        if let Some(cert) = caught_up.or(pending) {
             if let Err(e) = self.store.put_cert(seq, &cert) {
                 tracing::error!(seq, "storing a certificate: {e:#}");
             }
@@ -927,6 +992,9 @@ impl Follower {
                 }
             };
             let mut outcome = self.apply(enclave, &rec, cert.as_ref()).await;
+            // this copy was STALE without a certificate and the enclave applied it WITH the fetched one:
+            // the enclave accepted that certificate at quorum in this very apply
+            let mut retried_with_fetched = false;
             if matches!(outcome, Err(LogError::Enclave(LogOutcome::Transient(c))) if c == crate::log_client::rc::STALE)
                 && cert.is_none()
             {
@@ -936,13 +1004,19 @@ impl Follower {
                 }
                 if cert.is_some() {
                     outcome = self.apply(enclave, &rec, cert.as_ref()).await;
+                    retried_with_fetched = true;
                 }
             }
             match outcome {
                 Ok(applied) => {
                     // catching up: the next seq is asked for at once, announced or not
                     self.last_probe = None;
-                    return self.finish_applied(enclave, net, rec, applied).await;
+                    // store the catch-up certificate only when THIS apply accepted it; a failed apply
+                    // never reaches here, so a certificate it was handed is dropped with it
+                    let caught_up = if retried_with_fetched { cert } else { None };
+                    return self
+                        .finish_applied(enclave, net, rec, applied, caught_up)
+                        .await;
                 }
                 Err(LogError::Enclave(o)) => match o {
                     LogOutcome::Ok | LogOutcome::AlreadyApplied => {
@@ -1714,6 +1788,181 @@ mod tests {
         let applies = e.applies.lock().unwrap();
         assert_eq!(applies.last().unwrap().1, cert);
         assert!(applies.iter().all(|(_, c)| c != &bogus));
+    }
+
+    /// A certificate file for `seq` as a peer serves it.
+    fn cert_file_for(seq: u64, view: [u8; 32], bundle: &[u8]) -> Vec<u8> {
+        let d = tempfile::tempdir().unwrap();
+        let mut st = LogStore::open(d.path()).unwrap();
+        st.put(&rec(seq)).unwrap();
+        st.put_cert(
+            seq,
+            &Cert {
+                view,
+                bundle: bundle.to_vec(),
+            },
+        )
+        .unwrap();
+        std::fs::read(d.path().join(format!("{seq:020}.cert"))).unwrap()
+    }
+
+    /// Only the empty-certificate apply is STALE; the rest applies when `copy_ok` accepts the copy.
+    fn stale_rule(copy_ok: fn(&ApplyInput<'_>) -> bool) -> ApplyRule {
+        Box::new(move |_, i| {
+            if i.cert_bundle.is_empty() {
+                Err(rc::STALE)
+            } else if copy_ok(i) {
+                Ok(vec![])
+            } else {
+                Err(rc::BAD_SIG)
+            }
+        })
+    }
+
+    #[tokio::test]
+    async fn the_catch_up_certificate_is_stored_and_final_seq_advances_through_the_catch_up() {
+        let mut s = setup(FollowerCfg::default());
+        let a = s.peers[0];
+        const CV: [u8; 32] = [0xc7; 32];
+        let cert = vec![0xc1; 40];
+        let mut net = FakeNet::new(dir(&s));
+        for q in 1..=3 {
+            net = net.serve(FetchKind::Record, q, a, file(q)).serve(
+                FetchKind::Cert,
+                q,
+                a,
+                cert_file_for(q, CV, &cert),
+            );
+        }
+        let e = FakeEnclave::new(stale_rule(|_| true));
+        e.good.lock().unwrap().insert(cert.clone());
+        for q in 1..=3 {
+            assert_eq!(
+                s.f.step(&e, &net, Instant::now()).await,
+                Step::Applied { seq: q }
+            );
+            assert_eq!(
+                s.f.store().get_cert(q).unwrap(),
+                Some(Cert {
+                    view: CV,
+                    bundle: cert.clone()
+                }),
+                "the certificate the catch-up apply accepted is stored with its record"
+            );
+            assert_eq!(s.f.final_seq(), Some(q));
+        }
+        // no further fetch was needed: each certificate came with its apply
+        assert_eq!(
+            net.fetches
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|f| f.0 == FetchKind::Cert)
+                .count(),
+            3
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_apply_with_a_fetched_certificate_stores_no_certificate() {
+        // Every copy fails even with the verified certificate: nothing is stored, and the certificate is
+        // not kept for later either (the next step fetches it again).
+        let mut s = setup(FollowerCfg {
+            idle_probe: Duration::ZERO,
+            ..FollowerCfg::default()
+        });
+        let a = s.peers[0];
+        let cert = vec![0xc1; 40];
+        let net = FakeNet::new(dir(&s))
+            .serve(FetchKind::Record, 1, a, file(1))
+            .serve(FetchKind::Cert, 1, a, cert_file_for(1, VIEW, &cert));
+        let e = FakeEnclave::new(stale_rule(|_| false));
+        e.good.lock().unwrap().insert(cert.clone());
+        s.f.step(&e, &net, Instant::now()).await;
+        assert_eq!(s.f.store().last_seq(), None);
+        assert_eq!(s.f.store().get_cert(1).unwrap(), None::<Cert>);
+        assert!(
+            s.f.pending_certs.is_empty(),
+            "a refused certificate is not kept"
+        );
+
+        // The certificate was handed to an apply that FAILED (peer a's copy), and the next copy (peer b's)
+        // applied with it outright, never STALE-then-retried: that apply is not the one the certificate was
+        // accepted in, so it is not stored. The record is; the sweep certifies it later.
+        let mut s = setup(FollowerCfg::default());
+        let (a, b) = (s.peers[0], s.peers[1]);
+        let mut wrong = rec(1);
+        wrong.sig_bundle = vec![1; 72];
+        let net = FakeNet::new(dir(&s))
+            .serve(FetchKind::Record, 1, a, encode_record(&wrong).unwrap())
+            .serve(FetchKind::Record, 1, b, file(1))
+            .serve(FetchKind::Cert, 1, a, cert_file_for(1, VIEW, &cert));
+        let e = FakeEnclave::new(stale_rule(|i| i.sig_bundle == [7; 72]));
+        e.good.lock().unwrap().insert(cert.clone());
+        assert_eq!(
+            s.f.step(&e, &net, Instant::now()).await,
+            Step::Applied { seq: 1 }
+        );
+        assert_eq!(
+            e.applies.lock().unwrap().len(),
+            3,
+            "a's copy STALE, a's copy with the certificate refused, b's copy applied"
+        );
+        assert_eq!(s.f.store().last_seq(), Some(1));
+        assert_eq!(s.f.store().get_cert(1).unwrap(), None::<Cert>);
+        assert_eq!(s.f.final_seq(), None);
+    }
+
+    #[tokio::test]
+    async fn a_deferred_share_is_never_counted_until_the_enclave_checked_it() {
+        let (mut s, e) = applied_one(true).await;
+        let (a, b) = (s.peers[0], s.peers[1]);
+        // Queued but not checked: nothing reaches the collector, and the enclave was not asked.
+        let checks = *e.checks.lock().unwrap();
+        let ua =
+            s.f.on_inbound_deferred(LogInbound {
+                author: a,
+                msg: Parsed::Applied(share(1, 0xee)),
+            })
+            .unwrap();
+        let ub =
+            s.f.on_inbound_deferred(LogInbound {
+                author: b,
+                msg: Parsed::Applied(share(1, 0xb1)),
+            })
+            .unwrap();
+        assert_eq!(*e.checks.lock().unwrap(), checks);
+        assert_eq!(s.f.store().get_cert(1).unwrap(), None::<Cert>);
+        // 0xee fails its check (an alarm, not counted); 0xb1 passes. The bundle 0xee+0xb1 would verify at
+        // quorum here, so a counted unchecked share would make a certificate.
+        e.good.lock().unwrap().insert(bundle(&[0xee, 0xb1], 1));
+        e.good.lock().unwrap().insert(bundle(&[0xb1, 0xee], 1));
+        let ca = check_share(&e, ua).await;
+        s.f.on_share_checked(&e, ca).await;
+        let cb = check_share(&e, ub).await;
+        s.f.on_share_checked(&e, cb).await;
+        assert_eq!(
+            s.f.store().get_cert(1).unwrap(),
+            None::<Cert>,
+            "a share that failed its check was counted"
+        );
+        assert_eq!(
+            s.f.take_alarms(),
+            vec![Alarm::BadShare { seq: 1, author: a }]
+        );
+        // a checked share from a completes it
+        let ua =
+            s.f.on_inbound_deferred(LogInbound {
+                author: a,
+                msg: Parsed::Applied(share(1, 0xa1)),
+            })
+            .unwrap();
+        let ca = check_share(&e, ua).await;
+        s.f.on_share_checked(&e, ca).await;
+        assert_eq!(
+            s.f.store().get_cert(1).unwrap().map(|c| c.bundle),
+            Some(bundle(&[0xb1, 0xa1], 1))
+        );
     }
 
     #[tokio::test]

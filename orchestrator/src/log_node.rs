@@ -8,7 +8,7 @@
 //! running node without them exits the moment its enclave enters log mode.
 
 use crate::log_client::{ApplyInput, Head, LogClient, LogError, Probe};
-use crate::log_follower::{Alarm, Enclave, Follower, Net, Step};
+use crate::log_follower::{Alarm, Enclave, Follower, Net, ShareCheck, Step, UncheckedShare};
 use crate::log_sync::{ServerInfo, SyncGate, SyncStatus, SyncVerdict};
 use crate::log_transport::{LogInbound, LogOutbound, Outgoing};
 use crate::log_view::{ViewBook, ViewEvent};
@@ -1205,7 +1205,9 @@ fn on_view_events(f: &mut Follower, health: &LogHealth, events: Vec<ViewEvent>) 
 
 /// Drive the follower. Peer messages are handled as they arrive (view reports go to the view compare).
 /// On each tick: if this node's XRPL node is not in sync, wait; otherwise step, and after an applied
-/// entry report this node's view, then step again at once (catching up) until there is nothing to apply.
+/// entry report this node's view. A round takes at most `FOLLOW_STEPS_PER_ROUND` applied steps and then
+/// re-arms itself at once, so catching up never holds the loop: ticks, peer messages and the producer
+/// get their turns between the steps.
 pub async fn run_follower(
     mut f: Follower,
     mut views: ViewBook,
@@ -1251,9 +1253,20 @@ pub async fn run_follower(
     let mut xfer_run: Option<XferRun<'_>> = None;
     let mut xfer_installed: Option<crate::log_xfer::Installed> = None;
     let mut xfer_next = Instant::now();
+    // Peer shares wait here for their enclave check, which runs IN FLIGHT (one at a time): a slow enclave
+    // must not hold the inbound branch, or the transport's log queue fills and drops messages.
+    let mut share_queue: std::collections::VecDeque<UncheckedShare> =
+        std::collections::VecDeque::new();
+    let mut share_check: Option<ShareCheckRun<'_>> = None;
+    let mut share_drops: u64 = 0;
     loop {
         // the election task sees halts, sync and amnesia as they change
         el.push(link.as_ref(), &f);
+        if share_check.is_none() {
+            if let Some(u) = share_queue.pop_front() {
+                share_check = Some(Box::pin(crate::log_follower::check_share(p.enclave, u)));
+            }
+        }
         tokio::select! {
             m = inbound.recv() => { let _stall = StallGuard::new("inbound");
                 if let Some(x) = &m {
@@ -1284,7 +1297,18 @@ pub async fn run_follower(
                     if let (Parsed::Applied(s), Some(l)) = (&m.msg, link.as_ref()) {
                         let _ = l.ctrl.try_send(ElectCtrl::ObserveTerm(s.term));
                     }
-                    f.on_inbound(p.enclave, m).await;
+                    // a peer's share is only queued here: it is checked in the enclave (in flight) before
+                    // it is collected
+                    if let Some(u) = f.on_inbound_deferred(m) {
+                        if share_queue.len() < SHARE_CHECK_QUEUE {
+                            share_queue.push_back(u);
+                        } else {
+                            share_drops = share_drops.saturating_add(1);
+                            if share_drops.is_power_of_two() {
+                                tracing::warn!(seq = u.seq(), dropped = share_drops, "log: share check queue full; a peer share is dropped (the certificate sweep recovers it)");
+                            }
+                        }
+                    }
                     p.health.record(&mut f, None, None, views.hold());
                 }
                 None => {
@@ -1370,6 +1394,12 @@ pub async fn run_follower(
                     }
                 }
             }
+            c = async { share_check.as_mut().expect("guarded").await }, if share_check.is_some() => {
+                share_check = None;
+                let _stall = StallGuard::new("share");
+                f.on_share_checked(p.enclave, c).await;
+                p.health.record(&mut f, None, None, views.hold());
+            }
             r = async { xfer_run.as_mut().expect("guarded").await }, if xfer_run.is_some() => {
                 xfer_run = None;
                 let _stall = StallGuard::new("xfer");
@@ -1417,6 +1447,7 @@ pub async fn run_follower(
                     continue;
                 }
                 f.set_leading(link.as_ref().is_some_and(|l| l.leadership.borrow().producing));
+                let mut applied = 0usize;
                 loop {
                     let step = f.step(p.enclave, p.net, Instant::now()).await;
                     if let Step::Applied { seq } = step {
@@ -1436,6 +1467,12 @@ pub async fn run_follower(
                     }
                     p.health.record(&mut f, Some(&step), head.as_ref(), views.hold());
                     if !matches!(step, Step::Applied { .. }) || f.halted().is_some() {
+                        break;
+                    }
+                    applied = applied.saturating_add(1);
+                    if applied >= FOLLOW_STEPS_PER_ROUND {
+                        // yield the loop to tick, inbound and produce; the next round starts at once
+                        xrpl_check = Some(p.xrpl.server_info());
                         break;
                     }
                 }
@@ -1512,6 +1549,22 @@ impl LeftOpen {
 /// A node-loop branch that runs longer than this is logged: the loop is one task, so while one branch
 /// awaits (a peer fetch, the enclave) the producer and the follower both wait.
 const LOOP_STALL_WARN: Duration = Duration::from_secs(2);
+
+/// Applied steps one follow round takes before it yields the node loop. A follower that is behind gets
+/// `Applied` from every step, so an unbounded round never returned: the tick (rejoin, R5', certificate
+/// sweep), inbound and produce branches starved, and final_seq froze. One step is already a full enclave
+/// apply (with its seal), so a count of one bounds the round by one apply's latency whatever the enclave's
+/// speed, and it does not depend on the clock. The next round is re-armed at once (the XRPL sync check is
+/// started again), so catching up still moves one seq per loop turn without waiting for a tick.
+const FOLLOW_STEPS_PER_ROUND: usize = 1;
+
+/// Peer APPLIED shares waiting for their enclave check. The inbound branch only queues them; one check
+/// runs in flight beside the loop. A share that finds the queue full is dropped like one the transport
+/// dropped: the certificate sweep (F4) and the share re-send recover it.
+const SHARE_CHECK_QUEUE: usize = 64;
+
+type ShareCheckRun<'a> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = ShareCheck> + Send + 'a>>;
 
 /// Logs, when dropped, a node-loop branch that ran longer than [`LOOP_STALL_WARN`].
 struct StallGuard {
@@ -3083,6 +3136,375 @@ mod tests {
     async fn a_fenced_halt_is_halted_but_not_diverged() {
         let s = run_until(rc::FENCED, Duration::from_millis(5), |s| s.halted.is_some()).await;
         assert_eq!((s.halted, s.diverged), (Some(rc::FENCED), false));
+    }
+
+    // ---- follower catch-up liveness: a slow enclave, a node many batches behind ----
+
+    const CATCH_TERM: u64 = 7;
+
+    fn catch_rec(seq: u64) -> LogRecord {
+        let mut batch = vec![0u8; 108];
+        batch[2] = seq as u8;
+        batch[100..108].copy_from_slice(&CATCH_TERM.to_be_bytes());
+        LogRecord {
+            seq,
+            chain_hash: [seq as u8; 32],
+            market_id: 0,
+            batch,
+            quote_blob: vec![9; 40],
+            side_blobs: vec![],
+            sig_bundle: vec![7; 72],
+        }
+    }
+
+    /// A slow enclave at seq 0. `stale`: a batch applies only with a certificate (the node is far
+    /// behind). Every apply takes `apply_delay`, every single-share check `share_delay`. A single share
+    /// equal to `bad` fails its check; quorum checks pass and their bundles are recorded.
+    #[derive(Default)]
+    struct Slow {
+        seq: Mutex<u64>,
+        stale: bool,
+        apply_delay: Duration,
+        share_delay: Duration,
+        bad: Option<Vec<u8>>,
+        builder_polls: Mutex<u64>,
+        quorum_bundles: Mutex<Vec<Vec<u8>>>,
+    }
+
+    #[async_trait]
+    impl Enclave for Slow {
+        async fn head(&self) -> Result<Head, LogError> {
+            let seq = *self.seq.lock().unwrap();
+            Ok(Head {
+                seq,
+                t_batch: 0,
+                chain_hash: [seq as u8; 32],
+                term: 0,
+                fenced: false,
+                on: true,
+            })
+        }
+        async fn view(&self) -> Result<crate::log_client::View, LogError> {
+            let seq = *self.seq.lock().unwrap();
+            Ok(crate::log_client::View {
+                seq,
+                chain_hash: [seq as u8; 32],
+                digest: [seq as u8; 32],
+            })
+        }
+        async fn builder_open(&self) -> Result<bool, LogError> {
+            // polled only by the tick branch: the count shows the tick ran
+            *self.builder_polls.lock().unwrap() += 1;
+            Ok(false)
+        }
+        async fn apply(&self, i: &ApplyInput<'_>) -> Result<crate::log_client::Applied, LogError> {
+            tokio::time::sleep(self.apply_delay).await;
+            if self.stale && i.cert_bundle.is_empty() {
+                return Err(LogError::Enclave(crate::log_client::LogOutcome::from_rc(
+                    rc::STALE,
+                )));
+            }
+            *self.seq.lock().unwrap() += 1;
+            Ok(crate::log_client::Applied {
+                share: vec![],
+                view: None,
+            })
+        }
+        async fn check_applied(
+            &self,
+            _: u64,
+            _: u64,
+            _: &[u8; 32],
+            _: &[u8; 32],
+            b: &[u8],
+            quorum: bool,
+        ) -> Result<(), LogError> {
+            if quorum {
+                self.quorum_bundles.lock().unwrap().push(b.to_vec());
+                return Ok(());
+            }
+            tokio::time::sleep(self.share_delay).await;
+            if self.bad.as_deref() == Some(b) {
+                return Err(LogError::Enclave(crate::log_client::LogOutcome::from_rc(
+                    rc::BAD_SIG,
+                )));
+            }
+            Ok(())
+        }
+    }
+
+    /// Every peer serves records 1..=n and, when `certs`, their certificates.
+    struct CatchNet {
+        records: HashMap<u64, Vec<u8>>,
+        certs: HashMap<u64, Vec<u8>>,
+    }
+
+    use std::collections::HashMap;
+
+    impl CatchNet {
+        fn new(n: u64, certs: bool) -> Self {
+            let d = tempfile::tempdir().unwrap();
+            let mut st = LogStore::open(d.path()).unwrap();
+            let mut records = HashMap::new();
+            let mut cs = HashMap::new();
+            for q in 1..=n {
+                st.put(&catch_rec(q)).unwrap();
+                records.insert(q, encode_record(&catch_rec(q)).unwrap());
+                if certs {
+                    st.put_cert(
+                        q,
+                        &crate::log_store::Cert {
+                            view: [q as u8; 32],
+                            bundle: vec![0xc1; 40],
+                        },
+                    )
+                    .unwrap();
+                    cs.insert(
+                        q,
+                        std::fs::read(d.path().join(format!("{q:020}.cert"))).unwrap(),
+                    );
+                }
+            }
+            Self { records, certs: cs }
+        }
+    }
+
+    #[async_trait]
+    impl Net for CatchNet {
+        async fn fetch(
+            &self,
+            kind: FetchKind,
+            seq: u64,
+            _: PeerId,
+        ) -> anyhow::Result<Option<Vec<u8>>> {
+            Ok(match kind {
+                FetchKind::Record => self.records.get(&seq).cloned(),
+                FetchKind::Cert => self.certs.get(&seq).cloned(),
+            })
+        }
+        async fn publish(&self, _: Outgoing) {}
+    }
+
+    #[async_trait]
+    impl crate::log_rejoin::RejoinNet for CatchNet {
+        async fn head_report(&self, _: PeerId, _: [u8; 32]) -> anyhow::Result<Option<Vec<u8>>> {
+            Ok(None)
+        }
+    }
+
+    /// Run the loop over `e` and `net`; `script` sees every status (every 2 ms) with the inbound sender
+    /// and returns true once the test is done.
+    async fn run_slow(
+        e: &Slow,
+        net: &CatchNet,
+        members: &[PeerId],
+        cfg: FollowerCfg,
+        tick: Duration,
+        mut script: impl FnMut(&LogStatus, &mpsc::Sender<LogInbound>) -> bool,
+    ) -> LogStatus {
+        let me = members[0];
+        let d = tempfile::tempdir().unwrap();
+        let f = Follower::new(
+            cfg,
+            other_members(members, &me),
+            LogStore::open(d.path()).unwrap(),
+        );
+        let health = LogHealth::new("follow");
+        let (tx, rx) = mpsc::channel(16);
+        let x: FixedXrpl = synced().into();
+        let rj = NoRejoin::default();
+        let parts = LoopParts {
+            enclave: e,
+            net,
+            xrpl: &x,
+            health: &health,
+            me,
+            tick,
+            rejoin_enclave: &rj,
+            rejoin_net: net,
+            peers: other_members(members, &me),
+            election: None,
+            producer: None,
+            xfer: None,
+            proposals: None,
+        };
+        let run = run_follower(
+            f,
+            ViewBook::new(me, members.to_vec(), 16),
+            SyncGate::new(Default::default()),
+            rx,
+            parts,
+        );
+        tokio::pin!(run);
+        let deadline = tokio::time::sleep(Duration::from_secs(20));
+        tokio::pin!(deadline);
+        loop {
+            tokio::select! {
+                _ = &mut run => panic!("the loop ended"),
+                _ = &mut deadline => panic!("never done: {:?}", health.snapshot()),
+                _ = tokio::time::sleep(Duration::from_millis(2)) => {
+                    let s = health.snapshot();
+                    if script(&s, &tx) {
+                        return s;
+                    }
+                }
+            }
+        }
+    }
+
+    fn announce_at(author: PeerId, seq: u64) -> LogInbound {
+        LogInbound {
+            author,
+            msg: Parsed::Announce(crate::log_wire::Announce {
+                seq,
+                chain_hash: [0; 32],
+                record_len: 0,
+                record_sha256: [0; 32],
+            }),
+        }
+    }
+
+    /// Fix 1 + fix 2 in the loop: a node N batches behind, every batch STALE (applied only with a fetched
+    /// certificate), a slow enclave, the certificate sweep effectively off. While it catches up, the tick
+    /// branch runs, a peer message is handled, and final_seq advances through the catch-up seqs.
+    #[tokio::test]
+    async fn a_node_far_behind_with_a_slow_enclave_still_ticks_hears_and_finalises() {
+        const N: u64 = 25;
+        let members = [PeerId::random(), PeerId::random(), PeerId::random()];
+        let e = Slow {
+            stale: true,
+            apply_delay: Duration::from_millis(20),
+            ..Default::default()
+        };
+        let net = CatchNet::new(N, true);
+        let cfg = FollowerCfg {
+            // the sweep never fetches here: a final seq can only come from the catch-up applies
+            cert_sweep: Duration::from_secs(3600),
+            ..FollowerCfg::default()
+        };
+        let (mut sent, mut polls_at_2) = (false, None::<u64>);
+        let (mut ticked_behind, mut heard_behind, mut final_behind) = (false, false, false);
+        let s = run_slow(
+            &e,
+            &net,
+            &members,
+            cfg,
+            Duration::from_millis(5),
+            |s, tx| {
+                let behind = s.stored_seq.is_some_and(|q| (2..N).contains(&q));
+                if behind {
+                    let polls = *e.builder_polls.lock().unwrap();
+                    let base = *polls_at_2.get_or_insert(polls);
+                    ticked_behind |= polls > base;
+                    heard_behind |= s.max_seen_seq.is_some_and(|m| m >= 200);
+                    final_behind |= s.final_seq.is_some_and(|f| f >= 1);
+                    if !sent {
+                        tx.try_send(announce_at(members[1], 200)).unwrap();
+                        sent = true;
+                    }
+                }
+                s.stored_seq == Some(N)
+            },
+        )
+        .await;
+        assert!(ticked_behind, "the tick branch never ran while catching up");
+        assert!(heard_behind, "a peer message waited for the whole catch-up");
+        assert!(final_behind, "final_seq did not move while catching up");
+        assert_eq!((s.enclave_seq, s.final_seq, s.halted), (N, Some(N), None));
+    }
+
+    /// Fix 3 in the loop: a slow per-share check does not hold the inbound branch, and a share whose check
+    /// fails is never counted: the certificate is made of checked shares only.
+    #[tokio::test]
+    async fn a_slow_share_check_does_not_hold_inbound_and_no_unchecked_share_is_counted() {
+        let members = [
+            PeerId::random(),
+            PeerId::random(),
+            PeerId::random(),
+            PeerId::random(),
+        ];
+        let mk = |k: u8| {
+            let mut v = vec![0x02];
+            v.extend([k; 32]);
+            v.push(8);
+            v.extend([0x30; 8]);
+            let (pubkey, der) = crate::log_wire::parse_sig_entry(&v).unwrap();
+            crate::log_wire::Share {
+                seq: 1,
+                term: CATCH_TERM,
+                chain_hash: [1; 32],
+                view: [1; 32],
+                pubkey,
+                der,
+            }
+        };
+        let one = |s: &crate::log_wire::Share| {
+            crate::quorum_bundle::build(&[(s.pubkey.to_vec(), s.der.clone())])
+        };
+        let (bad, b, c) = (mk(0xa1), mk(0xb1), mk(0xc1));
+        let e = Slow {
+            share_delay: Duration::from_millis(150),
+            bad: Some(one(&bad)),
+            ..Default::default()
+        };
+        let net = CatchNet::new(1, false);
+        let cfg = FollowerCfg {
+            cert_sweep: Duration::from_secs(3600),
+            ..FollowerCfg::default()
+        };
+        let (mut sent, mut heard_before_final) = (false, false);
+        let s = run_slow(
+            &e,
+            &net,
+            &members,
+            cfg,
+            Duration::from_secs(3600),
+            |s, tx| {
+                if s.stored_seq == Some(1) && !sent {
+                    for (author, sh) in [(members[1], &bad), (members[2], &b), (members[3], &c)] {
+                        tx.try_send(LogInbound {
+                            author,
+                            msg: Parsed::Applied(sh.clone()),
+                        })
+                        .unwrap();
+                    }
+                    tx.try_send(announce_at(members[1], 200)).unwrap();
+                    sent = true;
+                }
+                if s.max_seen_seq.is_some_and(|m| m >= 200) && s.final_seq.is_none() {
+                    heard_before_final = true;
+                }
+                s.final_seq == Some(1)
+            },
+        )
+        .await;
+        assert!(
+            heard_before_final,
+            "the announcement waited behind the share checks"
+        );
+        assert_eq!(s.final_seq, Some(1));
+        let (pb, pc) = (b.pubkey.to_vec(), c.pubkey.to_vec());
+        let quorum = e.quorum_bundles.lock().unwrap().clone();
+        assert!(!quorum.is_empty());
+        for q in quorum {
+            let bc = crate::quorum_bundle::build(&[
+                (pb.clone(), b.der.clone()),
+                (pc.clone(), c.der.clone()),
+            ]);
+            let cb = crate::quorum_bundle::build(&[
+                (pc.clone(), c.der.clone()),
+                (pb.clone(), b.der.clone()),
+            ]);
+            assert!(
+                q == bc || q == cb,
+                "a certificate counted a share that failed its check"
+            );
+        }
+        assert!(
+            s.recent_alarms.iter().any(|a| a.starts_with("BadShare")),
+            "{:?}",
+            s.recent_alarms
+        );
     }
 }
 
