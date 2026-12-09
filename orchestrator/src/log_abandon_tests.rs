@@ -16,8 +16,15 @@ use crate::log_client::NACK_LEN;
 /// N - 1 and its disk stalls again right there; B builds its own N (the higher term), which nobody
 /// applies while it is live; both batches leave the live window; then C's disk and A's link come back.
 /// Returns N.
+///
+/// Deterministic: C may not lead until B has built N. Once C holds N - 1 its head equals B's, so with
+/// C eligible a stall of the test task longer than the election timeout (B steps down on CheckQuorum,
+/// C's deadline has passed) lets C win the next term and build N itself; B then applies C's N live and
+/// C cosigns it: a legitimate certified N, but not the tie this shape is about. A stall with C pinned
+/// only re-elects B.
 async fn the_permanent_tie(c: &mut Cluster) -> u64 {
     let n = the_live_shape(c, Cut::Partition).await;
+    c.nodes[2].eligible = false;
     assert!(
         c.run_until(Duration::from_secs(10), |c| c.leader() == Some(1))
             .await,
@@ -36,8 +43,25 @@ async fn the_permanent_tie(c: &mut Cluster) -> u64 {
             .await,
         "B builds its own N"
     );
+    c.nodes[2].eligible = true;
     assert_ne!(c.head(1).chain, c.head(0).chain, "two batches at N");
     assert!(c.head(1).term > c.head(0).term, "B's is the higher term");
+    // the two batches at N are A's and B's own, read from their records (not assumed from the leader)
+    for (i, who) in [(0, "A"), (1, "B")] {
+        let r = c.nodes[i]
+            .f
+            .store()
+            .get(n)
+            .unwrap()
+            .expect("the holder stores its N");
+        assert_eq!(r.chain_hash, c.head(i).chain, "{who} stores its head N");
+        assert_eq!(
+            batch_signer(&r.sig_bundle, &r.chain_hash),
+            Some(MEMBERS[i]),
+            "{who} built the N it holds: {}",
+            c.diag()
+        );
+    }
     c.run_until(LAG + Duration::from_millis(300), |_| false)
         .await;
     c.nodes[2].frozen = false;
@@ -53,19 +77,57 @@ fn converged(c: &Cluster) -> bool {
 }
 
 /// RED baseline: the loop before NACK / ABANDON. Nothing breaks the tie: N is never certified, C stays
-/// at N - 1 and both holders keep their uncertified batches.
+/// at N - 1 and both holders keep their uncertified batches. Neither tied batch gains a quorum of
+/// signers, no member signs two batches at N, and no fresh N is built (each holder's own head batch is
+/// uncertified, so neither may build past it, and C, behind both, cannot win an election).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn without_retiring_the_tie_is_permanent() {
     let mut c = Cluster::new();
     c.no_abandon = true;
     let n = the_permanent_tie(&mut c).await;
+    let tied = [c.head(0).chain, c.head(1).chain];
     c.run_until(3 * LAG, |_| false).await;
     assert!(
         (0..3).all(|i| c.cert_at(i, n).is_none()),
-        "no certificate at N"
+        "no certificate at N: {}",
+        c.diag()
+    );
+    assert!(
+        c.world.quorate(n).is_empty(),
+        "no batch at N has a quorum of signers"
+    );
+    assert!(
+        c.world
+            .certified
+            .lock()
+            .unwrap()
+            .get(&n)
+            .is_none_or(|x| x.is_empty()),
+        "no certificate at N was accepted"
+    );
+    if let Some(m) = c.world.signed.lock().unwrap().get(&n) {
+        assert!(
+            m.keys().all(|ch| tied.contains(ch)),
+            "only the tied batches are signed at N"
+        );
+        for k in MEMBERS {
+            assert!(
+                m.values().filter(|s| s.contains(&k)).count() <= 1,
+                "member {k} signed two batches at N"
+            );
+        }
+    }
+    let built: Vec<usize> = (0..3)
+        .flat_map(|i| c.nodes[i].built.iter().filter(|b| b.0 == n).map(move |_| i))
+        .collect();
+    assert_eq!(
+        built,
+        vec![0, 1],
+        "N was built once by A and once by B, never afresh"
     );
     assert_eq!(c.head(2).seq, n - 1, "C is stuck at N - 1");
-    assert_ne!(c.head(0).chain, c.head(1).chain, "both holders keep theirs");
+    assert_eq!(c.head(0).chain, tied[0], "A keeps its batch");
+    assert_eq!(c.head(1).chain, tied[1], "B keeps its batch");
     c.world.check();
 }
 
