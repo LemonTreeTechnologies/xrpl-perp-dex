@@ -392,6 +392,18 @@ pub const HEAD_REPORT_LEN_V4: usize = 242;
 /// whether the reporter signed its head batch or may still sign it) before the signature entry (domain
 /// PERPLOG5-HEAD-REPORT). The host carries it unread; the rejoining enclave checks it.
 pub const HEAD_REPORT_LEN_V5: usize = 243;
+
+/// A v5 report's own head when it says MAY_SIGN 0: (seq, chain hash). The reporter's enclave sealed a
+/// promise never to sign that head before it signed the report. `None` for any other report.
+/// Layout (`perp_log_head_report_encode`): seq u64 BE at 0, term at 8, chain hash at 16..48, MAY_SIGN at 136.
+pub fn head_report_promise(r: &[u8]) -> Option<(u64, [u8; 32])> {
+    if r.len() != HEAD_REPORT_LEN_V5 || *r.get(136)? != 0 {
+        return None;
+    }
+    let seq = u64::from_be_bytes(r.get(..8)?.try_into().ok()?);
+    let chain: [u8; 32] = r.get(16..48)?.try_into().ok()?;
+    Some((seq, chain))
+}
 pub const HEAD_REPORT_CHALLENGE_LEN: usize = 32;
 
 /// A head-report answer: the peer's report, or `None` when it would not give one (not a member, its
@@ -657,6 +669,28 @@ mod tests {
         let mut r = Cursor::new(vec![0u8; 31]);
         assert!(c.read_request(&p, &mut r).await.is_err());
         assert_ne!(p, proto(), "its own protocol name");
+    }
+
+    /// The promise a v5 report carries: its head (seq BE at 0, chain at 16..48) when MAY_SIGN (offset
+    /// 136) is 0; nothing for MAY_SIGN 1 or for an earlier report length.
+    #[test]
+    fn a_v5_report_with_may_sign_0_names_its_promised_head() {
+        let mut r = vec![0u8; HEAD_REPORT_LEN_V5];
+        r[..8].copy_from_slice(&7u64.to_be_bytes());
+        r[8..16].copy_from_slice(&3u64.to_be_bytes());
+        r[16..48].copy_from_slice(&[0xab; 32]);
+        r[136] = 0;
+        assert_eq!(head_report_promise(&r), Some((7, [0xab; 32])));
+        r[136] = 1;
+        assert_eq!(head_report_promise(&r), None, "MAY_SIGN 1 promises nothing");
+        let mut v4 = r[..HEAD_REPORT_LEN_V4].to_vec();
+        v4[..8].copy_from_slice(&7u64.to_be_bytes());
+        assert_eq!(
+            head_report_promise(&v4),
+            None,
+            "a v4 report has no MAY_SIGN"
+        );
+        assert_eq!(head_report_promise(&[]), None);
     }
 
     #[tokio::test]

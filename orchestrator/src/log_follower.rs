@@ -170,8 +170,18 @@ pub struct PendingCosign {
 /// seals that as a promise never to cosign the head. That task therefore cosigns every pending batch
 /// first (the enclave seals SIGNED for it), so a promise is never made over a share this node already
 /// holds. Only a share still in flight when a member asks remains (see docs on the log's anti-rollback).
+///
+/// The same task notes here the last head this node's enclave reported MAY_SIGN 0 for (the enclave
+/// sealed a promise never to sign it); the follower reads it for the leadership step-down
+/// ([`Follower::yields_leadership`]).
 #[derive(Debug, Clone, Default)]
-pub struct CosignBook(std::sync::Arc<std::sync::Mutex<BTreeMap<u64, PendingCosign>>>);
+pub struct CosignBook(
+    std::sync::Arc<std::sync::Mutex<BTreeMap<u64, PendingCosign>>>,
+    std::sync::Arc<std::sync::Mutex<Option<PromisedHead>>>,
+);
+
+/// A head (seq, chain hash) this node's enclave promised never to sign (it reported MAY_SIGN 0).
+pub type PromisedHead = (u64, [u8; 32]);
 
 impl CosignBook {
     /// The pending cosigns, lowest seq first.
@@ -185,6 +195,16 @@ impl CosignBook {
         if let Ok(mut b) = self.0.lock() {
             *b = m;
         }
+    }
+    /// This node's enclave reported MAY_SIGN 0 for its head (seq, chain): it promised never to sign it.
+    pub fn note_promise(&self, head: (u64, [u8; 32])) {
+        if let Ok(mut p) = self.1.lock() {
+            *p = Some(head);
+        }
+    }
+    /// The last head this node's enclave promised never to sign, if any was reported.
+    pub fn promised(&self) -> Option<(u64, [u8; 32])> {
+        self.1.lock().ok().and_then(|p| *p)
     }
 }
 
@@ -382,6 +402,18 @@ pub struct FollowerCfg {
     pub abandon_after: Duration,
     /// Between two NACK rounds for one batch (a round that found too few NACKs, or a refusal).
     pub abandon_retry: Duration,
+    /// Leadership step-down (liveness): this node stops standing for leadership once its own head batch
+    /// is uncertified, past `abandon_after`, promised (its enclave reported MAY_SIGN 0 for it, so it never
+    /// signs it) and this many CONSECUTIVE NACK rounds over it came back short
+    /// ([`Follower::yields_leadership`]). While it leads, the producer holds the next batch until that
+    /// head is certified, so a member without the batch must lead to build the seq afresh.
+    ///
+    /// 12 rounds: at the default `abandon_retry` (10 s) that is two minutes of short rounds AFTER the
+    /// two-minute `abandon_after`. A tie that resolves on its own does it within a few rounds: the
+    /// other holder retires first and is reinstalled at N − 1, after which its NACK arrives (the gen16
+    /// SIM rehearsal's G7 tie: the second holder was short for about four rounds, 42 s). 12 is three
+    /// times that, so the step-down does not fire in a tie that is still resolving.
+    pub yield_after_short: u32,
 }
 
 impl Default for FollowerCfg {
@@ -397,6 +429,7 @@ impl Default for FollowerCfg {
             idle_probe: Duration::from_secs(5),
             abandon_after: Duration::from_secs(120),
             abandon_retry: Duration::from_secs(10),
+            yield_after_short: 12,
         }
     }
 }
@@ -423,6 +456,11 @@ pub struct AbandonStatus {
     /// The last batch this node retired: its seq and chain hash (hex).
     pub last_abandoned_seq: Option<u64>,
     pub last_abandoned_chain: Option<String>,
+    /// Consecutive NACK rounds over the current own head batch that came back short.
+    pub short_rounds: u32,
+    /// This node does not stand for leadership because of its own head batch
+    /// ([`Follower::yields_leadership`]).
+    pub yielding: bool,
 }
 
 /// #282 (W): the leader's own share, for the operator status. A batch this node built gets its APPLIED
@@ -1276,6 +1314,7 @@ impl Follower {
         self.abandon.state = "idle";
         self.abandon.uncertified_seq = None;
         self.abandon.uncertified_for_ms = None;
+        self.abandon.short_rounds = 0;
         self.raised.clear();
         self.raise(Alarm::Reinstalled { seq: r.seq, peer });
         Ok(aside)
@@ -1293,6 +1332,7 @@ impl Follower {
     /// The NACK / ABANDON state, for the status.
     pub fn abandon_status(&self) -> AbandonStatus {
         let mut a = self.abandon.clone();
+        a.yielding = self.yields_leadership();
         if let Some((_, _, since)) = self.uncertified_head {
             a.uncertified_for_ms =
                 Some(u64::try_from(since.elapsed().as_millis()).unwrap_or(u64::MAX));
@@ -1309,8 +1349,32 @@ impl Follower {
             .saturating_add(1)
     }
 
+    /// Liveness: whether this node should stop standing for leadership (and step down if it leads).
+    ///
+    /// True while this node's own head batch is uncertified past `abandon_after`, PROMISED (this node's
+    /// enclave reported MAY_SIGN 0 for exactly that batch, so it never signs it: the batch certifies only
+    /// with both other members' shares), and the last `yield_after_short` consecutive NACK rounds over it
+    /// were short (a member's enclave cannot NACK it, e.g. one restarted since). A leader in that state
+    /// holds the next batch for good (the producer waits for its head's certificate); a member that does
+    /// not hold the batch, once it leads, builds the seq afresh, and this node is then reinstalled past it.
+    /// It never changes what any enclave signs: the election input only.
+    pub fn yields_leadership(&self) -> bool {
+        let Some((seq, chain, _)) = self.uncertified_head else {
+            return false;
+        };
+        self.abandon.short_rounds >= self.cfg.yield_after_short
+            && self.cosign_book.promised() == Some((seq, chain))
+    }
+
+    /// Whether this node may stand for leadership, as far as the follower knows: not halted, and not
+    /// yielding over its own head batch ([`Follower::yields_leadership`]). The loop adds sync and amnesia.
+    pub fn may_stand(&self) -> bool {
+        self.halted.is_none() && !self.yields_leadership()
+    }
+
     fn forget_uncertified_head(&mut self) {
         self.uncertified_head = None;
+        self.abandon.short_rounds = 0;
         self.abandon_next = None;
         self.abandon.uncertified_seq = None;
         self.abandon.uncertified_for_ms = None;
@@ -1362,6 +1426,7 @@ impl Follower {
             Some((q, c, t)) if q == head.seq && c == head.chain_hash => t,
             _ => {
                 self.uncertified_head = Some((head.seq, head.chain_hash, now));
+                self.abandon.short_rounds = 0;
                 self.abandon_next = None;
                 now
             }
@@ -1423,14 +1488,24 @@ impl Follower {
         self.abandon.nacks_collected = nacks.len();
         if nacks.len() < need {
             self.abandon.state = "short";
+            self.abandon.short_rounds = self.abandon.short_rounds.saturating_add(1);
             tracing::warn!(
                 seq = head.seq,
                 nacks = nacks.len(),
                 need,
+                short_rounds = self.abandon.short_rounds,
                 "log: this node's head batch is still uncertified; too few NACKs to retire it yet"
             );
+            if self.abandon.short_rounds == self.cfg.yield_after_short && self.yields_leadership() {
+                tracing::warn!(
+                    seq = head.seq,
+                    "log: this node's own head batch stays uncertified and short of NACKs; this node stops \
+                     standing for leadership so that a member without the batch can build the seq"
+                );
+            }
             return false;
         }
+        self.abandon.short_rounds = 0;
         let all = nacks.concat();
         match enclave.abandon(&rec.batch, &all).await {
             Ok(()) => {}

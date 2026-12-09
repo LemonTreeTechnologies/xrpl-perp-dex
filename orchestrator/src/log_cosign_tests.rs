@@ -959,8 +959,17 @@ async fn a_new_producer_adopts_the_stale_batch_on_its_witness() {
 
 #[async_trait]
 impl crate::log_node::HeadReportEnclave for Sim {
+    /// A v5-sized report: the head (seq, term, chain) at the enclave's offsets and MAY_SIGN at 136 (the
+    /// rest, signature included, is not read by the host).
     async fn head_report(&self, _challenge: &[u8; 32]) -> Result<Vec<u8>, LogError> {
-        self.head_report_may_sign().map(|m| vec![m]).map_err(err)
+        let m = self.head_report_may_sign().map_err(err)?;
+        let st = self.st();
+        let mut r = vec![0u8; crate::log_transport::HEAD_REPORT_LEN_V5];
+        r[..8].copy_from_slice(&st.seq.to_be_bytes());
+        r[8..16].copy_from_slice(&st.term.to_be_bytes());
+        r[16..48].copy_from_slice(&st.chain);
+        r[136] = m;
+        Ok(r)
     }
     async fn cosign(&self, batch: &[u8], auth: &[u8], share: &[u8]) -> Result<Vec<u8>, LogError> {
         <Sim as Enclave>::cosign(self, batch, auth, share).await
@@ -1011,10 +1020,11 @@ async fn r1_a_held_share_is_cosigned_before_a_head_report_can_promise() {
     let book = c.nodes[0].f.cosign_book();
     let r = crate::log_node::head_report_after_cosigns(&*c.nodes[0].enc, &book, &[7; 32]).await;
     assert_eq!(
-        r,
-        Some(vec![1]),
+        r.as_ref().and_then(|r| r.get(136).copied()),
+        Some(1),
         "MAY_SIGN 1: X was cosigned before the report"
     );
+    assert_eq!(book.promised(), None, "no promise noted");
     let st = c.nodes[0].enc.st();
     assert!(
         st.promised.is_empty(),

@@ -385,6 +385,9 @@ struct Sim {
     /// The RED baseline: the enclave's commit signs no share, and the host never calls cosign (the
     /// model answers as an enclave without the route: the call does not run).
     cosign_off: std::sync::atomic::AtomicBool,
+    /// gen16 (D11.3): the enclave restarted and is amnesic until its head reaches this rejoin target: it
+    /// NACKs nothing (-159, the A1-A3 exceptions are not modelled) and signs no share below the target.
+    amnesic: Mutex<Option<u64>>,
 }
 
 impl Sim {
@@ -411,7 +414,19 @@ impl Sim {
             cosign_calls: std::sync::atomic::AtomicU64::new(0),
             cosign_ok: std::sync::atomic::AtomicU64::new(0),
             cosign_off: std::sync::atomic::AtomicBool::new(false),
+            amnesic: Mutex::new(None),
         }
+    }
+
+    /// gen16: the enclave restarted (sealed state kept) and rejoined: amnesic until its head reaches
+    /// `target`, with this signing horizon.
+    fn restart_amnesic(&self, target: u64, h: Horizon) {
+        self.restart_with_horizon(h);
+        *self.amnesic.lock().unwrap() = Some(target);
+    }
+
+    fn is_amnesic(&self) -> bool {
+        self.amnesic.lock().unwrap().is_some()
     }
 
     /// #282: the enclave started again on its sealed state (head, refusal and SIGNED records kept)
@@ -503,6 +518,9 @@ impl Sim {
         let mut st = self.st.lock().unwrap();
         if st.fenced {
             return Err(rc::FENCED);
+        }
+        if self.is_amnesic() {
+            return Err(rc::AMNESIC);
         }
         if b.len() < 108 {
             return Err(rc::MALFORMED);
@@ -797,7 +815,14 @@ impl Enclave for Sim {
             st.fenced = true;
             return Err(err(rc::DIVERGED));
         }
-        let share = if live {
+        // gen16 (D11.3): an amnesic enclave signs no share until the apply that reaches its target
+        let mut amnesic = self.amnesic.lock().unwrap();
+        if amnesic.is_some_and(|t| seq >= t) {
+            *amnesic = None;
+        }
+        let signs = amnesic.is_none();
+        drop(amnesic);
+        let share = if live && signs {
             st.signed.insert((seq, chain));
             self.world.signs(self.me, seq, chain);
             sig_entry(self.me, &applied_digest(seq, term, &chain, &v))
@@ -967,6 +992,17 @@ struct Cluster {
     quiet: bool,
     /// the loop as it was before NACK / ABANDON (the RED baseline): no node retires its head batch
     no_abandon: bool,
+    /// gen16: an amnesic member re-runs its rejoin this often (the orchestrator's re-rejoin cadence,
+    /// scaled down): every other member answers a head report over its own head (log_node's
+    /// `head_report_after_cosigns`, with that member's cosign book)
+    rejoin_every: Duration,
+    last_rejoin: Vec<Option<Instant>>,
+    /// rejoin rounds each node ran while amnesic
+    rejoins: Vec<u64>,
+    /// a node that ever yielded leadership over its own head batch (Follower::yields_leadership)
+    yielded: Vec<bool>,
+    /// the most consecutive short NACK rounds each node reached
+    max_short: Vec<u32>,
     _dirs: Vec<tempfile::TempDir>,
 }
 
@@ -1039,6 +1075,11 @@ impl Cluster {
             cut: None,
             quiet: false,
             no_abandon: false,
+            rejoin_every: Duration::from_millis(300),
+            last_rejoin: vec![None; 3],
+            rejoins: vec![0; 3],
+            yielded: vec![false; 3],
+            max_short: vec![0; 3],
             _dirs: dirs,
         }
     }
@@ -1070,7 +1111,7 @@ impl Cluster {
             let n = &mut self.nodes[i];
             let h = n.enc.st();
             n.el.observe_term(h.term, now);
-            let el = n.eligible && n.f.halted().is_none() && !h.fenced;
+            let el = n.eligible && n.f.may_stand() && !h.fenced && !n.enc.is_amnesic();
             q.extend(
                 n.el.tick(now, (h.term, h.seq), el)
                     .into_iter()
@@ -1089,7 +1130,7 @@ impl Cluster {
                     let from_id = self.sh.ids[from];
                     let n = &mut self.nodes[j];
                     let h = n.enc.st();
-                    let el = n.eligible && n.f.halted().is_none() && !h.fenced;
+                    let el = n.eligible && n.f.may_stand() && !h.fenced && !n.enc.is_amnesic();
                     q.extend(
                         n.el.on_msg(from_id, m.clone(), (h.term, h.seq), el, now)
                             .into_iter()
@@ -1261,7 +1302,38 @@ impl Cluster {
         }
     }
 
+    /// gen16: every amnesic node that is up runs its rejoin at the cadence: each other member that is up
+    /// answers a head report (a stale head it did not sign is reported MAY_SIGN 0 and promised).
+    async fn rejoin_amnesic(&mut self) {
+        let now = Instant::now();
+        for i in 0..3 {
+            if !self.up(i) || !self.nodes[i].enc.is_amnesic() {
+                continue;
+            }
+            if self.last_rejoin[i]
+                .is_some_and(|t| now.saturating_duration_since(t) < self.rejoin_every)
+            {
+                continue;
+            }
+            self.last_rejoin[i] = Some(now);
+            self.rejoins[i] += 1;
+            for j in 0..3 {
+                if j == i || !self.up(j) {
+                    continue;
+                }
+                let book = self.nodes[j].f.cosign_book();
+                let _ = crate::log_node::head_report_after_cosigns(
+                    &*self.nodes[j].enc,
+                    &book,
+                    &[0; 32],
+                )
+                .await;
+            }
+        }
+    }
+
     async fn round(&mut self) {
+        self.rejoin_amnesic().await;
         self.elect();
         for i in 0..3 {
             if self.up(i) {
@@ -1278,6 +1350,9 @@ impl Cluster {
         for i in 0..3 {
             let a = self.nodes[i].f.take_alarms();
             self.nodes[i].alarms.extend(a);
+            self.yielded[i] |= self.nodes[i].f.yields_leadership();
+            self.max_short[i] =
+                self.max_short[i].max(self.nodes[i].f.abandon_status().short_rounds);
         }
         self.world.check();
         tokio::time::sleep(Duration::from_millis(5)).await;
@@ -1806,3 +1881,6 @@ mod second_batch;
 
 #[path = "log_cosign_tests.rs"]
 mod cosign;
+
+#[path = "log_step_down_tests.rs"]
+mod step_down;

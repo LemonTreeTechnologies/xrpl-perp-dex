@@ -295,7 +295,13 @@ pub async fn head_report_after_cosigns<E: HeadReportEnclave + ?Sized>(
         }
     }
     match enclave.head_report(challenge).await {
-        Ok(r) => Some(r),
+        Ok(r) => {
+            // the enclave sealed a promise never to sign its head: the follower's step-down reads it
+            if let Some(h) = crate::log_transport::head_report_promise(&r) {
+                cosigns.note_promise(h);
+            }
+            Some(r)
+        }
         Err(e) => {
             tracing::warn!("head report refused by this node's enclave: {e}");
             None
@@ -1498,7 +1504,9 @@ impl ElectState {
         let Some(l) = link else { return };
         let v = ElectInputs {
             head: self.head.clone(),
-            eligible: f.halted().is_none()
+            // the follower's part: not halted, and not yielding over its own head batch (liveness:
+            // a stale, promised own head that stays short of NACKs; see Follower::yields_leadership)
+            eligible: f.may_stand()
                 && self.in_sync
                 && self.not_amnesic
                 && !self.cannot_begin
@@ -3118,6 +3126,120 @@ mod tests {
                 assert!(s.amnesic_age_ms < 10_000, "{s:?}");
             } => {}
         }
+    }
+
+    /// A restarted enclave that stays amnesic: its probe (`rejoin` with no challenge outstanding) is
+    /// refused, and every rejoin over a fresh challenge is accepted (its target is never reached here).
+    #[derive(Default)]
+    struct StaysAmnesic {
+        challenged: std::sync::atomic::AtomicBool,
+        accepted: Mutex<Vec<Instant>>,
+    }
+
+    #[async_trait]
+    impl crate::log_rejoin::RejoinEnclave for StaysAmnesic {
+        async fn rejoin_challenge(&self) -> Result<[u8; 32], LogError> {
+            self.challenged
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok([2; 32])
+        }
+        async fn rejoin(&self, _: &[u8]) -> Result<(), LogError> {
+            if self
+                .challenged
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                self.accepted.lock().unwrap().push(Instant::now());
+                Ok(())
+            } else {
+                Err(LogError::Enclave(crate::log_client::LogOutcome::from_rc(
+                    rc::AMNESIC,
+                )))
+            }
+        }
+    }
+
+    /// LIVENESS (gen16): the loop keeps re-rejoining an enclave that stays amnesic after an accepted
+    /// rejoin, a new rejoin at least every few seconds (the Rejoiner's `off_recheck`, 5 s), not only
+    /// once. The enclave judges the batch at its top seq on the reports of its LATEST rejoin, so a batch
+    /// that was live at the first rejoin is seen as promised only at a later one.
+    #[tokio::test]
+    async fn the_loop_re_rejoins_an_amnesic_member_periodically() {
+        let me = PeerId::random();
+        let members = vec![me, PeerId::random(), PeerId::random()];
+        let d = tempfile::tempdir().unwrap();
+        let f = Follower::new(
+            FollowerCfg::default(),
+            other_members(&members, &me),
+            LogStore::open(d.path()).unwrap(),
+        );
+        let health = LogHealth::new("follow");
+        let (_tx, rx) = mpsc::channel(16);
+        let e = OneApply {
+            code: 0,
+            seq: Mutex::new(0),
+        };
+        let net = Serves::default();
+        let x: FixedXrpl = synced().into();
+        let rj = StaysAmnesic::default();
+        let parts = LoopParts {
+            enclave: &e,
+            net: &net,
+            xrpl: &x,
+            health: &health,
+            me,
+            tick: Duration::from_millis(50),
+            rejoin_enclave: &rj,
+            rejoin_net: &net,
+            peers: other_members(&members, &me),
+            election: None,
+            producer: None,
+            xfer: None,
+            proposals: None,
+            proposal_drops: None,
+            quiesce: Default::default(),
+            allowlist: None,
+        };
+        let run = run_follower(
+            f,
+            ViewBook::new(me, members.clone(), 16),
+            SyncGate::new(Default::default()),
+            rx,
+            parts,
+        );
+        tokio::pin!(run);
+        let bound = Duration::from_secs(6);
+        let want = 3usize;
+        let t0 = Instant::now();
+        tokio::select! {
+            _ = &mut run => panic!("the loop ended"),
+            _ = async {
+                loop {
+                    if rj.accepted.lock().unwrap().len() >= want {
+                        return;
+                    }
+                    assert!(
+                        t0.elapsed() < Duration::from_secs(14),
+                        "an amnesic member is not re-rejoined: {} accepted rejoin(s) in {:?}",
+                        rj.accepted.lock().unwrap().len(),
+                        t0.elapsed()
+                    );
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            } => {}
+        }
+        let at = rj.accepted.lock().unwrap().clone();
+        assert!(
+            at[0].saturating_duration_since(t0) < bound,
+            "the first rejoin runs at start"
+        );
+        for w in at.windows(2) {
+            let gap = w[1].saturating_duration_since(w[0]);
+            assert!(
+                gap <= bound,
+                "re-rejoined within {bound:?} while amnesic: a gap of {gap:?}"
+            );
+        }
+        assert!(health.snapshot().amnesic, "still amnesic");
     }
 
     #[async_trait]

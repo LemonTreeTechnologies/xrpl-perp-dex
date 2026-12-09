@@ -209,7 +209,16 @@ impl Rejoiner {
                     self.next = now + self.off_recheck;
                     Event::None
                 } else {
-                    // accepted: amnesia ends once caught up — look again soon to see it end
+                    // accepted: amnesia ends once caught up — look again soon to see it end.
+                    // LIVENESS-LOAD-BEARING: while the enclave stays amnesic, every round here is a NEW
+                    // rejoin (fresh challenge, fresh head reports from every member), `off_recheck` apart.
+                    // The enclave reads the members' reports of its LATEST complete rejoin (a head
+                    // reported MAY_SIGN 1 at the first rejoin, while still live, is reported MAY_SIGN 0
+                    // once it went stale and was promised away). If these re-rejoins stopped, a batch
+                    // that was live at the first rejoin would be judged on that report forever, and the
+                    // seq it holds could stall for good. Pinned by
+                    // `an_amnesic_member_keeps_rejoining_at_the_accepted_pace` (here) and
+                    // `the_loop_re_rejoins_an_amnesic_member_periodically` (log_node).
                     self.next = now
                         + if matches!(r, Round::Accepted { .. }) {
                             self.off_recheck
@@ -507,6 +516,46 @@ mod tests {
         let mut e = enc(true);
         e.off = true;
         assert_eq!(round(&e, &n, &peers()).await, Round::Off);
+    }
+
+    /// LIVENESS: an enclave that stays amnesic after an accepted rejoin is rejoined again and again,
+    /// never more than `off_recheck` (5 s) apart, for as long as it stays amnesic (never the 60 s
+    /// recheck of a node known not amnesic, never once only).
+    #[test]
+    fn an_amnesic_member_keeps_rejoining_at_the_accepted_pace() {
+        let t0 = Instant::now();
+        let mut r = Rejoiner::new(t0);
+        let bound = r.off_recheck;
+        assert_eq!(bound, Duration::from_secs(5));
+        let step = Duration::from_millis(100);
+        let span = Duration::from_secs(600);
+        let mut now = t0;
+        let mut rounds: Vec<Instant> = Vec::new();
+        while now <= t0 + span {
+            if r.due(now) {
+                rounds.push(now);
+                assert_eq!(
+                    r.on_round(&Round::Accepted { reports: 2 }, now),
+                    Event::Settled
+                );
+            }
+            now += step;
+        }
+        let max_gap = rounds
+            .windows(2)
+            .map(|w| w[1].saturating_duration_since(w[0]))
+            .max()
+            .unwrap_or(span);
+        assert!(
+            max_gap <= bound + step,
+            "an amnesic member is rejoined at least every {bound:?}: max gap {max_gap:?} over {} rounds",
+            rounds.len()
+        );
+        assert!(
+            rounds.len() as u128 >= span.as_millis() / (bound + step).as_millis(),
+            "re-rejoined for as long as it stays amnesic: {} rounds in {span:?}",
+            rounds.len()
+        );
     }
 
     #[test]
