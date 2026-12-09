@@ -111,6 +111,41 @@ MUTANTS = [
         "                if f.halted().is_none() && !rejoin_accepted && (rejoiner.due(Instant::now()) || quiesced_probe) {")],
       {"log_node::tests::the_loop_re_rejoins_an_amnesic_member_periodically":
        "an amnesic member is not re-rejoined"}),
+    # ---- #189: the amnesic status is exact; no view alarm at a retired batch ---------------
+    M("A1", "#189", "the follow round's probe does not update the amnesic status", NODE,
+      [("                            p.health.record_amnesic(!not_amnesic);\n", "")],
+      {"log_node::tests::the_status_leaves_amnesia_right_after_an_accepted_round_that_ended_it":
+       "the status still says amnesic"}),
+    M("A2", "#189", "the follow round's probe clears the amnesic status whatever it saw", NODE,
+      [("                            p.health.record_amnesic(!not_amnesic);\n",
+        "                            p.health.record_amnesic(false);\n")],
+      {"log_node::tests::the_status_never_leaves_amnesia_while_the_enclave_is_amnesic":
+       "the status left amnesia while the enclave is amnesic"}),
+    M("V1", "#189", "the view alarms are not quieted at a retired batch", NODE,
+      [("        if views.from_retired(&e, &retired) {",
+        "        if false && views.from_retired(&e, &retired) {")],
+      {"log_node::tests::no_view_alarm_for_the_batch_a_retire_resolved":
+       "a peer odd only by the retired batch raises no alarm"}),
+    M("V2", "#189", "every view alarm is quieted (not only the retired batch's)", NODE,
+      [("        if views.from_retired(&e, &retired) {",
+        "        if { let _ = &retired; !matches!(e, ViewEvent::Agreed { .. } | ViewEvent::SelfOdd { .. }) } {")],
+      {"log_node::tests::a_view_difference_beside_a_retired_batch_still_alarms":
+       "a genuine equivocation at another seq alarms"}),
+    M("V3", "#189", "a split with any retired report is quieted (not only one the retired batch made)",
+      "src/log_view.rs",
+      [("                gone > 0 && best + missing + gone >= self.majority()",
+        "                gone > 0 && (best + missing + gone >= self.majority() || true)")],
+      {"log_view::tests::a_split_is_quieted_only_when_the_retired_batch_alone_made_it":
+       "four other views split without the retired one"}),
+    M("V4", "#189", "a NACKed batch is matched by its chain hash at any seq", FOL,
+      [("        self.2.lock().is_ok_and(|b| b.contains(&(seq, *chain)))",
+        "        let _ = seq;\n        self.2.lock().is_ok_and(|b| b.iter().any(|(_, c)| c == chain))")],
+      {"log_node::tests::a_view_difference_beside_a_retired_batch_still_alarms":
+       "the retired chain hash at another seq alarms"}),
+    M("V5", "#189", "the NACK server does not note the batch its enclave NACKed", NODE,
+      [("                    witnesses.note_nacked(seq, chain);\n", "                    let _ = (seq, chain);\n")],
+      {"log_node::tests::the_nack_server_declines_a_batch_it_holds_a_witness_for":
+       "the NACK server notes the batch its enclave NACKed"}),
     # ---- #187: the leader's share by cosign, the signing horizon, head report v5 -----------
     M("P1", "#187", "a member share is never noted as a witness (no cosign)", FOL,
       [("                    self.note_witness(&s);\n", "")],
