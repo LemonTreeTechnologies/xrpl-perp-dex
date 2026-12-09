@@ -42,6 +42,10 @@ pub mod rc {
     pub const REJOIN_FORK: i64 = -158;
     /// Two signer sets at one roster epoch: among the reports, or this node's set against the target.
     pub const REJOIN_SET_FORK: i64 = -170;
+    /// Log mode: one allowlist epoch, two allowlists (two reports disagree, or this node's allowlist
+    /// against the target). The enclave fences; an operator decides which allowlist holds (a state
+    /// transfer does not carry the allowlist, so this halt is not repaired by one).
+    pub const REJOIN_ALLOW_FORK: i64 = -178;
     /// D11.3: this enclave restarted and has not rejoined (it may not lead, sign or certify).
     pub const AMNESIC: i64 = -159;
     /// D11.3: this node's head is ahead of its sealed state.
@@ -111,10 +115,20 @@ impl LogOutcome {
             | rc::PROLOGUE_FAILED
             | rc::ERR_FENCED
             | rc::REJOIN_FORK
-            | rc::REJOIN_SET_FORK => LogOutcome::Halted(code),
+            | rc::REJOIN_SET_FORK
+            | rc::REJOIN_ALLOW_FORK => LogOutcome::Halted(code),
             rc::OFF => LogOutcome::Off,
             rc::NOT_RUN => LogOutcome::NotRun,
-            other => LogOutcome::Refused(other),
+            // the incremental sealed-state store: a save that aborted before its commit point
+            // moved nothing and may be retried; a latched save or a state that does not load
+            // stops this node until an operator acts
+            other => match crate::enclave_store_codes::lookup(other).map(|c| c.class) {
+                Some(crate::enclave_store_codes::StoreClass::SaveAborted) => {
+                    LogOutcome::Transient(other)
+                }
+                Some(_) => LogOutcome::Halted(other),
+                None => LogOutcome::Refused(other),
+            },
         }
     }
 }
@@ -385,6 +399,15 @@ pub struct ApplyInput<'a> {
     pub cert_view: Option<&'a [u8; 32]>,
 }
 
+/// `capabilities.wd_settle_kind5` of a `/version` answer: true only when present and `true` (a missing
+/// map, a missing key or any other value is false, so an older enclave reads as not capable).
+pub fn wd_settle_kind5_capability(v: &Value) -> bool {
+    v.get("capabilities")
+        .and_then(|c| c.get("wd_settle_kind5"))
+        .and_then(Value::as_bool)
+        == Some(true)
+}
+
 #[derive(Clone)]
 pub struct LogClient {
     base_url: String,
@@ -493,6 +516,17 @@ impl LogClient {
                 on: v.get("on").and_then(Value::as_bool).context("missing on")?,
             })
         })
+    }
+
+    /// The head and whether a batch is open, from one read (the Path-A export gate).
+    pub async fn head_and_builder(&self) -> Result<(Head, bool), LogError> {
+        let v = self.get("/perp/log/head").await?;
+        let open = Self::shape(v.clone(), |v| {
+            v.get("builder_open")
+                .and_then(Value::as_bool)
+                .context("missing builder_open")
+        })?;
+        Ok((Self::parse_head(v)?, open))
     }
 
     /// R5': the head as a read gate. An enclave that does not report `builder_open` is an error, so
@@ -873,7 +907,7 @@ impl LogClient {
         Self::shape(v, |v| {
             let r = hexv(v, "report")?;
             anyhow::ensure!(
-                r.len() == crate::log_transport::HEAD_REPORT_LEN,
+                crate::log_transport::head_report_len_ok(r.len()),
                 "head report of {} bytes",
                 r.len()
             );
@@ -922,6 +956,20 @@ impl LogClient {
         })
     }
 
+    /// The MRENCLAVE allowlist head: (epoch, digest). In log mode this is the log's replicated
+    /// allowlist (E9 writes it; the load installs it). Before any operation the enclave reports the
+    /// implicit genesis (epoch 0 and its digest).
+    pub async fn allowlist_head(&self) -> Result<(u64, [u8; 32]), LogError> {
+        let v = self.get("/admin/mrenclaves/status").await?;
+        Self::shape(v, |v| {
+            anyhow::ensure!(
+                v.get("status").and_then(Value::as_str) == Some("ok"),
+                "allowlist status"
+            );
+            Ok((u64f(v, "allowlist_epoch")?, hex32(v, "allowlist_digest")?))
+        })
+    }
+
     /// This enclave's MRENCLAVE (`/version`, served at the root, not under `/v1`).
     pub async fn mrenclave(&self) -> Result<[u8; 32], LogError> {
         let root = self.base_url.strip_suffix("/v1").unwrap_or(&self.base_url);
@@ -929,6 +977,16 @@ impl LogClient {
             .send(self.client.get(format!("{root}/version")))
             .await?;
         Self::shape(v, |v| hex32(v, "mrenclave"))
+    }
+
+    /// Whether this enclave settles withdrawal kind 5 (R-f): `/version` `capabilities.wd_settle_kind5`.
+    /// An enclave that predates the capability map reports nothing, which is false.
+    pub async fn wd_settle_kind5(&self) -> Result<bool, LogError> {
+        let root = self.base_url.strip_suffix("/v1").unwrap_or(&self.base_url);
+        let v = self
+            .send(self.client.get(format!("{root}/version")))
+            .await?;
+        Ok(wd_settle_kind5_capability(&v))
     }
 
     /// The attested clock: (ledger seq, close time in seconds since the Ripple epoch); (0, 0) when unset.
@@ -979,6 +1037,25 @@ impl LogClient {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_kind5_capability_is_true_only_when_the_enclave_says_true() {
+        use serde_json::json;
+        let cap = super::wd_settle_kind5_capability;
+        assert!(cap(
+            &json!({"mrenclave":"ef","capabilities":{"wd_settle_kind5":true}})
+        ));
+        for v in [
+            json!({"mrenclave":"ef"}),
+            json!({"capabilities":{}}),
+            json!({"capabilities":{"wd_settle_kind5":false}}),
+            json!({"capabilities":{"wd_settle_kind5":"true"}}),
+            json!({"capabilities":{"wd_settle_kind5":1}}),
+            json!({"capabilities":true}),
+        ] {
+            assert!(!cap(&v), "{v}");
+        }
+    }
+
     use super::*;
     use axum::{
         extract::Query,
@@ -988,6 +1065,20 @@ mod tests {
     };
     use std::collections::HashMap;
 
+    /// The incremental sealed-state store's codes on a log route: a clean save abort is a retry,
+    /// a latched save or a state that does not load halts; none is a bare `Refused`.
+    #[test]
+    fn the_store_codes_land_in_their_class() {
+        for c in [-237, -238] {
+            assert_eq!(LogOutcome::from_rc(c), LogOutcome::Transient(c), "code {c}");
+        }
+        for c in [-230, -231, -232, -233, -234, -235, -236, -239, -240, -241] {
+            assert_eq!(LogOutcome::from_rc(c), LogOutcome::Halted(c), "code {c}");
+        }
+        assert_eq!(LogOutcome::from_rc(-229), LogOutcome::Refused(-229));
+        assert_eq!(LogOutcome::from_rc(-242), LogOutcome::Refused(-242));
+    }
+
     #[test]
     fn every_code_lands_in_its_class() {
         assert_eq!(LogOutcome::from_rc(0), LogOutcome::Ok);
@@ -995,7 +1086,7 @@ mod tests {
         for c in [-60, -61, -67, -68, -70] {
             assert_eq!(LogOutcome::from_rc(c), LogOutcome::Transient(c), "code {c}");
         }
-        for c in [-62, -69, -71, -128, -158, -170] {
+        for c in [-62, -69, -71, -128, -158, -170, -178] {
             assert_eq!(LogOutcome::from_rc(c), LogOutcome::Halted(c), "code {c}");
         }
         assert_eq!(LogOutcome::from_rc(-134), LogOutcome::Off);
@@ -1166,10 +1257,9 @@ mod tests {
             .route(
                 "/v1/perp/log/head_report",
                 post(|Json(b): Json<Value>| async move {
-                    assert_eq!(b["challenge"], "07".repeat(32));
                     assert_eq!(b["account_id"], "rMe");
                     assert_eq!(b["session_key"], "11".repeat(32));
-                    let n = if b["challenge"] == "07".repeat(32) { 194 } else { 0 };
+                    let n = if b["challenge"] == "07".repeat(32) { 194 } else if b["challenge"] == "08".repeat(32) { 234 } else { 0 };
                     Json(json!({"status":"success","report":"ab".repeat(n)}))
                 }),
             )
@@ -1211,6 +1301,11 @@ mod tests {
             c.head_report(&ch, "rMe", &[0x11; 32]).await.unwrap(),
             vec![0xab; 194]
         );
+        // the report that binds the allowlist head (a swapped enclave) is taken as well
+        assert_eq!(
+            c.head_report(&[8; 32], "rMe", &[0x11; 32]).await.unwrap(),
+            vec![0xab; 234]
+        );
         c.rejoin(&[], "rMe", &[0x11; 32]).await.unwrap();
         assert!(matches!(
             c.rejoin(&[1], "rMe", &[0x11; 32]).await,
@@ -1226,6 +1321,10 @@ mod tests {
             c.mrenclave().await.unwrap(),
             [0xef; 32],
             "/version at the root, not under /v1"
+        );
+        assert!(
+            !c.wd_settle_kind5().await.unwrap(),
+            "no capability map: not capable"
         );
 
         // the soft "not bootstrapped" state, and a report of the wrong length is refused

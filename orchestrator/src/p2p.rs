@@ -2291,7 +2291,8 @@ impl P2PNode {
                     | crate::log_wire::LogGossip::ElectBeat { .. }
                     | crate::log_wire::LogGossip::ElectAck { .. }
                     | crate::log_wire::LogGossip::ElectTimeoutNow { .. }
-                    | crate::log_wire::LogGossip::Propose { .. } => self.log_topic.clone(),
+                    | crate::log_wire::LogGossip::Propose { .. }
+                    | crate::log_wire::LogGossip::Caps { .. } => self.log_topic.clone(),
                     crate::log_wire::LogGossip::Applied { .. }
                     | crate::log_wire::LogGossip::View { .. }
                     | crate::log_wire::LogGossip::ShareRequest { .. } => {
@@ -7889,7 +7890,7 @@ mod tests {
             while let Some(a) = ask_rx.recv().await {
                 let _ = a.reply.send(Some(vec![
                     a.challenge[0];
-                    crate::log_transport::HEAD_REPORT_LEN
+                    crate::log_transport::HEAD_REPORT_LEN_V3
                 ]));
             }
         });
@@ -8085,7 +8086,7 @@ mod tests {
         };
         assert_eq!(
             got,
-            Some(vec![0x42; crate::log_transport::HEAD_REPORT_LEN]),
+            Some(vec![0x42; crate::log_transport::HEAD_REPORT_LEN_V3]),
             "over B's own challenge"
         );
         assert!(

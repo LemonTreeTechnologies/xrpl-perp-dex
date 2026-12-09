@@ -529,6 +529,7 @@ pub async fn corpus_ceremony(
         old_api_base: old_base.to_string(),
         new_api_base: new_base.to_string(),
         dry_run: false,
+        expected_log_cut: None,
     };
     match driver.run(&params).await {
         Ok(success) => Ok(success.ceremony_nonce_hex),

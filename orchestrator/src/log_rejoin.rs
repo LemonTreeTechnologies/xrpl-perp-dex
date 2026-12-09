@@ -101,21 +101,35 @@ pub async fn round(enc: &dyn RejoinEnclave, net: &dyn RejoinNet, peers: &[PeerId
             }
         }
     };
-    let mut reports = Vec::new();
-    let mut got = 0usize;
+    let mut taken: Vec<(PeerId, Vec<u8>)> = Vec::new();
     let mut misses = Vec::new();
     // every member at once: one slow or absent peer costs one timeout, not one per peer
     let answers =
         libp2p::futures::future::join_all(peers.iter().map(|p| net.head_report(*p, ch))).await;
     for (p, a) in peers.iter().zip(answers) {
         match a {
-            Ok(Some(r)) if r.len() == crate::log_transport::HEAD_REPORT_LEN => {
-                reports.extend_from_slice(&r);
-                got += 1;
-            }
+            Ok(Some(r)) if crate::log_transport::head_report_len_ok(r.len()) => taken.push((*p, r)),
             Ok(Some(r)) => misses.push(format!("{p}: report of {} bytes", r.len())),
             Ok(None) => misses.push(format!("{p}: no report")),
             Err(e) => misses.push(format!("{p}: {e:#}")),
+        }
+    }
+    // The enclave takes reports of one length (a multiple of its own). Mixed lengths exist only while
+    // the members' enclaves are being swapped; hand it the larger group, the newer length on a tie.
+    let lens: Vec<usize> = taken.iter().map(|(_, r)| r.len()).collect();
+    let mut reports = Vec::new();
+    let mut got = 0usize;
+    if let Some(n) = report_len_to_send(&lens) {
+        for (p, r) in taken {
+            if r.len() == n {
+                reports.extend_from_slice(&r);
+                got += 1;
+            } else {
+                misses.push(format!(
+                    "{p}: a {}-byte report (another enclave version), {n}-byte ones are sent",
+                    r.len()
+                ));
+            }
         }
     }
     match enc.rejoin(&reports).await {
@@ -177,6 +191,14 @@ impl Rejoiner {
         now >= self.next
     }
 
+    /// Run the next round now, unless rounds are failing (their backoff stands): the follower found
+    /// its enclave amnesic with no rejoin accepted and holds its applies until one is.
+    pub fn hurry(&mut self, now: Instant) {
+        if self.failed == 0 && self.next > now {
+            self.next = now;
+        }
+    }
+
     /// Account for a round's result; returns what the caller acts on.
     pub fn on_round(&mut self, r: &Round, now: Instant) -> Event {
         match r {
@@ -212,6 +234,19 @@ impl Rejoiner {
             }
             Round::Halt(c) => Event::Halt(*c),
         }
+    }
+}
+
+/// The one report length to hand the enclave: the more common one, the newer on a tie; `None` with no
+/// report.
+pub fn report_len_to_send(lens: &[usize]) -> Option<usize> {
+    use crate::log_transport::{HEAD_REPORT_LEN_V2, HEAD_REPORT_LEN_V3};
+    let v2 = lens.iter().filter(|n| **n == HEAD_REPORT_LEN_V2).count();
+    let v3 = lens.iter().filter(|n| **n == HEAD_REPORT_LEN_V3).count();
+    match (v2, v3) {
+        (0, 0) => None,
+        (a, b) if a > b => Some(HEAD_REPORT_LEN_V2),
+        _ => Some(HEAD_REPORT_LEN_V3),
     }
 }
 
@@ -289,7 +324,7 @@ mod tests {
             if self.fork && !reports.is_empty() {
                 return Err(refused(rc::REJOIN_FORK));
             }
-            if reports.len() / crate::log_transport::HEAD_REPORT_LEN < self.q {
+            if reports.len() / crate::log_transport::HEAD_REPORT_LEN_V3 < self.q {
                 return Err(refused(rc::REJOIN_SHORT));
             }
             *self.challenged.lock().unwrap() = false;
@@ -320,7 +355,10 @@ mod tests {
         }
     }
     fn rep() -> Option<anyhow::Result<Option<Vec<u8>>>> {
-        Some(Ok(Some(vec![1u8; crate::log_transport::HEAD_REPORT_LEN])))
+        Some(Ok(Some(vec![
+            1u8;
+            crate::log_transport::HEAD_REPORT_LEN_V3
+        ])))
     }
     fn peers() -> Vec<PeerId> {
         vec![PeerId::random(), PeerId::random()]
@@ -357,7 +395,7 @@ mod tests {
         assert_eq!(asked[1].0, ps[1]);
         assert_eq!(
             *e.calls.lock().unwrap(),
-            vec![0, 2 * crate::log_transport::HEAD_REPORT_LEN],
+            vec![0, 2 * crate::log_transport::HEAD_REPORT_LEN_V3],
             "the probe, then both reports concatenated"
         );
     }
@@ -385,8 +423,45 @@ mod tests {
         assert!(matches!(round(&e, &n, &peers()).await, Round::Retry(_)));
         assert_eq!(
             e.calls.lock().unwrap()[1],
-            crate::log_transport::HEAD_REPORT_LEN
+            crate::log_transport::HEAD_REPORT_LEN_V3
         );
+    }
+
+    #[test]
+    fn one_report_length_is_sent_the_larger_group_and_the_newer_on_a_tie() {
+        use crate::log_transport::{HEAD_REPORT_LEN_V2 as V2, HEAD_REPORT_LEN_V3 as V3};
+        assert_eq!(report_len_to_send(&[]), None);
+        assert_eq!(report_len_to_send(&[V2]), Some(V2));
+        assert_eq!(report_len_to_send(&[V3]), Some(V3));
+        assert_eq!(report_len_to_send(&[V2, V2]), Some(V2));
+        assert_eq!(report_len_to_send(&[V2, V3]), Some(V3));
+        assert_eq!(report_len_to_send(&[V2, V3, V2]), Some(V2));
+        assert_eq!(report_len_to_send(&[V3, V2, V3]), Some(V3));
+    }
+
+    /// Reports from enclaves before the swap (194 bytes) still rejoin, and a mixed set hands the
+    /// enclave one length only, never a concatenation it would split wrongly.
+    #[tokio::test]
+    async fn earlier_reports_rejoin_and_a_mixed_set_sends_one_length() {
+        use crate::log_transport::{HEAD_REPORT_LEN_V2 as V2, HEAD_REPORT_LEN_V3 as V3};
+        let e = enc(true);
+        let n = Net {
+            answer: vec![Some(Ok(Some(vec![1u8; V2]))), Some(Ok(Some(vec![1u8; V2])))],
+            asked: Mutex::new(vec![]),
+        };
+        let _ = round(&e, &n, &peers()).await;
+        assert_eq!(e.calls.lock().unwrap()[1], 2 * V2, "both 194-byte reports");
+
+        let e = enc(true);
+        let n = Net {
+            answer: vec![Some(Ok(Some(vec![1u8; V2]))), rep()],
+            asked: Mutex::new(vec![]),
+        };
+        match round(&e, &n, &peers()).await {
+            Round::Retry(why) => assert!(why.contains("another enclave version"), "{why}"),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(e.calls.lock().unwrap()[1], V3, "only the newer length");
     }
 
     #[tokio::test]

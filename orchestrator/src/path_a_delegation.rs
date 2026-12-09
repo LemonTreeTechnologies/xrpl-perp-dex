@@ -188,6 +188,7 @@ where
         peer_pk_compressed: &[u8; 33],
         delegation_bundle: &[u8],
         dry_run: bool,
+        expected_log_cut: Option<&crate::path_a_ceremony::LogCut>,
     ) -> Result<crate::path_a_ceremony::ExportResult> {
         self.http
             .export_state(
@@ -199,8 +200,15 @@ where
                 peer_pk_compressed,
                 delegation_bundle,
                 dry_run,
+                expected_log_cut,
             )
             .await
+    }
+    async fn old_log_head(
+        &self,
+        old_base: &str,
+    ) -> Result<Option<crate::path_a_ceremony::OldLogHead>> {
+        self.http.old_log_head(old_base).await
     }
     async fn import_state(
         &self,

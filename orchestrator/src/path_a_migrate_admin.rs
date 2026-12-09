@@ -69,6 +69,12 @@ pub struct MigrateStateRequest {
     /// (the point of no return). Defaults to false (a real ceremony).
     #[serde(default)]
     pub dry_run: Option<bool>,
+    /// Log mode: the cut `log-cut-preflight` printed. Both or neither; a log-mode OLD refuses an
+    /// export without them (the orchestrator checks OLD's head against them first).
+    #[serde(default)]
+    pub expected_log_seq: Option<u64>,
+    #[serde(default)]
+    pub expected_log_chain_hash_hex: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -150,6 +156,13 @@ async fn handle_migrate_state(
             .into_response()
     };
     let dry_run = req.dry_run.unwrap_or(false);
+    let expected_log_cut = match crate::path_a_ceremony::LogCut::from_parts(
+        req.expected_log_seq,
+        req.expected_log_chain_hash_hex.as_deref(),
+    ) {
+        Ok(c) => c,
+        Err(e) => return refuse(format!("{e:#}")),
+    };
     let ports = (|| -> anyhow::Result<(u16, u16)> {
         let old_port = crate::node_deploy::port_of_base(&old_base)?;
         let new_port = crate::node_deploy::port_of_base(&new_base)?;
@@ -209,6 +222,7 @@ async fn handle_migrate_state(
         old_api_base: old_base,
         new_api_base: new_base,
         dry_run,
+        expected_log_cut,
     };
 
     match driver.run(&params).await {

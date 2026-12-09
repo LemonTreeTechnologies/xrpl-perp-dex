@@ -581,10 +581,13 @@ pub async fn deploy_local_side_by_side(
 /// cost a bump once already.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct BootProof {
-    /// Sealed files in NEW's accounts dir before the restart. A migrated set is ~180 files; a
+    /// LOGICAL sealed files (`logical_file_names`) in NEW's accounts dir before the restart.
+    /// A migrated set is ~180 files; a
     /// count of 0 or 1 means there is nothing to boot ON, and booting anyway proves nothing.
     pub sealed_files_before: usize,
-    /// After. A boot must READ the set, never consume or rewrite it.
+    /// After, counted the same way. A boot must READ the set, never consume or rewrite it. An
+    /// incremental-store enclave's first save after the import replaces the imported legacy
+    /// names with slots and a manifest; that moves no logical file, so it is not a change here.
     pub sealed_files_after: usize,
     /// Did NEW answer /version again within the budget.
     pub came_back: bool,
@@ -595,7 +598,8 @@ pub struct BootProof {
     pub post_migration_marker: bool,
     /// The enclave's own refusal sentence, if it printed one on this boot.
     pub load_refusal: Option<String>,
-    /// Sealed file NAMES present in OLD's accounts dir but absent from NEW's, i.e. what the
+    /// LOGICAL sealed file names (store slots and the store manifest mapped to the names the
+    /// migration carries) present in OLD's accounts dir but absent from NEW's, i.e. what the
     /// migration did not carry. The count alone cannot answer this: OLD holds 183 files and the
     /// rehearsal wrote 182, and "182" says nothing about WHICH one is missing. If it is a
     /// node's own `.account` file, the ceremony would be losing the operator's pool material —
@@ -639,17 +643,21 @@ fn is_write_only_baseline_marker(name: &str) -> bool {
 /// an invisible one. So they pass the gate and are REPORTED, loudly, every time.
 const ABSENT_BUT_MUST_BE_REESTABLISHED: &[(&str, &str)] = &[(
     "trusted_mrenclaves.sealed",
-    "the GOVERNED MRENCLAVE ALLOWLIST. Not migrated, by design: each enclave generation \
-     starts trusting only SELF, and admits any OTHER measurement only through a new \
-     owner-signed governance descriptor (auditor ruling 2026-11-03, fresh trust per \
-     generation). Do NOT add this file to Path-A's section table: carrying the allowlist \
-     forward would hand the previous generation's trust to the new one. Nothing breaks: SELF \
-     is always implicitly admitted, so the cluster cannot lock itself out, and a node joining \
-     with the SAME measurement is admitted without any allowlist. Both purposes that consult \
-     the allowlist (PATHA_TARGET, NODE_BOOTSTRAP) lose only the ability to admit a DIFFERENT \
-     measurement until the owner governs one. The allowlist epoch chain likewise restarts \
-     at its genesis state in each generation. Re-governing after promotion is an OPTIONAL, \
-     owner-signed step; the next bump admits its own target as always.",
+    "the GOVERNED MRENCLAVE ALLOWLIST (legacy mode: this file). Not migrated, by design: in \
+     legacy mode each enclave generation starts trusting only SELF, and admits any OTHER \
+     measurement only through a new owner-signed governance descriptor (auditor ruling \
+     2026-11-03, fresh trust per generation). Do NOT add this file to Path-A's section table: \
+     carrying this file forward would hand the previous generation's trust to the new one. \
+     Nothing breaks: SELF is always implicitly admitted, so the cluster cannot lock itself out, \
+     and a node joining with the SAME measurement is admitted without any allowlist. Both \
+     purposes that consult the allowlist (PATHA_TARGET, NODE_BOOTSTRAP) lose only the ability \
+     to admit a DIFFERENT measurement until the owner governs one. The allowlist epoch chain \
+     likewise restarts at its genesis state in each generation. Re-governing after promotion is \
+     an OPTIONAL, owner-signed step; the next bump admits its own target as always. In log mode \
+     this file is not the allowlist: the allowlist is replicated log state, carried inside the \
+     migrated perp_log, and it changes only through an owner-signed allowlist entry the members \
+     apply (E9, log kind 13; orchestrator log-allowlist-build / log-allowlist-propose), never by \
+     re-governing a single node.",
 )];
 
 /// What a sound migration nonetheless leaves for the operator to redo, with why.
@@ -739,8 +747,32 @@ pub fn judge_boot_proof(p: &BootProof) -> Result<(), String> {
     Ok(())
 }
 
+/// The number of LOGICAL files in a directory (see [`logical_file_names`]).
 fn count_files(dir: &str) -> usize {
-    file_names(dir).len()
+    logical_file_names(&file_names(dir)).len()
+}
+
+/// The logical state a listing stands for: an enclave on the incremental sealed-state store keeps
+/// each chunk in an `.a` and/or `.b` slot and meta + log inside `s<sh>_perp_manifest.sealed`, so
+/// its physical names differ from the legacy names the Path-A composite carries. OLD may hold
+/// both slots of a chunk where an upgraded NEW holds one, and NEW's first save after the import
+/// replaces the imported legacy names with slots and a manifest. Comparing or counting physical
+/// names would report all of that as missing / extra / a changed set; the logical names do not
+/// move. Sorted, each once.
+fn logical_file_names(names: &[String]) -> Vec<String> {
+    crate::path_a_capacity::logical_set(names.iter())
+        .into_iter()
+        .collect()
+}
+
+/// `missing_from_new` / `extra_in_new`, over logical state.
+fn compare_logical(old_names: &[String], new_names: &[String]) -> (Vec<String>, Vec<String>) {
+    let old = crate::path_a_capacity::logical_set(old_names.iter());
+    let new = crate::path_a_capacity::logical_set(new_names.iter());
+    (
+        old.difference(&new).cloned().collect(),
+        new.difference(&old).cloned().collect(),
+    )
 }
 
 /// Sorted file names in a directory; empty when it cannot be read. Directories are skipped,
@@ -826,16 +858,7 @@ pub async fn boot_new_on_migrated_state(
     // than a recorded baseline, so it cannot drift out of date.
     let old_names = file_names(&format!("{}/accounts", old.deploy_dir));
     let new_names = file_names(&accounts_dir);
-    let missing_from_new: Vec<String> = old_names
-        .iter()
-        .filter(|n| !new_names.contains(n))
-        .cloned()
-        .collect();
-    let extra_in_new: Vec<String> = new_names
-        .iter()
-        .filter(|n| !old_names.contains(n))
-        .cloned()
-        .collect();
+    let (missing_from_new, extra_in_new) = compare_logical(&old_names, &new_names);
 
     let proof = BootProof {
         sealed_files_before,
@@ -1259,6 +1282,18 @@ mod tests {
             "the retracted claim must not survive in the text: {:?}",
             f[0]
         );
+        // In log mode the allowlist is log state: carried with perp_log and changed only by an
+        // allowlist entry (E9, kind 13). The legacy text must not read as the rule for log mode.
+        assert!(
+            f[0].contains("legacy mode") && f[0].contains("In log mode"),
+            "the scope is named: {:?}",
+            f[0]
+        );
+        assert!(
+            f[0].contains("carried inside the migrated perp_log") && f[0].contains("kind 13"),
+            "log mode carries the allowlist and admits through E9: {:?}",
+            f[0]
+        );
     }
 
     #[test]
@@ -1555,5 +1590,130 @@ mod tests {
         let names = file_names(dir.to_str().unwrap());
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(names, vec!["s0_perp_meta.sealed".to_string()]);
+    }
+
+    // ── logical comparison (the enclave's incremental sealed-state store, #275) ──
+
+    fn names(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// A legacy OLD: meta, log, the single vaults record, chunks, plus non-perp files.
+    fn legacy_old() -> Vec<String> {
+        names(&[
+            "0xabc.account",
+            "signer_list.sealed",
+            "s0_perp_meta.sealed",
+            "s0_perp_log.sealed",
+            "s0_perp_vaults.sealed",
+            "s0_perp_users_0.sealed",
+            "s0_perp_users_1.sealed",
+            "s0_perp_book_0.sealed",
+        ])
+    }
+
+    /// The same logical state after an upgraded NEW's first save: a manifest and `.a` slots.
+    fn upgraded_new() -> Vec<String> {
+        names(&[
+            "0xabc.account",
+            "signer_list.sealed",
+            "migration_manifest.sealed",
+            "s0_perp_manifest.sealed",
+            "s0_perp_vaults_0.a.sealed",
+            "s0_perp_users_0.a.sealed",
+            "s0_perp_users_1.a.sealed",
+            "s0_perp_book_0.a.sealed",
+        ])
+    }
+
+    #[test]
+    fn a_legacy_old_and_an_upgraded_new_hold_the_same_logical_state() {
+        let (missing, extra) = compare_logical(&legacy_old(), &upgraded_new());
+        assert!(missing.is_empty(), "{missing:?}");
+        assert_eq!(extra, names(&["migration_manifest.sealed"]));
+        let mut p = good_proof();
+        p.missing_from_new = missing;
+        p.extra_in_new = extra;
+        assert_eq!(judge_boot_proof(&p), Ok(()));
+    }
+
+    #[test]
+    fn b_slots_in_old_that_new_lacks_are_not_missing() {
+        // OLD already on the store, with both slots of some chunks; NEW has written only `.a`.
+        let mut old = upgraded_new();
+        old.retain(|n| n != "migration_manifest.sealed");
+        old.extend(names(&[
+            "s0_perp_users_1.b.sealed",
+            "s0_perp_vaults_0.b.sealed",
+        ]));
+        let mut new = upgraded_new();
+        new.retain(|n| n != "s0_perp_users_0.a.sealed");
+        new.push("s0_perp_users_0.b.sealed".into()); // and the reverse: a slot OLD lacks
+        let (missing, extra) = compare_logical(&old, &new);
+        assert!(missing.is_empty(), "{missing:?}");
+        assert_eq!(extra, names(&["migration_manifest.sealed"]));
+    }
+
+    #[test]
+    fn a_chunk_new_lacks_in_every_form_is_still_missing() {
+        let mut new = upgraded_new();
+        new.retain(|n| n != "s0_perp_users_1.a.sealed");
+        let (missing, _) = compare_logical(&legacy_old(), &new);
+        assert_eq!(missing, names(&["s0_perp_users_1.sealed"]));
+        let mut p = good_proof();
+        p.missing_from_new = missing;
+        assert!(judge_boot_proof(&p).is_err());
+        // and a NEW without its manifest lacks meta and log
+        let mut new = upgraded_new();
+        new.retain(|n| n != "s0_perp_manifest.sealed");
+        let (missing, _) = compare_logical(&legacy_old(), &new);
+        assert_eq!(
+            missing,
+            names(&["s0_perp_log.sealed", "s0_perp_meta.sealed"])
+        );
+    }
+
+    #[test]
+    fn the_first_save_after_the_import_does_not_change_the_logical_count() {
+        // before: the imported legacy names (+ the migration manifest); after: the store's
+        let mut before = legacy_old();
+        before.push("migration_manifest.sealed".into());
+        let after = upgraded_new();
+        assert_ne!(
+            before.len(),
+            after.len(),
+            "the fixture must differ physically"
+        );
+        assert_eq!(
+            logical_file_names(&before).len(),
+            logical_file_names(&after).len()
+        );
+        // mid-save both coexist: still the same logical set
+        let mut both = before.clone();
+        both.extend(after.clone());
+        assert_eq!(logical_file_names(&both), logical_file_names(&before));
+    }
+
+    #[test]
+    fn count_files_counts_logical_files_on_disk() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut list = upgraded_new();
+        list.extend(names(&[
+            "s0_perp_users_0.b.sealed",
+            "s0_perp_users_1.b.sealed",
+            "s0_perp_book_0.b.sealed",
+        ]));
+        for n in &list {
+            std::fs::write(tmp.path().join(n), b"x").unwrap();
+        }
+        let dir = tmp.path().to_str().unwrap();
+        // 11 files on disk; logically 9: two non-perp files, the migration manifest, meta and log
+        // (both carried by the store manifest), vaults, users_0, users_1, book_0
+        assert_eq!(list.len(), 11);
+        assert_eq!(count_files(dir), 9);
+        assert_eq!(
+            count_files(dir),
+            logical_file_names(&legacy_old()).len() + 1
+        );
     }
 }

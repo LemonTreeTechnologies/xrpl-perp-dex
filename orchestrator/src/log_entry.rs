@@ -224,6 +224,25 @@ pub fn frame_side_blobs(blobs: &[Vec<u8>]) -> Result<Vec<u8>> {
     Ok(v)
 }
 
+/// The inverse of [`frame_side_blobs`]: the blobs of a record's side-blob section (u32 BE length, then
+/// the bytes, repeated; an empty blob or a length past the end is an error, as in the enclave's
+/// perp_log_split_blobs).
+pub fn split_side_blobs(mut p: &[u8]) -> Result<Vec<Vec<u8>>> {
+    let mut out = Vec::new();
+    while !p.is_empty() {
+        anyhow::ensure!(p.len() >= 4, "a side blob length is cut");
+        let n = u32::from_be_bytes([p[0], p[1], p[2], p[3]]) as usize;
+        p = &p[4..];
+        anyhow::ensure!(
+            n > 0 && p.len() >= n,
+            "a side blob is empty or runs past the end"
+        );
+        out.push(p[..n].to_vec());
+        p = &p[n..];
+    }
+    Ok(out)
+}
+
 /// E2: the policy step an UNL_POLICY entry proposes (`PerpLogUnlPolicy`, perp_log_trust.h).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnlPolicy {
@@ -680,5 +699,19 @@ mod tests {
             encode_place(&p).is_err(),
             "an inner NUL would truncate in the enclave"
         );
+    }
+
+    #[test]
+    fn side_blobs_split_back_into_what_was_framed() {
+        let blobs = vec![vec![1u8], vec![2u8; 300], vec![3u8, 4]];
+        let framed = frame_side_blobs(&blobs).unwrap();
+        assert_eq!(split_side_blobs(&framed).unwrap(), blobs);
+        assert!(split_side_blobs(&[]).unwrap().is_empty());
+        assert!(
+            split_side_blobs(&framed[..framed.len() - 1]).is_err(),
+            "cut"
+        );
+        assert!(split_side_blobs(&[0, 0, 0, 0]).is_err(), "an empty blob");
+        assert!(split_side_blobs(&[0, 0, 1]).is_err(), "a cut length");
     }
 }

@@ -182,6 +182,18 @@ pub enum Step {
     Off,
 }
 
+/// What the producing leader may do at the next seq ([`Follower::prepare_build`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BuildGate {
+    /// Begin the next batch.
+    Go,
+    /// A member's batch at the next seq was applied here (adopted), signed and announced like any
+    /// follower apply; build nothing this tick.
+    Adopted { seq: u64 },
+    /// Build nothing yet.
+    Hold(&'static str),
+}
+
 #[derive(Debug, Clone)]
 pub struct FollowerCfg {
     pub max_fetch_attempts: usize,
@@ -249,6 +261,15 @@ pub struct Follower {
     last_probe: Option<Instant>,
     /// This node is the producing leader (set by the loop before each follow round).
     leading: bool,
+    /// The election term this node knows (set by the loop with `leading`): a fetched batch of a lower
+    /// term makes `step` look for a higher-term copy at the same seq first (Raft: a higher term's entry
+    /// supersedes an uncommitted lower one).
+    term_hint: Option<u64>,
+    /// Term start: the (term, seq) the build gate last opened for; within that term the producer builds
+    /// on without asking the members again, until a member announces a seq at or past the next one.
+    build_ok: Option<(u64, u64)>,
+    /// The (term, seq) the build gate last asked the members about while it held, and when.
+    build_probe: Option<(u64, u64, Instant)>,
     raised: HashSet<Alarm>,
     alarms: Vec<Alarm>,
     halted: Option<i64>,
@@ -276,6 +297,9 @@ impl Follower {
             unreachable: std::collections::HashMap::new(),
             last_probe: None,
             leading: false,
+            term_hint: None,
+            build_ok: None,
+            build_probe: None,
             raised: HashSet::new(),
             alarms: Vec::new(),
             halted: None,
@@ -543,6 +567,8 @@ impl Follower {
         self.max_announced = None;
         self.unreachable.clear();
         self.last_probe = None;
+        self.build_ok = None;
+        self.build_probe = None;
         self.halted = None;
         self.raised.clear();
         self.raise(Alarm::Reinstalled { seq: r.seq, peer });
@@ -634,7 +660,8 @@ impl Follower {
             Parsed::View(_)
             | Parsed::Election(_)
             | Parsed::ShareRequest(_)
-            | Parsed::Propose { .. } => {}
+            | Parsed::Propose { .. }
+            | Parsed::Caps { .. } => {}
             Parsed::Applied(s) => {
                 if self.in_window(s.seq) {
                     return Some(UncheckedShare {
@@ -700,6 +727,11 @@ impl Follower {
         self.leading = leading;
     }
 
+    /// The loop tells the follower the election term it knows (see `term_hint`).
+    pub fn set_term(&mut self, term: u64) {
+        self.term_hint = Some(term);
+    }
+
     fn reachable(&self, p: &PeerId, now: Instant) -> bool {
         self.unreachable
             .get(p)
@@ -731,10 +763,22 @@ impl Follower {
         seq: u64,
         p: PeerId,
     ) -> Option<Vec<u8>> {
+        self.fetch_answer(net, kind, seq, p).await.ok().flatten()
+    }
+
+    /// [`Follower::fetch`], telling "the peer answered that it has none" (`Ok(None)`) from "the peer
+    /// did not answer" (`Err`).
+    async fn fetch_answer(
+        &mut self,
+        net: &dyn Net,
+        kind: FetchKind,
+        seq: u64,
+        p: PeerId,
+    ) -> Result<Option<Vec<u8>>, ()> {
         match net.fetch(kind, seq, p).await {
             Ok(body) => {
                 self.unreachable.remove(&p);
-                body
+                Ok(body)
             }
             Err(_) => {
                 let next = match self.unreachable.get(&p) {
@@ -742,7 +786,7 @@ impl Follower {
                     None => self.cfg.peer_backoff,
                 };
                 self.unreachable.insert(p, (Instant::now() + next, next));
-                None
+                Err(())
             }
         }
     }
@@ -772,7 +816,17 @@ impl Follower {
     /// Decode a fetched record: against its announcement when there is one, else on its own.
     fn check_record(&self, seq: u64, body: &[u8]) -> anyhow::Result<LogRecord> {
         let r = match self.announced.get(&seq) {
-            Some((a, _)) => verify_fetched(a, body)?,
+            Some((a, _)) => match verify_fetched(a, body) {
+                Ok(r) => r,
+                // A copy of ANOTHER batch at this seq (another member's, of another term) is not the
+                // announced one: it is decoded on its own and the enclave authenticates it. A copy that
+                // claims the announced chain hash must match the announcement exactly.
+                Err(e) => {
+                    let r = decode_record(body)?;
+                    anyhow::ensure!(r.chain_hash != a.chain_hash, e);
+                    r
+                }
+            },
             None => decode_record(body)?,
         };
         anyhow::ensure!(
@@ -910,6 +964,169 @@ impl Follower {
         Step::Applied { seq }
     }
 
+    /// Term start (Raft §5.4 / Paxos phase 1, under the enclave's live-application window): before the
+    /// producing leader of `term` begins batch n = head + 1, it learns what the members hold at n.
+    ///
+    /// 1. ADOPT. Every reachable member is asked for its record at n. A copy that extends this node's
+    ///    head is handed to the enclave, highest batch term first (a fetched certificate is used when the
+    ///    copy is older than the live window). One that applies is this node's batch at n: it was built by
+    ///    an earlier leader and a member already applied it, so building a different one would split n.
+    ///    The enclave signs it when it applies live, which with the holder's share certifies it.
+    /// 2. CO-SIGNER. Nothing adoptable: build only when at least `quorum_shares - 1` members are known to
+    ///    be at this node's head and NOT past it (each answered that it has no record at n, and serves
+    ///    the record at head with this node's chain hash). Only such a member can apply the new batch
+    ///    LIVE, which the enclave needs before it signs (a batch older than the window is applied only
+    ///    with a certificate, and never signed). A batch built with no such member can never be
+    ///    certified: the leader holds instead, and asks again every `idle_probe`.
+    ///
+    /// Within a term, once the gate opened, later batches go without asking, until a member announces
+    /// a seq at or past the next one. The gate never picks between members' batches by anything but the
+    /// enclave's answer and the signed batch term, and never by a clock: the enclave's attested clock
+    /// decides what is live.
+    pub async fn prepare_build(
+        &mut self,
+        enclave: &dyn Enclave,
+        net: &dyn Net,
+        term: u64,
+        now: Instant,
+    ) -> BuildGate {
+        if self.halted.is_some() {
+            return BuildGate::Hold("this node is halted");
+        }
+        let next_known = self
+            .store
+            .last_seq()
+            .unwrap_or(0)
+            .checked_add(1)
+            .unwrap_or(u64::MAX);
+        if self.build_ok.is_some_and(|(t, _)| t == term)
+            && self.max_announced.is_none_or(|m| m < next_known)
+        {
+            return BuildGate::Go;
+        }
+        let head = match enclave.head().await {
+            Ok(h) if h.on && !h.fenced => h,
+            Ok(_) => return BuildGate::Hold("the enclave is not following the log"),
+            Err(_) => return BuildGate::Hold("enclave unavailable"),
+        };
+        let Some(n) = head.seq.checked_add(1) else {
+            return BuildGate::Hold("seq exhausted");
+        };
+        if let Some((t, q, at)) = self.build_probe {
+            if t == term && q == n && now.saturating_duration_since(at) < self.cfg.idle_probe {
+                return BuildGate::Hold("waiting to ask the members again");
+            }
+        }
+        self.build_probe = Some((term, n, now));
+
+        // 1. adopt
+        let peers: Vec<PeerId> = self
+            .members
+            .iter()
+            .filter(|p| self.reachable(p, now))
+            .copied()
+            .collect();
+        let mut copies: Vec<LogRecord> = Vec::new();
+        let mut free: Vec<PeerId> = Vec::new();
+        for p in peers {
+            match self.fetch_answer(net, FetchKind::Record, n, p).await {
+                Ok(Some(body)) => {
+                    if let Ok(r) = decode_record(&body) {
+                        if r.seq == n && !copies.iter().any(|c| c.chain_hash == r.chain_hash) {
+                            copies.push(r);
+                        }
+                    }
+                }
+                Ok(None) => free.push(p),
+                Err(()) => {}
+            }
+        }
+        copies.sort_by(|a, b| {
+            crate::log_store::batch_term(&b.batch).cmp(&crate::log_store::batch_term(&a.batch))
+        });
+        for rec in copies {
+            // a batch that does not extend this node's head would fence it (a fork): not adoptable
+            if crate::log_store::batch_prev(&rec.batch) != Some(head.chain_hash) {
+                continue;
+            }
+            let mut cert = self.pending_certs.get(&n).cloned();
+            let mut outcome = self.apply(enclave, &rec, cert.as_ref()).await;
+            let mut fetched = false;
+            if matches!(outcome, Err(LogError::Enclave(LogOutcome::Transient(c))) if c == crate::log_client::rc::STALE)
+                && cert.is_none()
+            {
+                if let Some(t) = crate::log_store::batch_term(&rec.batch) {
+                    cert = self.find_cert(enclave, net, n, t, &rec.chain_hash).await;
+                }
+                if cert.is_some() {
+                    outcome = self.apply(enclave, &rec, cert.as_ref()).await;
+                    fetched = true;
+                }
+            }
+            match outcome {
+                Ok(applied) => {
+                    let caught_up = if fetched { cert } else { None };
+                    tracing::info!(
+                        seq = n,
+                        term,
+                        batch_term = ?crate::log_store::batch_term(&rec.batch),
+                        "log producer: adopted a member's batch at the next seq before building"
+                    );
+                    self.build_probe = None;
+                    return match self
+                        .finish_applied(enclave, net, rec, applied, caught_up)
+                        .await
+                    {
+                        Step::Applied { seq } => BuildGate::Adopted { seq },
+                        _ => BuildGate::Hold("an adopted batch could not be stored"),
+                    };
+                }
+                Err(LogError::Enclave(LogOutcome::Halted(c))) => {
+                    self.halt(n, c);
+                    return BuildGate::Hold("this node is halted");
+                }
+                Err(LogError::Enclave(LogOutcome::Off)) => {
+                    return BuildGate::Hold("the enclave is not following the log")
+                }
+                Err(LogError::Enclave(LogOutcome::Ok | LogOutcome::AlreadyApplied)) => {
+                    return BuildGate::Hold("the head moved")
+                }
+                Err(LogError::Enclave(LogOutcome::NotRun)) => {
+                    return BuildGate::Hold("enclave unavailable")
+                }
+                // refused, stale, a deposed term, a bad signature or blob: not adoptable
+                Err(LogError::Enclave(_)) => continue,
+                Err(_) => return BuildGate::Hold("enclave unavailable"),
+            }
+        }
+
+        // 2. a co-signer at this node's head
+        let need = self.cfg.quorum_shares.saturating_sub(1);
+        let mut cosigners = 0usize;
+        for p in free {
+            if cosigners >= need {
+                break;
+            }
+            if head.seq == 0 {
+                cosigners += 1;
+                continue;
+            }
+            if let Some(body) = self.fetch(net, FetchKind::Record, head.seq, p).await {
+                if decode_record(&body)
+                    .is_ok_and(|r| r.seq == head.seq && r.chain_hash == head.chain_hash)
+                {
+                    cosigners += 1;
+                }
+            }
+        }
+        if cosigners >= need {
+            self.build_ok = Some((term, n));
+            self.build_probe = None;
+            return BuildGate::Go;
+        }
+        BuildGate::Hold("no member is at this node's head to co-sign the next batch")
+    }
+
     /// Try to apply the next seq once.
     pub async fn step(&mut self, enclave: &dyn Enclave, net: &dyn Net, now: Instant) -> Step {
         if let Some(code) = self.halted {
@@ -977,10 +1194,31 @@ impl Follower {
         let mut any_copy = false;
         let mut only_bad_sig = true;
         let mut last_code = 0i64;
-        let mut cert: Option<Cert> = self.pending_certs.get(&n).cloned();
-        while let Some(p) = plan.next_peer() {
-            let Some(body) = self.fetch(net, FetchKind::Record, n, p).await else {
-                continue;
+        let pending_cert: Option<Cert> = self.pending_certs.get(&n).cloned();
+        // Term preference (Raft: an uncommitted entry of a higher term supersedes one of a lower term).
+        // When the first copy fetched is of a lower term than the one this node knows, the other members
+        // are asked too, and the copies are tried highest batch term first. The term is the batch
+        // header's: it is under the chain hash the members signed, so the enclave refuses (BAD_SIG) a
+        // copy whose term was changed, and the next copy is tried. Only the order changes; every copy
+        // still goes through the enclave, which alone decides what applies.
+        let mut copies = self.term_ordered_copies(net, &mut plan, n).await;
+        // a chain hash the enclave answered STALE for this step (no certificate found for it): another
+        // member's copy of it is the same batch and gets the same answer
+        let mut stale_chains: HashSet<[u8; 32]> = HashSet::new();
+        let mut stale = false;
+        let mut cert: Option<Cert> = pending_cert.clone();
+        // the chain hash a certificate in `cert` was fetched for (None: the pending one, or none)
+        let mut cert_chain: Option<[u8; 32]> = None;
+        loop {
+            let (_p, body) = match copies.pop_front() {
+                Some(c) => c,
+                None => match plan.next_peer() {
+                    Some(p) => match self.fetch(net, FetchKind::Record, n, p).await {
+                        Some(b) => (p, b),
+                        None => continue,
+                    },
+                    None => break,
+                },
             };
             any_copy = true;
             let rec = match self.check_record(n, &body) {
@@ -991,6 +1229,14 @@ impl Follower {
                     continue;
                 }
             };
+            if stale_chains.contains(&rec.chain_hash) {
+                continue;
+            }
+            // a certificate fetched for another batch at n is not this one's
+            if cert_chain.is_some_and(|c| c != rec.chain_hash) {
+                cert = pending_cert.clone();
+                cert_chain = None;
+            }
             let mut outcome = self.apply(enclave, &rec, cert.as_ref()).await;
             // this copy was STALE without a certificate and the enclave applied it WITH the fetched one:
             // the enclave accepted that certificate at quorum in this very apply
@@ -1003,6 +1249,7 @@ impl Follower {
                     cert = self.find_cert(enclave, net, n, term, &rec.chain_hash).await;
                 }
                 if cert.is_some() {
+                    cert_chain = Some(rec.chain_hash);
                     outcome = self.apply(enclave, &rec, cert.as_ref()).await;
                     retried_with_fetched = true;
                 }
@@ -1032,21 +1279,12 @@ impl Follower {
                         continue;
                     }
                     LogOutcome::Transient(c) if c == crate::log_client::rc::STALE => {
-                        let since = match self.stale_since {
-                            Some((q, t)) if q == n => t,
-                            _ => {
-                                self.stale_since = Some((n, now));
-                                now
-                            }
-                        };
-                        let waited = now.saturating_duration_since(since);
-                        if waited >= self.cfg.stale_alarm_after {
-                            self.raise(Alarm::Stale {
-                                seq: n,
-                                secs: self.cfg.stale_alarm_after.as_secs(),
-                            });
-                        }
-                        return Step::Wait("stale: no quorum certificate yet");
+                        // another member may hold a different batch at n that has a certificate
+                        stale = true;
+                        stale_chains.insert(rec.chain_hash);
+                        only_bad_sig = false;
+                        last_code = c;
+                        continue;
                     }
                     LogOutcome::Transient(_) => return Step::Wait("transient"),
                     LogOutcome::Halted(c) => {
@@ -1066,6 +1304,23 @@ impl Follower {
                 Err(_) => return Step::Wait("enclave unavailable"),
             }
         }
+        if stale {
+            let since = match self.stale_since {
+                Some((q, t)) if q == n => t,
+                _ => {
+                    self.stale_since = Some((n, now));
+                    now
+                }
+            };
+            let waited = now.saturating_duration_since(since);
+            if waited >= self.cfg.stale_alarm_after {
+                self.raise(Alarm::Stale {
+                    seq: n,
+                    secs: self.cfg.stale_alarm_after.as_secs(),
+                });
+            }
+            return Step::Wait("stale: no quorum certificate yet");
+        }
         if !any_copy {
             return Step::Idle;
         }
@@ -1078,6 +1333,40 @@ impl Follower {
             });
         }
         Step::Wait("no usable copy of the next record")
+    }
+
+    /// The copies of record `n` to try first, highest batch term first (see `step`). With no known term,
+    /// or when the first decodable copy is of the known term or above, this is that one copy (the same
+    /// single fetch as without the rule). Otherwise the remaining members in `plan` are asked until a copy
+    /// of the known term or above is found. Undecodable copies go last; `check_record` sorts them out.
+    async fn term_ordered_copies(
+        &mut self,
+        net: &dyn Net,
+        plan: &mut FetchPlan<PeerId>,
+        n: u64,
+    ) -> std::collections::VecDeque<(PeerId, Vec<u8>)> {
+        let mut got: Vec<(PeerId, Vec<u8>, Option<u64>)> = Vec::new();
+        while let Some(p) = plan.next_peer() {
+            let Some(body) = self.fetch(net, FetchKind::Record, n, p).await else {
+                continue;
+            };
+            let term = self
+                .check_record(n, &body)
+                .ok()
+                .and_then(|r| crate::log_store::batch_term(&r.batch));
+            let enough = match (self.term_hint, term) {
+                (None, Some(_)) => true,
+                (Some(h), Some(t)) => t >= h,
+                (_, None) => false,
+            };
+            got.push((p, body, term));
+            if enough {
+                break;
+            }
+        }
+        // stable: equal terms keep the fetch order (the announcer first)
+        got.sort_by(|a, b| b.2.cmp(&a.2));
+        got.into_iter().map(|(p, b, _)| (p, b)).collect()
     }
 
     async fn apply(
@@ -1342,6 +1631,22 @@ mod tests {
         _d: tempfile::TempDir,
         f: Follower,
         peers: Vec<PeerId>,
+    }
+
+    /// A rejoin fork over the signer set is repaired by a state transfer; one over the allowlist is
+    /// not (the allowlist does not travel with a transfer): it stays halted for an operator.
+    #[test]
+    fn an_allowlist_fork_at_rejoin_halts_and_is_not_repaired_by_a_transfer() {
+        for (code, repairable) in [
+            (rc::REJOIN_FORK, true),
+            (rc::REJOIN_SET_FORK, true),
+            (rc::REJOIN_ALLOW_FORK, false),
+        ] {
+            let mut s = setup(FollowerCfg::default());
+            s.f.halt_with(Alarm::RejoinFork, code);
+            assert_eq!(s.f.halted(), Some(code));
+            assert_eq!(s.f.halt_is_repairable(), repairable, "code {code}");
+        }
     }
 
     fn setup(cfg: FollowerCfg) -> Setup {

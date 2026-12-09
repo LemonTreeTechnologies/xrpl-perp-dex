@@ -1207,7 +1207,22 @@ pub fn consumed_settle(result: Option<u8>, content_matches: bool) -> ConsumedSet
     }
 }
 
+/// [`consumed_settle`] under the kind-5 gate (`--log-wd-kind5`): with kind 5 off, the row's own failed
+/// Payment is proposed as a finalize, exactly as before R-f existed (the enclave refuses it as not
+/// succeeded, the row backs off and waits for an operator). Never kind 5 from a node whose gate is off.
+pub fn consumed_settle_gated(
+    result: Option<u8>,
+    content_matches: bool,
+    kind5: bool,
+) -> ConsumedSettle {
+    match consumed_settle(result, content_matches) {
+        ConsumedSettle::FailedLanding if !kind5 => ConsumedSettle::Finalize,
+        c => c,
+    }
+}
+
 /// The proof of the tx that consumed S, as (kind, blob). `Err` = not buildable this pass.
+#[allow(clippy::too_many_arguments)]
 async fn consumed_slot_proof(
     entry: &PendingWithdrawal,
     http: &reqwest::Client,
@@ -1216,6 +1231,7 @@ async fn consumed_slot_proof(
     validated_idx: u32,
     rb_fetch: &SpvFetchConfig,
     wants_historical: bool,
+    kind5: bool,
 ) -> std::result::Result<(u8, Vec<u8>), String> {
     let (tx_hash, ledger_index) =
         find_validated_tx_at_sequence(http, url, &entry.escrow, entry.sequence)
@@ -1252,7 +1268,18 @@ async fn consumed_slot_proof(
             }
         }
     };
-    match consumed_settle(slot.result, slot_tx_matches_row(&slot, entry)) {
+    let matches = slot_tx_matches_row(&slot, entry);
+    let settle = consumed_settle_gated(slot.result, matches, kind5);
+    if !kind5 && consumed_settle(slot.result, matches) == ConsumedSettle::FailedLanding {
+        warn!(
+            sequence = entry.sequence,
+            tx = %tx_hash,
+            "log withdrawal sweep: the row's Payment was included and failed (tec); kind 5 (R-f) is \
+             off on this node (--log-wd-kind5), so it is proposed as a finalize as before R-f: the \
+             enclave refuses it and the row needs an operator until kind 5 is enabled"
+        );
+    }
+    match settle {
         ConsumedSettle::Finalize => {}
         ConsumedSettle::FailedLanding => {
             // the row's Payment was included and failed: the finalize transport, kind 5. There is
@@ -1492,10 +1519,10 @@ pub async fn reconcile_sweep_log(
                 continue;
             }
             LogVerdict::Consumed => {
-                let historical = pool
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .wants_historical(s);
+                let (historical, kind5) = {
+                    let p = pool.lock().unwrap_or_else(|e| e.into_inner());
+                    (p.wants_historical(s), p.kind5())
+                };
                 consumed_slot_proof(
                     &entry,
                     http,
@@ -1504,6 +1531,7 @@ pub async fn reconcile_sweep_log(
                     validated,
                     &cfg.rb_fetch,
                     historical,
+                    kind5,
                 )
                 .await
             }
@@ -2017,6 +2045,35 @@ mod tests {
                 matches!(consumed_settle(Some(r), true), NoKind(_)),
                 "result {r}"
             );
+        }
+    }
+
+    /// B6 kind-5 gate: off, a tec on the row's own Payment is proposed as a finalize (pre-R-f); on, R-f.
+    /// Nothing else changes either way.
+    #[test]
+    fn the_kind5_gate_turns_r_f_into_the_pre_r_f_finalize() {
+        use ConsumedSettle::*;
+        for r in [100u8, 125, 199] {
+            assert_eq!(consumed_settle_gated(Some(r), true, true), FailedLanding);
+            assert_eq!(
+                consumed_settle_gated(Some(r), true, false),
+                Finalize,
+                "gated off"
+            );
+            for k5 in [true, false] {
+                assert!(matches!(
+                    consumed_settle_gated(Some(r), false, k5),
+                    NoKind(_)
+                ));
+            }
+        }
+        for k5 in [true, false] {
+            assert_eq!(consumed_settle_gated(Some(0), true, k5), Finalize);
+            assert_eq!(consumed_settle_gated(None, true, k5), Finalize);
+            assert!(matches!(
+                consumed_settle_gated(Some(200), true, k5),
+                NoKind(_)
+            ));
         }
     }
 
