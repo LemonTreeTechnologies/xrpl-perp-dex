@@ -11,7 +11,13 @@
 //! - STALE → fetch a quorum certificate (checked in the enclave) and retry with it; while none exists,
 //!   wait, and alarm once the seq has been stale for `stale_alarm_after`;
 //! - NOT_YET / GAP / enclave unavailable → wait and retry;
-//! - DIVERGED / FENCED / a prologue failure → halt: nothing more is applied on this node.
+//! - DIVERGED / FENCED / a prologue failure → halt: nothing more is applied on this node;
+//! - REFUSED (this node NACKed that exact batch) → skip that copy, like a badly signed one, with no alarm.
+//!
+//! An uncertified head batch of this node's own that stays without a certificate for
+//! `abandon_after` (twice the enclave's live window) is retired ([`Follower::try_abandon`]): the other
+//! members' enclaves are asked for NACKs over it, and with enough of them this node's enclave retires
+//! it and fences; the certified state transfer then takes the node to the certified parent view.
 //!
 //! APPLIED shares from peers are verified in the enclave one by one before they are collected, and the
 //! assembled certificate is verified at quorum before it is stored, so a stored certificate is one the
@@ -20,7 +26,7 @@
 
 use crate::log_client::{Applied, ApplyInput, Head, LogError, LogOutcome};
 use crate::log_store::{decode_cert, decode_record, Cert, LogRecord, LogStore};
-use crate::log_transport::{LogInbound, Outgoing};
+use crate::log_transport::{LogInbound, NackRequest, NackResponse, Outgoing};
 use crate::log_wire::{
     parse_sig_entry, verify_fetched, Announce, CertCollector, FetchKind, FetchPlan, Parsed, Share,
     ShareOutcome,
@@ -52,6 +58,167 @@ pub trait Enclave: Send + Sync {
         bundle: &[u8],
         quorum: bool,
     ) -> Result<(), LogError>;
+    /// Retire this node's own uncertified head batch `batch` with the other members' NACKs over it
+    /// (concatenated). On `Ok` the enclave is fenced at that head. A fake that does not model it
+    /// does not run it.
+    async fn abandon(&self, _batch: &[u8], _nacks: &[u8]) -> Result<(), LogError> {
+        Err(LogError::Enclave(LogOutcome::NotRun))
+    }
+    /// #282 (W): this node's APPLIED share over its OWN head batch `batch` (`auth`: its member signature
+    /// entry over the batch), which the enclave signs only against `share`, another member's APPLIED
+    /// share entry over the same batch and view, and never a batch it promised not to sign. `Ok` is
+    /// this node's share entry. A fake that does not model it does not run it.
+    async fn cosign(
+        &self,
+        _batch: &[u8],
+        _auth: &[u8],
+        _share: &[u8],
+    ) -> Result<Vec<u8>, LogError> {
+        Err(LogError::Enclave(LogOutcome::NotRun))
+    }
+}
+
+/// The one member signature entry (`pk33 | u8 len | DER`) a stored record's signature bundle carries:
+/// the batch author's. The producer stores a quorum bundle of that one entry; a bare entry is read too.
+pub fn authorship_entry(sig_bundle: &[u8]) -> Option<Vec<u8>> {
+    if parse_sig_entry(sig_bundle).is_ok() {
+        return Some(sig_bundle.to_vec());
+    }
+    if sig_bundle.get(..4)? != 1u32.to_le_bytes() || sig_bundle.get(4..8)? != 1u32.to_le_bytes() {
+        return None;
+    }
+    let e = sig_bundle.get(8..)?;
+    parse_sig_entry(e).ok()?;
+    Some(e.to_vec())
+}
+
+/// An apply refusal that a quorum certificate lifts: the batch left the live window (STALE), or this
+/// node's signing horizon after an enclave start refuses to apply it live (#282, -260).
+fn needs_cert(code: i64) -> bool {
+    code == crate::log_client::rc::STALE || code == crate::log_client::rc::HORIZON
+}
+
+/// A batch by its seq and chain hash.
+type SeqChain = (u64, [u8; 32]);
+
+/// #282 (b): the batches (seq, chain hash) this node holds a verified APPLIED share of another member
+/// for and has not applied yet. Shared with the task that answers the members' NACK requests: a NACK
+/// over such a batch is not asked of the enclave, because this node applies the batch on that share
+/// (the witnessed apply) instead, and a NACK signed first would leave the batch neither certifiable nor
+/// retirable.
+#[derive(Debug, Clone, Default)]
+pub struct WitnessBook(
+    std::sync::Arc<std::sync::Mutex<HashSet<SeqChain>>>,
+    std::sync::Arc<std::sync::atomic::AtomicU64>,
+);
+
+impl WitnessBook {
+    /// The NACK server's rule: true (and counted) iff this node holds a witness for `batch`, so its
+    /// enclave is not asked for a NACK over it.
+    pub fn declines_nack(&self, batch: &[u8]) -> bool {
+        let held = self.holds_for(batch);
+        if held {
+            self.1.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        held
+    }
+    fn declined(&self) -> u64 {
+        self.1.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    /// Whether this node holds a witness for the batch `batch` (its seq and chain hash).
+    pub fn holds_for(&self, batch: &[u8]) -> bool {
+        use sha2::{Digest, Sha256};
+        let Some(seq) = crate::log_store::batch_seq(batch) else {
+            return false;
+        };
+        let chain: [u8; 32] = Sha256::digest(batch).into();
+        self.holds(seq, &chain)
+    }
+    pub fn holds(&self, seq: u64, chain: &[u8; 32]) -> bool {
+        self.0.lock().is_ok_and(|b| b.contains(&(seq, *chain)))
+    }
+    pub(crate) fn insert(&self, seq: u64, chain: [u8; 32]) {
+        if let Ok(mut b) = self.0.lock() {
+            b.insert((seq, chain));
+        }
+    }
+    fn remove(&self, seq: u64, chain: &[u8; 32]) {
+        if let Ok(mut b) = self.0.lock() {
+            b.remove(&(seq, *chain));
+        }
+    }
+    /// Keep only the seqs above `anchor` (this node's last stored seq).
+    fn keep_above(&self, anchor: u64) {
+        if let Ok(mut b) = self.0.lock() {
+            b.retain(|(q, _)| *q > anchor);
+        }
+    }
+}
+
+/// R1: one of this node's own batches with another member's share held for it and not cosigned yet:
+/// what the enclave's cosign takes (the batch, this node's authorship entry over it, the share entry).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingCosign {
+    pub seq: u64,
+    pub batch: Vec<u8>,
+    pub auth: Vec<u8>,
+    pub share: Vec<u8>,
+}
+
+/// R1: this node's pending cosigns, shared with the task that answers the members' head-report
+/// requests. A head report over a stale head this node did not sign says MAY_SIGN 0, and the enclave
+/// seals that as a promise never to cosign the head. That task therefore cosigns every pending batch
+/// first (the enclave seals SIGNED for it), so a promise is never made over a share this node already
+/// holds. Only a share still in flight when a member asks remains (see docs on the log's anti-rollback).
+///
+/// The same task notes here the last head this node's enclave reported MAY_SIGN 0 for (the enclave
+/// sealed a promise never to sign it); the follower reads it for the leadership step-down
+/// ([`Follower::yields_leadership`]).
+#[derive(Debug, Clone, Default)]
+pub struct CosignBook(
+    std::sync::Arc<std::sync::Mutex<BTreeMap<u64, PendingCosign>>>,
+    std::sync::Arc<std::sync::Mutex<Option<PromisedHead>>>,
+);
+
+/// A head (seq, chain hash) this node's enclave promised never to sign (it reported MAY_SIGN 0).
+pub type PromisedHead = (u64, [u8; 32]);
+
+impl CosignBook {
+    /// The pending cosigns, lowest seq first.
+    pub fn pending(&self) -> Vec<PendingCosign> {
+        self.0
+            .lock()
+            .map(|b| b.values().cloned().collect())
+            .unwrap_or_default()
+    }
+    fn replace(&self, m: BTreeMap<u64, PendingCosign>) {
+        if let Ok(mut b) = self.0.lock() {
+            *b = m;
+        }
+    }
+    /// This node's enclave reported MAY_SIGN 0 for its head (seq, chain): it promised never to sign it.
+    pub fn note_promise(&self, head: (u64, [u8; 32])) {
+        if let Ok(mut p) = self.1.lock() {
+            *p = Some(head);
+        }
+    }
+    /// The last head this node's enclave promised never to sign, if any was reported.
+    pub fn promised(&self) -> Option<(u64, [u8; 32])> {
+        self.1.lock().ok().and_then(|p| *p)
+    }
+}
+
+/// The most witness shares kept per seq (one per member is enough; the bound keeps a flood out).
+const WITNESSES_PER_SEQ: usize = 4;
+
+/// A share's signature entry, as the enclave reads one (`pk33 | u8 len | DER`).
+fn share_entry(s: &Share) -> Option<Vec<u8>> {
+    let len = u8::try_from(s.der.len()).ok()?;
+    let mut e = Vec::with_capacity(34usize.checked_add(s.der.len())?);
+    e.extend_from_slice(&s.pubkey);
+    e.push(len);
+    e.extend_from_slice(&s.der);
+    Some(e)
 }
 
 /// A peer's APPLIED share the enclave has not checked yet. It cannot be collected (see [`check_share`]).
@@ -106,6 +273,10 @@ pub trait Net: Send + Sync {
         peer: PeerId,
     ) -> anyhow::Result<Option<Vec<u8>>>;
     async fn publish(&self, out: Outgoing);
+    /// Ask one member peer for a NACK over a batch (its enclave decides). A fake without it has none.
+    async fn nack(&self, _peer: PeerId, _req: NackRequest) -> anyhow::Result<NackResponse> {
+        anyhow::bail!("no NACK transport")
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -125,6 +296,12 @@ pub enum Alarm {
     CertViewConflict { seq: u64 },
     /// A peer's APPLIED share did not verify in the enclave.
     BadShare { seq: u64, author: PeerId },
+    /// #282: this node's enclave refused to cosign its own batch at `seq` for a reason that is not the
+    /// batch leaving the live window (`code`: not its head, not its own, its own share as the witness).
+    CosignRefused { seq: u64, code: i64 },
+    /// #282 (b): this node's enclave refused a witnessed apply at `seq` (`code`: the witness is this
+    /// node's own share, does not verify, or this node NACKed the batch before the share reached it).
+    WitnessRefused { seq: u64, code: i64 },
     /// The record applied but could not be stored.
     StoreFailed { seq: u64 },
     /// The enclave head is at `seq` but the store holds only up to `stored` and cannot be repaired from
@@ -162,6 +339,12 @@ pub enum Alarm {
     /// commit's outcome is unknown). The node stopped and resigned; an operator must RESTART THE ENCLAVE
     /// (the unsealed batch is dropped, nothing was signed or published) and the node rejoins.
     ProducerWedged { seq: u64, why: String },
+    /// This node's own head batch `seq` stayed without a certificate past twice the live window, the
+    /// other members' enclaves NACKed it (`nacks` of them), and this node's enclave retired it: the
+    /// node is fenced at `seq` until the certified state transfer takes it to the certified parent
+    /// view (or a later certified view). The batch's orders are not in the cluster's history; the
+    /// record is kept aside in the store.
+    Abandoned { seq: u64, nacks: usize },
     /// 10d-1c P4.3: the enclave refused this node's matcher proposal for `taker` twice, after a book
     /// re-read: a host matcher bug (the enclave refused it, so nothing wrong was applied).
     MatcherRefused { seq: u64, taker: u64, code: i64 },
@@ -213,6 +396,24 @@ pub struct FollowerCfg {
     /// With no announcement of the next seq, the peers are still asked for it this often (an
     /// announcement can be lost), never by the producing leader (its head is the tip).
     pub idle_probe: Duration,
+    /// This node's own head batch without a certificate this long is retired with the members' NACKs
+    /// ([`Follower::try_abandon`]): twice the enclave's live window (PERP_LOG_LAG_SECS = 60), after
+    /// which no member can still apply it live, so no certificate for it can still form.
+    pub abandon_after: Duration,
+    /// Between two NACK rounds for one batch (a round that found too few NACKs, or a refusal).
+    pub abandon_retry: Duration,
+    /// Leadership step-down (liveness): this node stops standing for leadership once its own head batch
+    /// is uncertified, past `abandon_after`, promised (its enclave reported MAY_SIGN 0 for it, so it never
+    /// signs it) and this many CONSECUTIVE NACK rounds over it came back short
+    /// ([`Follower::yields_leadership`]). While it leads, the producer holds the next batch until that
+    /// head is certified, so a member without the batch must lead to build the seq afresh.
+    ///
+    /// 12 rounds: at the default `abandon_retry` (10 s) that is two minutes of short rounds AFTER the
+    /// two-minute `abandon_after`. A tie that resolves on its own does it within a few rounds: the
+    /// other holder retires first and is reinstalled at N − 1, after which its NACK arrives (the gen16
+    /// SIM rehearsal's G7 tie: the second holder was short for about four rounds, 42 s). 12 is three
+    /// times that, so the step-down does not fire in a tie that is still resolving.
+    pub yield_after_short: u32,
 }
 
 impl Default for FollowerCfg {
@@ -226,8 +427,85 @@ impl Default for FollowerCfg {
             peer_backoff: Duration::from_secs(30),
             peer_backoff_max: Duration::from_secs(300),
             idle_probe: Duration::from_secs(5),
+            abandon_after: Duration::from_secs(120),
+            abandon_retry: Duration::from_secs(10),
+            yield_after_short: 12,
         }
     }
+}
+
+/// The NACK / ABANDON state, for the operator status.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+pub struct AbandonStatus {
+    /// "idle" (the head is certified, or no own batch at the head), "waiting" (an own uncertified head,
+    /// younger than `abandon_after`), "collecting" (asking the members for NACKs), "short" (the last
+    /// round found too few), "refused" (this node's enclave refused the ABANDON), "signed" (#282: this
+    /// node signed a share for that head batch, so its enclave never retires it, -261; no further round
+    /// runs for it), "abandoned" (retired; the state transfer takes the node on).
+    pub state: &'static str,
+    /// This node's own uncertified head batch: its seq and how long it has stayed without a certificate.
+    pub uncertified_seq: Option<u64>,
+    pub uncertified_for_ms: Option<u64>,
+    /// NACK rounds run (all batches).
+    pub rounds: u64,
+    /// NACKs the last round collected, and how many the enclave needs.
+    pub nacks_collected: usize,
+    pub nacks_needed: usize,
+    /// The last refusal code: a member's enclave refusing a NACK, or this node's refusing the ABANDON.
+    pub last_refusal: Option<i64>,
+    /// The last batch this node retired: its seq and chain hash (hex).
+    pub last_abandoned_seq: Option<u64>,
+    pub last_abandoned_chain: Option<String>,
+    /// Consecutive NACK rounds over the current own head batch that came back short.
+    pub short_rounds: u32,
+    /// This node does not stand for leadership because of its own head batch
+    /// ([`Follower::yields_leadership`]).
+    pub yielding: bool,
+}
+
+/// #282 (W): the leader's own share, for the operator status. A batch this node built gets its APPLIED
+/// share only by a cosign against the first verified share of another member.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+pub struct CosignStatus {
+    /// "idle" (no own batch waiting for a witness), "waiting" (an own uncertified batch, no other
+    /// member's share yet), "retrying" (the last call did not run or was transient; it is tried again),
+    /// "cosigned" (the last own batch got this node's share), "stale" (the last own batch left the live
+    /// window before a witness came: never cosigned; it certifies only with both other members' shares,
+    /// or is retired by NACK / ABANDON), "refused" (the enclave refused for another reason: an alarm).
+    pub state: &'static str,
+    /// The own batch the state is about.
+    pub seq: Option<u64>,
+    /// Cosign calls made (all batches), and how many returned a share.
+    pub calls: u64,
+    pub cosigned: u64,
+    /// Own batches never cosigned because they left the live window first (-262).
+    pub stale: u64,
+    /// The last own batch left uncosigned that way.
+    pub last_stale_seq: Option<u64>,
+    /// The last code the enclave refused a cosign with.
+    pub last_refusal: Option<i64>,
+    /// #282 (b): late member shares this node relayed to the members after its own batch went stale
+    /// (the third member applies the batch on it).
+    pub relayed: u64,
+    /// Batches this node applied stale on another member's share (the witnessed apply), and signed.
+    pub witnessed: u64,
+    /// Witnessed applies the enclave refused, and the last code.
+    pub witness_refusals: u64,
+    pub last_witness_refusal: Option<i64>,
+    /// NACK requests this node declined because it holds a witness for that batch.
+    pub nacks_declined: u64,
+}
+
+/// One own batch waiting for its cosign.
+#[derive(Debug, Clone)]
+struct CosignSeq {
+    chain: [u8; 32],
+    /// A verified share of another member over this batch, not tried yet.
+    witness: Option<Share>,
+    /// The enclave's final answer for this batch (0: cosigned); never asked again.
+    done: Option<i64>,
+    /// Not before this instant (a retry after a call that did not run).
+    next: Option<Instant>,
 }
 
 pub struct Follower {
@@ -273,6 +551,25 @@ pub struct Follower {
     raised: HashSet<Alarm>,
     alarms: Vec<Alarm>,
     halted: Option<i64>,
+    /// This node's own uncertified head batch (seq, chain hash) and since when it has been that.
+    uncertified_head: Option<(u64, [u8; 32], Instant)>,
+    /// When the next NACK round may run.
+    abandon_next: Option<Instant>,
+    abandon: AbandonStatus,
+    /// The head batch (seq, chain) this node's enclave refused to retire because it signed a share for
+    /// it (-261): no further NACK round is run for it.
+    abandon_signed: Option<(u64, [u8; 32])>,
+    /// #282: this node's member key (its batches' authorship signatures carry it): set by the operator
+    /// configuration, or learned from this node's own commit.
+    own_key: Option<[u8; 33]>,
+    /// #282: this node's own batches waiting for a cosign, by seq.
+    cosign: BTreeMap<u64, CosignSeq>,
+    cosign_status: CosignStatus,
+    /// #282 (b): verified APPLIED shares of other members for seqs above this node's head.
+    witnesses: BTreeMap<u64, Vec<Share>>,
+    witness_book: WitnessBook,
+    /// R1: `cosign`'s pending entries, for the head-report server.
+    cosign_book: CosignBook,
 }
 
 impl Follower {
@@ -303,6 +600,443 @@ impl Follower {
             raised: HashSet::new(),
             alarms: Vec::new(),
             halted: None,
+            uncertified_head: None,
+            abandon_next: None,
+            abandon: AbandonStatus {
+                state: "idle",
+                ..AbandonStatus::default()
+            },
+            abandon_signed: None,
+            own_key: None,
+            cosign: BTreeMap::new(),
+            cosign_status: CosignStatus {
+                state: "idle",
+                ..CosignStatus::default()
+            },
+            witnesses: BTreeMap::new(),
+            witness_book: WitnessBook::default(),
+            cosign_book: CosignBook::default(),
+        }
+    }
+
+    /// R1: the book this node's head-report server reads (it cosigns these before it reports).
+    pub fn cosign_book(&self) -> CosignBook {
+        self.cosign_book.clone()
+    }
+
+    /// Use `book` (shared with this node's head-report server) as the cosign book.
+    pub fn set_cosign_book(&mut self, book: CosignBook) {
+        self.cosign_book = book;
+        self.sync_cosign_book();
+    }
+
+    /// R1: publish the batches waiting for a cosign with a witness in hand to the cosign book.
+    fn sync_cosign_book(&self) {
+        let mut m = BTreeMap::new();
+        for (&seq, c) in &self.cosign {
+            let (None, Some(w)) = (c.done, c.witness.as_ref()) else {
+                continue;
+            };
+            let Ok(Some(rec)) = self.store.get(seq) else {
+                continue;
+            };
+            if rec.chain_hash != c.chain {
+                continue;
+            }
+            if let (Some(auth), Some(share)) = (authorship_entry(&rec.sig_bundle), share_entry(w)) {
+                m.insert(
+                    seq,
+                    PendingCosign {
+                        seq,
+                        batch: rec.batch,
+                        auth,
+                        share,
+                    },
+                );
+            }
+        }
+        self.cosign_book.replace(m);
+    }
+
+    /// #282 (b): the book this node's NACK server reads (it declines a NACK over a batch this node
+    /// holds a witness for).
+    pub fn witness_book(&self) -> WitnessBook {
+        self.witness_book.clone()
+    }
+
+    /// Use `book` (shared with this node's NACK server) as the witness book.
+    pub fn set_witness_book(&mut self, book: WitnessBook) {
+        self.witness_book = book;
+    }
+
+    /// #282 (b): a verified share of another member over a batch above this node's head: a witness this
+    /// node may apply that batch on when it is stale here and no certificate is found.
+    fn note_peer_share(&mut self, s: &Share) {
+        if Some(s.pubkey) == self.own_key {
+            return;
+        }
+        // gen15 G6 (O2): a share at this node's own head seq over ANOTHER batch (a tie: this node holds a
+        // competing batch there) is kept too, so the NACK server declines a NACK over that batch; a NACK signed
+        // first would bar this node from ever applying it (the enclave's refusal check)
+        let anchor = self.anchor();
+        let competing_at_head = s.seq == anchor
+            && matches!(self.store.get(anchor), Ok(Some(r)) if r.chain_hash != s.chain_hash);
+        if s.seq < anchor || (s.seq == anchor && !competing_at_head) {
+            return;
+        }
+        let v = self.witnesses.entry(s.seq).or_default();
+        if v.len() >= WITNESSES_PER_SEQ
+            || v.iter()
+                .any(|w| w.pubkey == s.pubkey && w.chain_hash == s.chain_hash)
+        {
+            return;
+        }
+        v.push(s.clone());
+        self.witness_book.insert(s.seq, s.chain_hash);
+        // the next step asks for that seq at once
+        self.last_probe = None;
+    }
+
+    /// The first witness for (seq, chain) of the batch's own term.
+    fn witness_for(&self, seq: u64, chain: &[u8; 32], term: u64) -> Option<Share> {
+        self.witnesses
+            .get(&seq)?
+            .iter()
+            .find(|w| w.chain_hash == *chain && w.term == term)
+            .cloned()
+    }
+
+    fn drop_witness(&mut self, seq: u64, chain: &[u8; 32], pubkey: Option<&[u8; 33]>) {
+        if let Some(v) = self.witnesses.get_mut(&seq) {
+            v.retain(|w| !(w.chain_hash == *chain && pubkey.is_none_or(|p| w.pubkey == *p)));
+            if !v.iter().any(|w| w.chain_hash == *chain) {
+                self.witness_book.remove(seq, chain);
+            }
+            if v.is_empty() {
+                self.witnesses.remove(&seq);
+            }
+        }
+    }
+
+    /// #282 (b): a stale batch applied on another member's share. The enclave signs this node's share
+    /// as on a live apply.
+    async fn apply_witnessed(
+        &self,
+        enclave: &dyn Enclave,
+        rec: &LogRecord,
+        w: &Share,
+    ) -> Result<Applied, LogError> {
+        let Some(entry) = share_entry(w) else {
+            return Err(LogError::Enclave(LogOutcome::Refused(
+                crate::log_client::rc::MALFORMED,
+            )));
+        };
+        enclave
+            .apply(&ApplyInput {
+                batch: &rec.batch,
+                quote_blob: &rec.quote_blob,
+                market_id: rec.market_id,
+                side_blobs: &rec.side_blobs,
+                sig_bundle: &rec.sig_bundle,
+                cert_bundle: &[],
+                cert_view: Some(&w.view),
+                witness: Some(&entry),
+            })
+            .await
+    }
+
+    /// The enclave refused a witnessed apply (not a halt). The witness is dropped when it can never
+    /// serve (this node's own share -264, or it does not verify); all witnesses of the batch are dropped
+    /// when this node NACKed it (-242: the residual the relay and the NACK decline are there to avoid).
+    /// Each of these is an alarm. Anything else (the horizon, amnesia, a call that did not run) keeps the
+    /// witness for the next step, which the loop paces.
+    fn on_witness_refused(&mut self, seq: u64, chain: &[u8; 32], w: &Share, e: &LogError) {
+        use crate::log_client::rc;
+        let code = match e {
+            LogError::Enclave(
+                LogOutcome::Refused(c) | LogOutcome::Transient(c) | LogOutcome::Halted(c),
+            ) => Some(*c),
+            _ => None,
+        };
+        self.cosign_status.witness_refusals = self.cosign_status.witness_refusals.saturating_add(1);
+        self.cosign_status.last_witness_refusal = code;
+        match code {
+            Some(c)
+                if c == rc::WITNESS_SELF
+                    || c == rc::BAD_SIG
+                    || c == rc::MALFORMED
+                    || c == rc::BAD_INPUT =>
+            {
+                tracing::error!(seq, code = c, "log: a witness share was refused; dropped");
+                self.drop_witness(seq, chain, Some(&w.pubkey));
+                self.raise(Alarm::WitnessRefused { seq, code: c });
+            }
+            Some(c) if c == rc::LOG_REFUSED => {
+                tracing::error!(
+                    seq,
+                    "log: this node NACKed the batch before another member's share reached it; it is not applied here"
+                );
+                self.drop_witness(seq, chain, None);
+                self.raise(Alarm::WitnessRefused { seq, code: c });
+            }
+            _ => tracing::info!(seq, "log: witnessed apply not done yet: {e}"),
+        }
+    }
+
+    /// #282: this node's member key, from the operator configuration (the authorship signature of a
+    /// batch this node built carries it). With it, a batch this node built before a restart of this
+    /// process is still cosigned.
+    pub fn set_own_key(&mut self, key: [u8; 33]) {
+        self.own_key = Some(key);
+    }
+
+    /// The cosign state, for the status.
+    pub fn cosign_status(&self) -> CosignStatus {
+        let mut s = self.cosign_status.clone();
+        s.nacks_declined = self.witness_book.declined();
+        s
+    }
+
+    /// #282: whether `rec` was built by this node (its authorship signature is by this node's key).
+    fn authored(&self, rec: &LogRecord) -> bool {
+        let Some(k) = self.own_key else {
+            return false;
+        };
+        authorship_entry(&rec.sig_bundle)
+            .and_then(|e| e.get(..33).map(|p| p == k))
+            .unwrap_or(false)
+    }
+
+    /// #282: a verified share of another member over (seq, chain). If the batch is this node's own
+    /// stored batch and this node holds no share for it yet, the share is kept as the witness for the
+    /// cosign ([`Follower::cosign_pending`]). The first one is used; a later one only replaces a witness
+    /// the enclave did not take.
+    fn note_witness(&mut self, s: &Share) {
+        if self.own_shares.contains_key(&s.seq) || Some(s.pubkey) == self.own_key {
+            return;
+        }
+        let Ok(Some(rec)) = self.store.get(s.seq) else {
+            return;
+        };
+        if rec.chain_hash != s.chain_hash || !self.authored(&rec) {
+            return;
+        }
+        let e = self.cosign.entry(s.seq).or_insert(CosignSeq {
+            chain: s.chain_hash,
+            witness: None,
+            done: None,
+            next: None,
+        });
+        if e.chain != s.chain_hash {
+            *e = CosignSeq {
+                chain: s.chain_hash,
+                witness: None,
+                done: None,
+                next: None,
+            };
+        }
+        if e.done.is_none() && e.witness.is_none() {
+            e.witness = Some(s.clone());
+        }
+        self.sync_cosign_book();
+    }
+
+    /// #282 (W): cosign this node's own batches that have a witness: the enclave signs this node's
+    /// APPLIED share against the other member's share, and that share is then handled exactly as a
+    /// share from an apply: published (the record is already durable) and collected, so the
+    /// certificate (the witness's share and this one) is verified at quorum and stored.
+    ///
+    /// The enclave's answer decides what follows:
+    /// - a share: cosigned, never asked again;
+    /// - -262 (this node promised never to sign the batch: it answered a member's head report with
+    ///   MAY_SIGN 0 for it, and the enclave sealed that): never cosigned and never asked again. The batch certifies only with both other members' shares; if it does not, it is this
+    ///   node's uncertified head and the NACK / ABANDON path retires it (an unsigned head may be
+    ///   retired; a head this node signed may not, -261);
+    /// - -257 / -258 (not its head, not its own): an alarm, never asked again for this batch;
+    /// - -259 or a share that does not verify: that witness is dropped, the next member's share is used
+    ///   (-259 also raises an alarm: the host handed the enclave its own share);
+    /// - the enclave amnesic, the horizon (-260), a call that did not run: tried again after
+    ///   `cert_sweep` (the batch leaving the window ends it with -262).
+    pub async fn cosign_pending(&mut self, enclave: &dyn Enclave, net: &dyn Net, now: Instant) {
+        self.cosign_pending_once(enclave, net, now).await;
+        self.sync_cosign_book();
+    }
+
+    async fn cosign_pending_once(&mut self, enclave: &dyn Enclave, net: &dyn Net, now: Instant) {
+        use crate::log_client::rc;
+        let seqs: Vec<u64> = self
+            .cosign
+            .iter()
+            .filter(|(_, c)| {
+                c.done.is_none() && c.witness.is_some() && c.next.is_none_or(|t| now >= t)
+            })
+            .map(|(q, _)| *q)
+            .collect();
+        for seq in seqs {
+            let Some(w) = self.cosign.get(&seq).and_then(|c| c.witness.clone()) else {
+                continue;
+            };
+            if self.has_cert(seq) {
+                // certified by the other members' shares already: no share of this node is needed
+                self.cosign.remove(&seq);
+                continue;
+            }
+            let rec = match self.store.get(seq) {
+                Ok(Some(r)) if r.chain_hash == w.chain_hash => r,
+                _ => {
+                    self.cosign.remove(&seq);
+                    continue;
+                }
+            };
+            let (Some(auth), Some(share)) = (authorship_entry(&rec.sig_bundle), share_entry(&w))
+            else {
+                self.cosign.remove(&seq);
+                continue;
+            };
+            self.cosign_status.seq = Some(seq);
+            self.cosign_status.calls = self.cosign_status.calls.saturating_add(1);
+            let out = enclave.cosign(&rec.batch, &auth, &share).await;
+            let code = match &out {
+                Ok(_) => None,
+                Err(LogError::Enclave(
+                    LogOutcome::Refused(c) | LogOutcome::Transient(c) | LogOutcome::Halted(c),
+                )) => Some(*c),
+                Err(_) => None,
+            };
+            if let Some(c) = code {
+                self.cosign_status.last_refusal = Some(c);
+            }
+            let Some(entry) = self.cosign.get_mut(&seq) else {
+                continue;
+            };
+            match out {
+                Ok(mine) => {
+                    entry.done = Some(0);
+                    entry.witness = None;
+                    self.cosign_status.cosigned = self.cosign_status.cosigned.saturating_add(1);
+                    self.cosign_status.state = "cosigned";
+                    self.publish_own_share(enclave, net, &rec, &w.view, &mine)
+                        .await;
+                }
+                Err(LogError::Enclave(_)) if code == Some(rc::COSIGN_STALE) => {
+                    entry.done = Some(rc::COSIGN_STALE);
+                    entry.witness = None;
+                    self.cosign_status.stale = self.cosign_status.stale.saturating_add(1);
+                    self.cosign_status.last_stale_seq = Some(seq);
+                    self.cosign_status.state = "stale";
+                    tracing::warn!(
+                        seq,
+                        "log: this node promised (a head report with MAY_SIGN 0) never to sign its own \
+                         batch before another member's share reached it: not cosigned; that share is relayed \
+                         to the members, which apply the batch on it"
+                    );
+                    // #282 (b): at once, before the third member's NACK round can start
+                    self.relay_share(net, &rec, &w, &share).await;
+                }
+                Err(LogError::Enclave(_))
+                    if code == Some(rc::COSIGN_NOT_HEAD) || code == Some(rc::COSIGN_NOT_OWN) =>
+                {
+                    let c = code.unwrap_or_default();
+                    entry.done = Some(c);
+                    entry.witness = None;
+                    self.cosign_status.state = "refused";
+                    tracing::error!(
+                        seq,
+                        code = c,
+                        "log: the enclave refused to cosign this node's batch"
+                    );
+                    self.raise(Alarm::CosignRefused { seq, code: c });
+                }
+                Err(LogError::Enclave(_))
+                    if code == Some(rc::COSIGN_SELF)
+                        || code == Some(rc::BAD_SIG)
+                        || code == Some(rc::MALFORMED)
+                        || code == Some(rc::BAD_INPUT) =>
+                {
+                    let c = code.unwrap_or_default();
+                    entry.witness = None;
+                    self.cosign_status.state = "waiting";
+                    tracing::error!(seq, code = c, "log: a witness share was refused for the cosign; waiting for another member's");
+                    if c == rc::COSIGN_SELF {
+                        self.raise(Alarm::CosignRefused { seq, code: c });
+                    }
+                }
+                Err(e) => {
+                    entry.next = now.checked_add(self.cfg.cert_sweep);
+                    self.cosign_status.state = "retrying";
+                    tracing::info!(seq, "log: cosign not done yet, tried again: {e}");
+                }
+            }
+        }
+    }
+
+    /// #282 (b): re-publish another member's share over this node's stored batch, so that a member that
+    /// missed it can apply the batch on it.
+    async fn relay_share(&mut self, net: &dyn Net, rec: &LogRecord, w: &Share, entry: &[u8]) {
+        let durable = match self.store.put(rec) {
+            Ok(d) => d,
+            Err(e) => {
+                tracing::error!(
+                    seq = rec.seq,
+                    "the relayed share's record is not durable here: {e:#}"
+                );
+                return;
+            }
+        };
+        match Outgoing::applied(&durable, &w.view, entry) {
+            Ok(msg) => {
+                net.publish(msg).await;
+                self.cosign_status.relayed = self.cosign_status.relayed.saturating_add(1);
+            }
+            Err(e) => tracing::error!(seq = rec.seq, "the late share cannot be relayed: {e:#}"),
+        }
+    }
+
+    /// The share the enclave signed for this node's own batch: published and collected as an applied
+    /// one is, from the durable record (the store hands its proof again for the stored record).
+    async fn publish_own_share(
+        &mut self,
+        enclave: &dyn Enclave,
+        net: &dyn Net,
+        rec: &LogRecord,
+        view: &[u8; 32],
+        mine: &[u8],
+    ) {
+        let seq = rec.seq;
+        let durable = match self.store.put(rec) {
+            Ok(d) => d,
+            Err(e) => {
+                tracing::error!(seq, "the cosigned record is not durable here: {e:#}");
+                self.raise(Alarm::StoreFailed { seq });
+                return;
+            }
+        };
+        match (
+            Outgoing::applied(&durable, view, mine),
+            parse_sig_entry(mine),
+            durable.term(),
+        ) {
+            (Ok(msg), Ok((pubkey, der)), Some(term)) => {
+                self.own_shares.insert(seq, (msg.clone(), None));
+                net.publish(msg).await;
+                self.collect(
+                    enclave,
+                    Share {
+                        seq,
+                        term,
+                        chain_hash: rec.chain_hash,
+                        view: *view,
+                        pubkey,
+                        der,
+                    },
+                    true,
+                )
+                .await;
+            }
+            _ => tracing::error!(
+                seq,
+                "the enclave's cosigned share is malformed; not published"
+            ),
         }
     }
 
@@ -564,12 +1298,23 @@ impl Follower {
         self.orphaned = None;
         self.odd_uncertified = None;
         self.own_shares.clear();
+        self.cosign.clear();
+        self.sync_cosign_book();
+        self.witnesses.clear();
+        self.witness_book.keep_above(u64::MAX);
+        self.abandon_signed = None;
         self.max_announced = None;
         self.unreachable.clear();
         self.last_probe = None;
         self.build_ok = None;
         self.build_probe = None;
         self.halted = None;
+        self.uncertified_head = None;
+        self.abandon_next = None;
+        self.abandon.state = "idle";
+        self.abandon.uncertified_seq = None;
+        self.abandon.uncertified_for_ms = None;
+        self.abandon.short_rounds = 0;
         self.raised.clear();
         self.raise(Alarm::Reinstalled { seq: r.seq, peer });
         Ok(aside)
@@ -582,6 +1327,242 @@ impl Follower {
         use crate::log_client::rc;
         matches!(self.halted, Some(c) if c == rc::DIVERGED || c == rc::FENCED || c == rc::ERR_FENCED || c == rc::REJOIN_FORK
             || c == rc::REJOIN_SET_FORK)
+    }
+
+    /// The NACK / ABANDON state, for the status.
+    pub fn abandon_status(&self) -> AbandonStatus {
+        let mut a = self.abandon.clone();
+        a.yielding = self.yields_leadership();
+        if let Some((_, _, since)) = self.uncertified_head {
+            a.uncertified_for_ms =
+                Some(u64::try_from(since.elapsed().as_millis()).unwrap_or(u64::MAX));
+        }
+        a
+    }
+
+    /// The distinct NACKs from other members an ABANDON needs: n − t + 1 (n members, t the quorum).
+    fn nacks_needed(&self) -> usize {
+        self.members
+            .len()
+            .saturating_add(1)
+            .saturating_sub(self.cfg.quorum_shares)
+            .saturating_add(1)
+    }
+
+    /// Liveness: whether this node should stop standing for leadership (and step down if it leads).
+    ///
+    /// True while this node's own head batch is uncertified past `abandon_after`, PROMISED (this node's
+    /// enclave reported MAY_SIGN 0 for exactly that batch, so it never signs it: the batch certifies only
+    /// with both other members' shares), and the last `yield_after_short` consecutive NACK rounds over it
+    /// were short (a member's enclave cannot NACK it, e.g. one restarted since). A leader in that state
+    /// holds the next batch for good (the producer waits for its head's certificate); a member that does
+    /// not hold the batch, once it leads, builds the seq afresh, and this node is then reinstalled past it.
+    /// It never changes what any enclave signs: the election input only.
+    pub fn yields_leadership(&self) -> bool {
+        let Some((seq, chain, _)) = self.uncertified_head else {
+            return false;
+        };
+        self.abandon.short_rounds >= self.cfg.yield_after_short
+            && self.cosign_book.promised() == Some((seq, chain))
+    }
+
+    /// Whether this node may stand for leadership, as far as the follower knows: not halted, and not
+    /// yielding over its own head batch ([`Follower::yields_leadership`]). The loop adds sync and amnesia.
+    pub fn may_stand(&self) -> bool {
+        self.halted.is_none() && !self.yields_leadership()
+    }
+
+    fn forget_uncertified_head(&mut self) {
+        self.uncertified_head = None;
+        self.abandon.short_rounds = 0;
+        self.abandon_next = None;
+        self.abandon.uncertified_seq = None;
+        self.abandon.uncertified_for_ms = None;
+        if self.abandon.state != "abandoned" {
+            self.abandon.state = "idle";
+        }
+    }
+
+    /// Retire this node's own uncertified head batch once it has stayed without a certificate for
+    /// `abandon_after` (a tie at one seq that no live apply can break: two members hold different
+    /// uncertified batches, or the third reached the seq only after both left the live window).
+    ///
+    /// Only this node's OWN head batch, only while the enclave head is that stored, uncertified record
+    /// and the node is not halted. The other members' enclaves are asked for NACKs over it (each
+    /// decides from its own head and clock; a member that holds the batch, or for which it is still
+    /// live, refuses). With `n − t + 1` NACKs this node's enclave retires the batch and fences; the
+    /// record is moved aside, and the node halts as fenced, which the certified state transfer repairs
+    /// (to the certified parent view, or a later certified view). Whether the batch may be retired is
+    /// the enclaves' decision alone; the host only times the attempt. Returns whether it retired one.
+    pub async fn try_abandon(
+        &mut self,
+        enclave: &dyn Enclave,
+        net: &dyn Net,
+        now: Instant,
+    ) -> bool {
+        if self.halted.is_some() {
+            return false;
+        }
+        let Ok(head) = enclave.head().await else {
+            return false;
+        };
+        if !head.on || head.fenced || head.seq == 0 || self.store.last_seq() != Some(head.seq) {
+            self.forget_uncertified_head();
+            return false;
+        }
+        if self.has_cert(head.seq) {
+            self.forget_uncertified_head();
+            return false;
+        }
+        let Ok(Some(rec)) = self.store.get(head.seq) else {
+            self.forget_uncertified_head();
+            return false;
+        };
+        if rec.chain_hash != head.chain_hash {
+            self.forget_uncertified_head();
+            return false;
+        }
+        let since = match self.uncertified_head {
+            Some((q, c, t)) if q == head.seq && c == head.chain_hash => t,
+            _ => {
+                self.uncertified_head = Some((head.seq, head.chain_hash, now));
+                self.abandon.short_rounds = 0;
+                self.abandon_next = None;
+                now
+            }
+        };
+        self.abandon.uncertified_seq = Some(head.seq);
+        if now.saturating_duration_since(since) < self.cfg.abandon_after {
+            self.abandon.state = "waiting";
+            return false;
+        }
+        if self.abandon_signed == Some((head.seq, head.chain_hash))
+            || self.own_shares.contains_key(&head.seq)
+        {
+            // #282: this node signed a share for its head batch (its own share is held for that seq, or the
+            // enclave answered -261 once); its enclave never retires it, so no NACK round is asked for (O3)
+            self.abandon_signed = Some((head.seq, head.chain_hash));
+            self.abandon.state = "signed";
+            return false;
+        }
+        if self.abandon_next.is_some_and(|t| now < t) {
+            return false;
+        }
+        self.abandon_next = now.checked_add(self.cfg.abandon_retry);
+        self.abandon.state = "collecting";
+        self.abandon.rounds = self.abandon.rounds.saturating_add(1);
+        let need = self.nacks_needed();
+        self.abandon.nacks_needed = need;
+        let req = NackRequest {
+            batch: rec.batch.clone(),
+            sig_bundle: rec.sig_bundle.clone(),
+        };
+        let mut nacks: Vec<Vec<u8>> = Vec::new();
+        let members = self.members.clone();
+        for p in members {
+            if nacks.len() >= crate::log_client::NACK_MAX {
+                break;
+            }
+            match net.nack(p, req.clone()).await {
+                // only a NACK over exactly this batch is carried (the enclave checks it again)
+                Ok(NackResponse::Nack(b))
+                    if b.len() == crate::log_client::NACK_LEN
+                        && b.get(..8) == Some(&head.seq.to_be_bytes()[..])
+                        && b.get(8..40) == Some(&head.chain_hash[..]) =>
+                {
+                    nacks.push(b)
+                }
+                Ok(NackResponse::Nack(_)) => {
+                    tracing::warn!(peer = %p, seq = head.seq, "log: a member's NACK names another batch; dropped");
+                }
+                Ok(NackResponse::Refused(c)) => {
+                    tracing::info!(peer = %p, seq = head.seq, code = c, "log: a member's enclave refused a NACK");
+                    self.abandon.last_refusal = Some(c);
+                }
+                Ok(NackResponse::None) => {}
+                Err(e) => {
+                    tracing::debug!(peer = %p, "log: NACK request: {e:#}");
+                }
+            }
+        }
+        self.abandon.nacks_collected = nacks.len();
+        if nacks.len() < need {
+            self.abandon.state = "short";
+            self.abandon.short_rounds = self.abandon.short_rounds.saturating_add(1);
+            tracing::warn!(
+                seq = head.seq,
+                nacks = nacks.len(),
+                need,
+                short_rounds = self.abandon.short_rounds,
+                "log: this node's head batch is still uncertified; too few NACKs to retire it yet"
+            );
+            if self.abandon.short_rounds == self.cfg.yield_after_short && self.yields_leadership() {
+                tracing::warn!(
+                    seq = head.seq,
+                    "log: this node's own head batch stays uncertified and short of NACKs; this node stops \
+                     standing for leadership so that a member without the batch can build the seq"
+                );
+            }
+            return false;
+        }
+        self.abandon.short_rounds = 0;
+        let all = nacks.concat();
+        match enclave.abandon(&rec.batch, &all).await {
+            Ok(()) => {}
+            Err(e) => {
+                if let LogError::Enclave(
+                    LogOutcome::Refused(c) | LogOutcome::Halted(c) | LogOutcome::Transient(c),
+                ) = e
+                {
+                    self.abandon.last_refusal = Some(c);
+                    if c == crate::log_client::rc::ABANDON_SIGNED {
+                        self.abandon_signed = Some((head.seq, head.chain_hash));
+                        self.abandon.state = "signed";
+                        tracing::warn!(
+                            seq = head.seq,
+                            "log: this node signed a share for its uncertified head batch; it is never retired here (-261)"
+                        );
+                        return false;
+                    }
+                }
+                self.abandon.state = "refused";
+                tracing::warn!(
+                    seq = head.seq,
+                    "log: this node's enclave refused to retire its head batch: {e}"
+                );
+                return false;
+            }
+        }
+        // the enclave retired the batch and fenced: this node no longer serves it, and its store ends
+        // where the certified parent will put the enclave
+        match self.store.retire_last(head.seq, &head.chain_hash) {
+            Ok(aside) => {
+                tracing::warn!(seq = head.seq, nacks = nacks.len(), aside = %aside.display(), "log: this node's uncertified head batch is retired; the state transfer takes the certified view")
+            }
+            Err(e) => {
+                tracing::error!(
+                    seq = head.seq,
+                    "log: the retired batch could not be moved aside: {e:#}"
+                );
+                self.raise(Alarm::StoreFailed { seq: head.seq });
+            }
+        }
+        self.abandon.state = "abandoned";
+        self.abandon.last_abandoned_seq = Some(head.seq);
+        self.abandon.last_abandoned_chain = Some(hex::encode(head.chain_hash));
+        self.uncertified_head = None;
+        self.abandon_next = None;
+        self.abandon.uncertified_seq = None;
+        self.abandon.uncertified_for_ms = None;
+        self.own_shares.remove(&head.seq);
+        self.halt_with(
+            Alarm::Abandoned {
+                seq: head.seq,
+                nacks: nacks.len(),
+            },
+            crate::log_client::rc::FENCED,
+        );
+        true
     }
 
     fn halt(&mut self, seq: u64, code: i64) -> Step {
@@ -605,6 +1586,11 @@ impl Follower {
     fn prune(&mut self) {
         let floor = self.anchor().saturating_sub(self.cfg.window);
         self.own_shares.retain(|&q, _| q > floor);
+        self.cosign.retain(|&q, _| q > floor);
+        self.sync_cosign_book();
+        let anchor = self.anchor();
+        self.witnesses.retain(|&q, _| q > anchor);
+        self.witness_book.keep_above(anchor);
         self.announced.retain(|&q, _| q > floor);
         self.pending_certs.retain(|&q, _| q > floor);
         self.raised.retain(|a| match a {
@@ -614,6 +1600,8 @@ impl Follower {
             | Alarm::CertConflict { seq }
             | Alarm::CertViewConflict { seq }
             | Alarm::BadShare { seq, .. }
+            | Alarm::CosignRefused { seq, .. }
+            | Alarm::WitnessRefused { seq, .. }
             | Alarm::StoreFailed { seq }
             | Alarm::StoreBehind { seq, .. }
             | Alarm::ViewPeerOdd { seq, .. }
@@ -624,7 +1612,7 @@ impl Follower {
             Alarm::ViewMinority { .. } => true,
             Alarm::Halted { .. } => true,
             Alarm::Fenced | Alarm::RejoinFork | Alarm::RejoinStuck { .. } => true,
-            Alarm::Orphaned { .. } => true,
+            Alarm::Orphaned { .. } | Alarm::Abandoned { .. } => true,
             Alarm::BatchLeftOpen { .. } => true,
             Alarm::Reinstalled { .. } | Alarm::XferFailed { .. } => true,
         });
@@ -681,17 +1669,27 @@ impl Follower {
             ShareCheck::Bad { seq, author } => self.raise(Alarm::BadShare { seq, author }),
             ShareCheck::Verified(CheckedShare(s)) => {
                 if self.in_window(s.seq) {
-                    self.collect(enclave, s).await;
+                    self.note_witness(&s);
+                    self.note_peer_share(&s);
+                    self.collect(enclave, s, false).await;
                 }
             }
         }
     }
 
-    /// Add a verified share (a peer's checked one, or this node's own); store the certificate once it
-    /// verifies at quorum.
-    async fn collect(&mut self, enclave: &dyn Enclave, s: Share) {
+    /// Add a verified share (a peer's checked one, or this node's `own`); store the certificate once it
+    /// verifies at quorum. This node's own share is the batch it applied: the seq collects for that
+    /// batch even if a share for another batch at the seq arrived first (a tied or retired batch's
+    /// holder re-sends its share; it must not keep the applied batch from being certified).
+    async fn collect(&mut self, enclave: &dyn Enclave, s: Share, own: bool) {
         let (seq, term, chain, view) = (s.seq, s.term, s.chain_hash, s.view);
-        match self.collector.add(s, self.anchor()) {
+        let anchor = self.anchor();
+        let outcome = if own {
+            self.collector.add_own(s, anchor)
+        } else {
+            self.collector.add(s, anchor)
+        };
+        match outcome {
             ShareOutcome::Ready(bundle) => {
                 if enclave
                     .check_applied(seq, term, &chain, &view, &bundle, true)
@@ -705,6 +1703,19 @@ impl Follower {
                     return;
                 }
                 let cert = Cert { view, bundle };
+                // a certificate is stored only beside the batch it certifies: a node that holds
+                // another batch at the seq without a share of its own (#282: the author before its
+                // cosign, or a catch-up) never stores the other batch's certificate as its own
+                if let Ok(Some(r)) = self.store.get(seq) {
+                    if r.chain_hash != chain {
+                        tracing::warn!(
+                            seq,
+                            "a certificate for another batch than this node's at the seq; not stored"
+                        );
+                        self.raise(Alarm::CertConflict { seq });
+                        return;
+                    }
+                }
                 if self.store.last_seq().is_some_and(|l| seq <= l)
                     && self.store.first_seq().is_some_and(|f| seq >= f)
                 {
@@ -890,6 +1901,10 @@ impl Follower {
     /// 10d-1c: the leader's OWN committed batch, handled exactly as an applied one: stored first (no
     /// announcement or share before it is durable), then announced, then this node's APPLIED share
     /// published and collected. `Step::Applied` only when it was stored.
+    ///
+    /// #282 (W): an enclave whose commit signs no share (`out.share` empty) signs this node's share by a
+    /// cosign once another member's verified share over the batch arrives ([`Follower::cosign_pending`]).
+    /// The batch is registered for it here; the authorship signature also tells this node its key.
     pub async fn finish_own(
         &mut self,
         enclave: &dyn Enclave,
@@ -897,7 +1912,33 @@ impl Follower {
         rec: LogRecord,
         out: Applied,
     ) -> Step {
-        self.finish_applied(enclave, net, rec, out, None).await
+        let (seq, chain, signs_now) = (rec.seq, rec.chain_hash, !out.share.is_empty());
+        if let Some(k) = authorship_entry(&rec.sig_bundle)
+            .and_then(|e| e.get(..33).and_then(|p| <[u8; 33]>::try_from(p).ok()))
+        {
+            if self.own_key.is_some_and(|o| o != k) {
+                tracing::warn!(
+                    seq,
+                    "log: this node's batch is signed by another key than configured"
+                );
+            }
+            self.own_key = Some(k);
+        }
+        let step = self.finish_applied(enclave, net, rec, out, None).await;
+        if !signs_now && matches!(step, Step::Applied { .. }) {
+            self.cosign.insert(
+                seq,
+                CosignSeq {
+                    chain,
+                    witness: None,
+                    done: None,
+                    next: None,
+                },
+            );
+            self.cosign_status.state = "waiting";
+            self.cosign_status.seq = Some(seq);
+        }
+        step
     }
 
     /// `caught_up`: the quorum certificate the enclave accepted in THIS apply (a STALE batch retried
@@ -940,6 +1981,7 @@ impl Follower {
                             pubkey,
                             der,
                         },
+                        true,
                     )
                     .await;
                 }
@@ -1052,7 +2094,7 @@ impl Follower {
             let mut cert = self.pending_certs.get(&n).cloned();
             let mut outcome = self.apply(enclave, &rec, cert.as_ref()).await;
             let mut fetched = false;
-            if matches!(outcome, Err(LogError::Enclave(LogOutcome::Transient(c))) if c == crate::log_client::rc::STALE)
+            if matches!(outcome, Err(LogError::Enclave(LogOutcome::Transient(c))) if needs_cert(c))
                 && cert.is_none()
             {
                 if let Some(t) = crate::log_store::batch_term(&rec.batch) {
@@ -1061,6 +2103,29 @@ impl Follower {
                 if cert.is_some() {
                     outcome = self.apply(enclave, &rec, cert.as_ref()).await;
                     fetched = true;
+                }
+            }
+            // #282 (b): stale, no certificate: on another member's share over it
+            if matches!(outcome, Err(LogError::Enclave(LogOutcome::Transient(c))) if c == crate::log_client::rc::STALE)
+                && cert.is_none()
+            {
+                if let Some(w) = crate::log_store::batch_term(&rec.batch)
+                    .and_then(|t| self.witness_for(n, &rec.chain_hash, t))
+                {
+                    outcome = self.apply_witnessed(enclave, &rec, &w).await;
+                    match &outcome {
+                        Ok(_) => {
+                            self.cosign_status.witnessed =
+                                self.cosign_status.witnessed.saturating_add(1);
+                        }
+                        Err(e @ LogError::Enclave(LogOutcome::Halted(_))) => {
+                            tracing::warn!(seq = n, "witnessed apply: {e}")
+                        }
+                        Err(e) => {
+                            self.on_witness_refused(n, &rec.chain_hash, &w, e);
+                            continue;
+                        }
+                    }
                 }
             }
             match outcome {
@@ -1132,6 +2197,7 @@ impl Follower {
         if let Some(code) = self.halted {
             return Step::Halted(code);
         }
+        self.cosign_pending(enclave, net, now).await;
         if let Some((seq, since)) = self.odd_uncertified {
             let Some(next) = seq.checked_add(1) else {
                 self.odd_uncertified = None;
@@ -1145,6 +2211,18 @@ impl Follower {
             }
             if now.saturating_duration_since(since) >= self.cfg.cert_sweep {
                 self.odd_uncertified = None;
+                if !self.own_shares.contains_key(&seq) {
+                    // gen15 G6 (O1): this node never signed its odd head batch (under #282 W a commit signs no
+                    // share), so the majority's batch may itself be uncertified: no sticky halt. The NACK /
+                    // ABANDON path retires the head if the enclaves allow it, and the certified state transfer
+                    // takes the node on once a certificate exists (detect_orphan again on the next odd view)
+                    tracing::warn!(
+                        seq,
+                        "log: this node's unsigned head batch is in the view minority with no certificate yet; \
+                         not halting: the NACK / ABANDON path or a later certificate resolves it"
+                    );
+                    return Step::Wait("view odd at an unsigned own seq: waiting for NACK/ABANDON or a certificate");
+                }
                 self.raise(Alarm::ViewMinority { seq });
                 return self.halt(seq, crate::log_client::rc::DIVERGED);
             }
@@ -1206,6 +2284,9 @@ impl Follower {
         // member's copy of it is the same batch and gets the same answer
         let mut stale_chains: HashSet<[u8; 32]> = HashSet::new();
         let mut stale = false;
+        let mut horizon = false;
+        // a copy this node's enclave refused because it NACKed that exact batch
+        let mut refused_nacked = false;
         let mut cert: Option<Cert> = pending_cert.clone();
         // the chain hash a certificate in `cert` was fetched for (None: the pending one, or none)
         let mut cert_chain: Option<[u8; 32]> = None;
@@ -1241,7 +2322,7 @@ impl Follower {
             // this copy was STALE without a certificate and the enclave applied it WITH the fetched one:
             // the enclave accepted that certificate at quorum in this very apply
             let mut retried_with_fetched = false;
-            if matches!(outcome, Err(LogError::Enclave(LogOutcome::Transient(c))) if c == crate::log_client::rc::STALE)
+            if matches!(outcome, Err(LogError::Enclave(LogOutcome::Transient(c))) if needs_cert(c))
                 && cert.is_none()
             {
                 // A certificate is over seq ‖ term ‖ chain hash ‖ view; the term is the batch header's.
@@ -1252,6 +2333,36 @@ impl Follower {
                     cert_chain = Some(rec.chain_hash);
                     outcome = self.apply(enclave, &rec, cert.as_ref()).await;
                     retried_with_fetched = true;
+                }
+            }
+            // #282 (b): stale and no certificate anywhere: applied on the first verified share of
+            // another member over this exact batch (never this node's own), and signed
+            if matches!(outcome, Err(LogError::Enclave(LogOutcome::Transient(c))) if c == crate::log_client::rc::STALE)
+                && cert.is_none()
+            {
+                if let Some(w) = crate::log_store::batch_term(&rec.batch)
+                    .and_then(|t| self.witness_for(n, &rec.chain_hash, t))
+                {
+                    outcome = self.apply_witnessed(enclave, &rec, &w).await;
+                    match &outcome {
+                        Ok(_) => {
+                            self.cosign_status.witnessed =
+                                self.cosign_status.witnessed.saturating_add(1);
+                            tracing::info!(
+                                seq = n,
+                                "log: a stale batch applied on another member's share"
+                            );
+                        }
+                        Err(LogError::Enclave(LogOutcome::Halted(_))) => {}
+                        Err(e) => {
+                            self.on_witness_refused(n, &rec.chain_hash, &w, e);
+                            stale = true;
+                            stale_chains.insert(rec.chain_hash);
+                            only_bad_sig = false;
+                            last_code = crate::log_client::rc::STALE;
+                            continue;
+                        }
+                    }
                 }
             }
             match outcome {
@@ -1278,9 +2389,12 @@ impl Follower {
                         last_code = c;
                         continue;
                     }
-                    LogOutcome::Transient(c) if c == crate::log_client::rc::STALE => {
+                    LogOutcome::Transient(c) if needs_cert(c) => {
                         // another member may hold a different batch at n that has a certificate
+                        // (-260: this node's signing horizon refuses a live apply; a certificate
+                        // catches it up)
                         stale = true;
+                        horizon |= c == crate::log_client::rc::HORIZON;
                         stale_chains.insert(rec.chain_hash);
                         only_bad_sig = false;
                         last_code = c;
@@ -1295,6 +2409,16 @@ impl Follower {
                     }
                     LogOutcome::Off => return Step::Off,
                     LogOutcome::NotRun => return Step::Wait("enclave unavailable"),
+                    LogOutcome::Refused(c) if c == crate::log_client::rc::LOG_REFUSED => {
+                        refused_nacked = true;
+                        // #282 (b): a witness held for a batch this node NACKed can never serve
+                        if let Some(w) = crate::log_store::batch_term(&rec.batch)
+                            .and_then(|t| self.witness_for(n, &rec.chain_hash, t))
+                        {
+                            self.on_witness_refused(n, &rec.chain_hash, &w, &LogError::Enclave(o));
+                        }
+                        continue;
+                    }
                     LogOutcome::Refused(c) => {
                         only_bad_sig = false;
                         last_code = c;
@@ -1319,7 +2443,15 @@ impl Follower {
                     secs: self.cfg.stale_alarm_after.as_secs(),
                 });
             }
+            if horizon {
+                return Step::Wait("inside the signing horizon: no quorum certificate yet");
+            }
             return Step::Wait("stale: no quorum certificate yet");
+        }
+        if refused_nacked && last_code == 0 {
+            // every copy was a batch this node NACKed (it never applies one): the cluster's next batch
+            // at n has not reached this node yet
+            return Step::Wait("only a retired batch at the next seq");
         }
         if !any_copy {
             return Step::Idle;
@@ -1384,6 +2516,7 @@ impl Follower {
                 sig_bundle: &rec.sig_bundle,
                 cert_bundle: cert.map_or(&[][..], |c| &c.bundle),
                 cert_view: cert.map(|c| &c.view),
+                witness: None,
             })
             .await
     }
@@ -2738,7 +3871,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_view_minority_without_an_orphan_proof_halts_as_minority_after_cert_sweep() {
+    async fn a_view_minority_without_an_orphan_proof_at_an_unsigned_own_head_does_not_halt() {
         // no quorum certifies the cluster's batch: no orphan proof
         let (mut s, e, net) = orphan_case(false, true, false);
         s.f.halt_view_minority(3);
@@ -2749,7 +3882,36 @@ mod tests {
         );
         assert_eq!(s.f.halted(), None);
         let later = t0 + s.f.cfg.cert_sweep + Duration::from_secs(1);
-        assert_eq!(s.f.step(&e, &net, later).await, Step::Halted(rc::DIVERGED));
+        // gen15 G6 (O1): this node never signed its odd head (no own share held): no sticky halt; the NACK /
+        // ABANDON path or a later certificate resolves it
+        assert!(
+            matches!(s.f.step(&e, &net, later).await, Step::Wait(_)),
+            "O1: an unsigned odd head is not halted"
+        );
+        assert_eq!(s.f.halted(), None);
+        assert!(!s.f.take_alarms().contains(&Alarm::ViewMinority { seq: 3 }));
+    }
+
+    #[tokio::test]
+    async fn a_view_minority_at_a_signed_own_head_still_halts_after_cert_sweep() {
+        // gen15 G6 (O1) keeps the halt for a head this node SIGNED: its share is out, the enclave never
+        // retires that head (-261), so a view minority there is a real divergence
+        let (mut s, e, net) = orphan_case(false, true, false);
+        s.f.own_shares
+            .insert(3, (Outgoing::share_request(3, 0), None));
+        s.f.halt_view_minority(3);
+        let t0 = Instant::now();
+        assert!(
+            matches!(s.f.step(&e, &net, t0).await, Step::Wait(_)),
+            "waits within cert_sweep"
+        );
+        assert_eq!(s.f.halted(), None);
+        let later = t0 + s.f.cfg.cert_sweep + Duration::from_secs(1);
+        assert_eq!(
+            s.f.step(&e, &net, later).await,
+            Step::Halted(rc::DIVERGED),
+            "O1: a signed odd head still halts"
+        );
         assert!(s.f.take_alarms().contains(&Alarm::ViewMinority { seq: 3 }));
     }
 

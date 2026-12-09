@@ -442,6 +442,11 @@ impl Election {
         }
         match self.role {
             Role::Leader => {
+                // The loop's `eligible` includes the follower's leadership step-down
+                // (Follower::yields_leadership): a leader whose own head batch is uncertified, promised
+                // and short of NACKs round after round steps down HERE, so that a member without that
+                // batch can lead and build the seq afresh. It still votes; it stands again once its head
+                // moves (reinstalled, retired or certified).
                 if !eligible {
                     tracing::warn!(
                         term = self.term,

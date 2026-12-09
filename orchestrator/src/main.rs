@@ -8,6 +8,7 @@ mod admin_listen;
 mod api;
 mod attested_clock;
 mod auth;
+mod balance_pages; // the enclave balance route, read page by page (positions_offset / positions_next)
 mod bind_auth; // REQ-20: the binder's PERP_BIND_AUTH_v1 statement (deposit binding)
 mod bootstrap_http;
 mod bootstrap_join;
@@ -3178,6 +3179,12 @@ async fn main() -> Result<()> {
         let signer = p2p_node
             .local_signer()
             .map(|s| (s.address.clone(), s.session_key.clone()));
+        // #282: this node's member key, so a batch it built before a restart of this process is still
+        // cosigned (without it the key is learned from this node's next commit)
+        let own_member_key: Option<[u8; 33]> = p2p_node
+            .local_signer()
+            .and_then(|s| hex::decode(s.compressed_pubkey.trim_start_matches("0x")).ok())
+            .and_then(|b| b.try_into().ok());
         let cfg = LogConfig {
             member_peers: !members.is_empty(),
             store_dir: cli.log_store_dir.is_some(),
@@ -3286,7 +3293,27 @@ async fn main() -> Result<()> {
                     account_id: account_id.clone(),
                     session_key,
                 };
-                tokio::spawn(log_node::serve_head_reports(reporter, ask_rx));
+                let cosign_book = log_follower::CosignBook::default();
+                tokio::spawn(log_node::serve_head_reports(
+                    reporter,
+                    ask_rx,
+                    cosign_book.clone(),
+                ));
+                // Retiring an uncertified batch: answer the other members' NACK requests from this
+                // enclave (it alone decides whether it may sign one).
+                let (nack_tx, nack_rx) = tokio::sync::mpsc::channel(4);
+                p2p_node.enable_nack_serve(nack_tx)?;
+                // #282 (b): the follower's witness book, read by the NACK server
+                let witness_book = log_follower::WitnessBook::default();
+                tokio::spawn(log_node::serve_nacks(
+                    log_node::EnclaveAdapter {
+                        client: log_client::LogClient::new(&cli.enclave_url)?,
+                        account_id: account_id.clone(),
+                        session_key,
+                    },
+                    nack_rx,
+                    witness_book.clone(),
+                ));
                 // O-c: serve the other members' state-transfer requests from this enclave (never while
                 // this node is the producing leader).
                 let (xfer_tx, xfer_rx) = tokio::sync::mpsc::channel(4);
@@ -3365,11 +3392,16 @@ async fn main() -> Result<()> {
                 if let Ok(mut p) = settle_pool.lock() {
                     p.set_members(peers.clone());
                 }
-                let follower = log_follower::Follower::new(
+                let mut follower = log_follower::Follower::new(
                     log_follower::FollowerCfg::default(),
                     log_node::other_members(&members, &p2p_node.peer_id),
                     store,
                 );
+                if let Some(k) = own_member_key {
+                    follower.set_own_key(k);
+                }
+                follower.set_witness_book(witness_book);
+                follower.set_cosign_book(cosign_book);
                 log_health.set_mode("follow");
                 let health = log_health.clone();
                 let views = log_view::ViewBook::new(p2p_node.peer_id, members.clone(), 256);

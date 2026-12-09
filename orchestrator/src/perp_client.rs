@@ -404,9 +404,14 @@ impl PerpClient {
         .await
     }
 
-    /// Query user margin, positions, unrealized PnL.
+    /// Query user margin, positions, unrealized PnL: every page of the user's open positions,
+    /// merged (`crate::balance_pages`).
     pub async fn get_balance(&self, user_id: &str) -> Result<Value> {
-        self.get(&format!("/perp/balance?user_id={user_id}")).await
+        crate::balance_pages::walk(|off| {
+            self.get_owned(crate::balance_pages::balance_path(user_id, off))
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("{e}"))
     }
 
     /// Follower reserve: this node's enclave's in-flight withdrawal rows (all pages) and its
@@ -585,6 +590,10 @@ impl PerpClient {
         Ok(raw.json().await?)
     }
 
+    async fn get_owned(&self, path: String) -> Result<Value> {
+        self.get(&path).await
+    }
+
     async fn get(&self, path: &str) -> Result<Value> {
         let url = format!("{}{}", self.base_url, path);
         let resp: Value = self
@@ -649,5 +658,30 @@ mod tests {
         assert_eq!(rc_from_error("connection refused"), None);
         assert_eq!(rc_from_error("Invalid JSON format"), None);
         assert_eq!(rc_from_error("ledger src=21680810"), None);
+    }
+
+    /// The legacy balance read (`/v1/account/balance` outside log mode, the margin check, the vault
+    /// MM) walks every page as well; an enclave that predates paging answers one full page.
+    #[tokio::test]
+    async fn get_balance_walks_every_page() {
+        use crate::balance_pages::tests::serve_fake_enclave;
+        use std::sync::atomic::Ordering;
+        for (n, paging, calls_want) in [
+            (0u32, true, 1u32),
+            (1, true, 1),
+            (64, true, 1),
+            (65, true, 2),
+            (8000, true, 125),
+            (3, false, 1),
+        ] {
+            let (url, calls) = serve_fake_enclave(n, paging).await;
+            let c = super::PerpClient::new(&url).unwrap();
+            let v = c.get_balance("rAlice").await.unwrap();
+            let ps = v["data"]["positions"].as_array().unwrap();
+            assert_eq!(ps.len(), n as usize, "n={n}");
+            assert_eq!(v["status"], "success");
+            assert_eq!(calls.load(Ordering::SeqCst), calls_want, "n={n}");
+            assert!(c.get_balance("rNobody").await.is_err());
+        }
     }
 }

@@ -178,6 +178,16 @@ impl Enclave for EnclaveAdapter {
             .check_applied(seq, term, chain_hash, view, bundle, quorum)
             .await
     }
+    async fn abandon(&self, batch: &[u8], nacks: &[u8]) -> Result<(), LogError> {
+        self.client
+            .abandon(batch, nacks, &self.account_id, &self.session_key)
+            .await
+    }
+    async fn cosign(&self, batch: &[u8], auth: &[u8], share: &[u8]) -> Result<Vec<u8>, LogError> {
+        self.client
+            .cosign(batch, auth, share, &self.account_id, &self.session_key)
+            .await
+    }
 }
 
 #[async_trait]
@@ -226,22 +236,128 @@ impl crate::log_rejoin::RejoinEnclave for EnclaveAdapter {
     }
 }
 
+/// What the head-report server asks of this node's enclave.
+#[async_trait]
+pub trait HeadReportEnclave: Send + Sync {
+    /// This node's enclave-signed head report over a member's challenge.
+    async fn head_report(&self, challenge: &[u8; 32]) -> Result<Vec<u8>, LogError>;
+    /// #282 (W): this node's APPLIED share over its own head batch, against another member's share.
+    async fn cosign(&self, batch: &[u8], auth: &[u8], share: &[u8]) -> Result<Vec<u8>, LogError>;
+}
+
+#[async_trait]
+impl HeadReportEnclave for EnclaveAdapter {
+    async fn head_report(&self, challenge: &[u8; 32]) -> Result<Vec<u8>, LogError> {
+        self.client
+            .head_report(challenge, &self.account_id, &self.session_key)
+            .await
+    }
+    async fn cosign(&self, batch: &[u8], auth: &[u8], share: &[u8]) -> Result<Vec<u8>, LogError> {
+        Enclave::cosign(self, batch, auth, share).await
+    }
+}
+
 /// D11.3: answer member peers' head-report requests with this node's enclave-signed report over THEIR
 /// challenge. A refusal (fenced, unsealed, off, amnesic peers asking) is answered with "no report".
-pub async fn serve_head_reports(
-    enclave: EnclaveAdapter,
+///
+/// R1: a report over a stale head this node did not sign says MAY_SIGN 0, and the enclave seals that as
+/// a promise never to cosign the head. So every batch in `cosigns` (this node's own batches with another
+/// member's share in hand) is cosigned FIRST, in this same handling: the enclave seals SIGNED for it and
+/// the report then says MAY_SIGN 1. The share the enclave returns is not published here; the follower's
+/// own cosign round asks again (a cosign of a SIGNED head is answered again) and publishes it.
+pub async fn serve_head_reports<E: HeadReportEnclave>(
+    enclave: E,
     mut asks: mpsc::Receiver<crate::log_transport::HeadReportAsk>,
+    cosigns: crate::log_follower::CosignBook,
 ) {
     while let Some(a) = asks.recv().await {
+        let r = head_report_after_cosigns(&enclave, &cosigns, &a.challenge).await;
+        let _ = a.reply.send(r);
+    }
+}
+
+/// R1: one head-report request: the pending cosigns first, then the report.
+pub async fn head_report_after_cosigns<E: HeadReportEnclave + ?Sized>(
+    enclave: &E,
+    cosigns: &crate::log_follower::CosignBook,
+    challenge: &[u8; 32],
+) -> Option<Vec<u8>> {
+    for p in cosigns.pending() {
+        match enclave.cosign(&p.batch, &p.auth, &p.share).await {
+            Ok(_) => tracing::info!(
+                seq = p.seq,
+                "log: cosigned this node's own batch before a head report (R1)"
+            ),
+            Err(e) => tracing::info!(
+                seq = p.seq,
+                "log: cosign before a head report not done: {e}"
+            ),
+        }
+    }
+    match enclave.head_report(challenge).await {
+        Ok(r) => {
+            // the enclave sealed a promise never to sign its head: the follower's step-down reads it
+            if let Some(h) = crate::log_transport::head_report_promise(&r) {
+                cosigns.note_promise(h);
+            }
+            Some(r)
+        }
+        Err(e) => {
+            tracing::warn!("head report refused by this node's enclave: {e}");
+            None
+        }
+    }
+}
+
+/// Answer member peers' NACK requests from this node's enclave: the enclave decides from its own head
+/// and clock; its refusal code goes back to the asker (an unreachable enclave is "no answer").
+pub async fn serve_nacks(
+    enclave: EnclaveAdapter,
+    mut asks: mpsc::Receiver<crate::log_transport::NackAsk>,
+    witnesses: crate::log_follower::WitnessBook,
+) {
+    use crate::log_client::LogOutcome;
+    use crate::log_transport::NackResponse;
+    while let Some(a) = asks.recv().await {
+        // #282 (b): this node holds another member's share over that batch and applies it on that
+        // share; a NACK signed first would leave the batch neither certifiable nor retirable
+        if witnesses.declines_nack(&a.req.batch) {
+            tracing::info!(
+                seq = crate::log_store::batch_seq(&a.req.batch),
+                "log: NACK declined: this node holds another member's share over that batch"
+            );
+            let _ = a.reply.send(NackResponse::None);
+            continue;
+        }
         let r = match enclave
             .client
-            .head_report(&a.challenge, &enclave.account_id, &enclave.session_key)
+            .nack(
+                &a.req.batch,
+                &a.req.sig_bundle,
+                &enclave.account_id,
+                &enclave.session_key,
+            )
             .await
         {
-            Ok(r) => Some(r),
+            Ok(n) => {
+                tracing::info!(
+                    seq = crate::log_store::batch_seq(&a.req.batch),
+                    "log: this node's enclave signed a NACK for a member's uncertified batch"
+                );
+                NackResponse::Nack(n)
+            }
+            Err(LogError::Enclave(o)) => match o {
+                LogOutcome::Halted(c) | LogOutcome::Refused(c) | LogOutcome::Transient(c) => {
+                    NackResponse::Refused(c)
+                }
+                LogOutcome::Off => NackResponse::Refused(crate::log_client::rc::OFF),
+                LogOutcome::Ok | LogOutcome::AlreadyApplied | LogOutcome::NotRun => {
+                    NackResponse::None
+                }
+            },
             Err(e) => {
-                tracing::warn!("head report refused by this node's enclave: {e}");
-                None
+                tracing::warn!("NACK request: this node's enclave did not answer: {e}");
+                NackResponse::None
             }
         };
         let _ = a.reply.send(r);
@@ -281,6 +397,22 @@ impl Net for NetAdapter {
     async fn publish(&self, out: Outgoing) {
         if self.tx.send(LogOutbound::Publish(out)).await.is_err() {
             tracing::warn!("p2p log channel closed; publish dropped");
+        }
+    }
+    async fn nack(
+        &self,
+        peer: PeerId,
+        req: crate::log_transport::NackRequest,
+    ) -> anyhow::Result<crate::log_transport::NackResponse> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(LogOutbound::Nack { req, peer, reply })
+            .await
+            .map_err(|_| anyhow::anyhow!("p2p log channel closed"))?;
+        match tokio::time::timeout(self.fetch_timeout, rx).await {
+            Ok(Ok(r)) => r,
+            Ok(Err(_)) => bail!("NACK request dropped"),
+            Err(_) => bail!("NACK request timed out"),
         }
     }
 }
@@ -468,6 +600,12 @@ pub struct LogStatus {
     /// How old that knowledge is when the status is served (u64::MAX before the first probe). The
     /// probe repeats every few seconds while quiesced.
     pub amnesic_age_ms: u64,
+    /// Retiring an uncertified head batch of this node's own (NACK / ABANDON): its state, the NACKs
+    /// collected, the last refusal code and the last batch retired.
+    pub abandon: crate::log_follower::AbandonStatus,
+    /// #282: this node's own share over a batch it built, signed by a cosign against another member's
+    /// share: its state, the calls, and the own batches left uncosigned because they went stale first.
+    pub cosign: crate::log_follower::CosignStatus,
     #[serde(skip)]
     amnesic_at: Option<Instant>,
 }
@@ -638,6 +776,8 @@ impl LogHealth {
                 s.last_step = format!("{step:?}");
             }
             s.view_hold = hold;
+            s.abandon = f.abandon_status();
+            s.cosign = f.cosign_status();
             for a in alarms {
                 s.alarms_total = s.alarms_total.saturating_add(1);
                 if s.recent_alarms.len() == RECENT_ALARMS {
@@ -1364,7 +1504,9 @@ impl ElectState {
         let Some(l) = link else { return };
         let v = ElectInputs {
             head: self.head.clone(),
-            eligible: f.halted().is_none()
+            // the follower's part: not halted, and not yielding over its own head batch (liveness:
+            // a stale, promised own head that stays short of NACKs; see Follower::yields_leadership)
+            eligible: f.may_stand()
                 && self.in_sync
                 && self.not_amnesic
                 && !self.cannot_begin
@@ -1637,6 +1779,14 @@ pub async fn run_follower(
                 if f.halted().is_none() && f.sweep_certs(p.enclave, p.net, Instant::now()).await > 0 {
                     p.health.record(&mut f, None, None, views.hold());
                 }
+                // an own head batch uncertified past twice the live window: retire it with the
+                // members' NACKs (it halts as fenced; the state transfer below repairs that)
+                if f.halted().is_none() {
+                    if f.try_abandon(p.enclave, p.net, Instant::now()).await {
+                        views.clear();
+                    }
+                    p.health.record(&mut f, None, None, views.hold());
+                }
                 if xrpl_check.is_none() {
                     xrpl_check = Some(p.xrpl.server_info());
                 }
@@ -1668,6 +1818,9 @@ pub async fn run_follower(
                 share_check = None;
                 let _stall = StallGuard::new("share");
                 f.on_share_checked(p.enclave, c).await;
+                // #282: the first verified share of another member over this node's own batch is the
+                // witness its enclave cosigns against (at once, not at the next tick)
+                f.cosign_pending(p.enclave, p.net, Instant::now()).await;
                 p.health.record(&mut f, None, None, views.hold());
             }
             r = async { xfer_run.as_mut().expect("guarded").await }, if xfer_run.is_some() => {
@@ -2446,6 +2599,77 @@ pub fn other_members(members: &[PeerId], me: &PeerId) -> Vec<PeerId> {
 mod tests {
     use super::*;
 
+    /// #282 (b): the NACK server never asks its enclave for a NACK over a batch this node holds another
+    /// member's share for (it applies the batch on that share); every other batch is asked as before.
+    #[tokio::test]
+    async fn the_nack_server_declines_a_batch_it_holds_a_witness_for() {
+        use crate::log_transport::{NackAsk, NackRequest, NackResponse};
+        use axum::{routing::post, Json, Router};
+        use sha2::{Digest, Sha256};
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let asked = std::sync::Arc::new(AtomicU64::new(0));
+        let a2 = asked.clone();
+        let app = Router::new().route(
+            "/v1/perp/log/nack",
+            post(move |Json(_): Json<serde_json::Value>| {
+                let a2 = a2.clone();
+                async move {
+                    a2.fetch_add(1, Ordering::SeqCst);
+                    Json(serde_json::json!({"status":"success","nack":"ab".repeat(crate::log_client::NACK_LEN)}))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let book = crate::log_follower::WitnessBook::default();
+        let batch = |seq: u64| {
+            let mut b = vec![0u8; 64];
+            b[8..16].copy_from_slice(&seq.to_be_bytes());
+            b
+        };
+        let held = batch(7);
+        book.insert(7, Sha256::digest(&held).into());
+        let (tx, rx) = mpsc::channel(4);
+        tokio::spawn(serve_nacks(
+            EnclaveAdapter {
+                client: crate::log_client::LogClient::new(&format!("http://{addr}/v1")).unwrap(),
+                account_id: "0x11".into(),
+                session_key: [1; 32],
+            },
+            rx,
+            book.clone(),
+        ));
+        let ask = |b: Vec<u8>| {
+            let tx = tx.clone();
+            async move {
+                let (reply, r) = tokio::sync::oneshot::channel();
+                tx.send(NackAsk {
+                    req: NackRequest {
+                        batch: b,
+                        sig_bundle: vec![1],
+                    },
+                    reply,
+                })
+                .await
+                .unwrap();
+                r.await.unwrap()
+            }
+        };
+        assert_eq!(
+            ask(held.clone()).await,
+            NackResponse::None,
+            "held: declined"
+        );
+        assert_eq!(asked.load(Ordering::SeqCst), 0, "its enclave was not asked");
+        // another batch at the same seq (another chain) is not the held one
+        let mut other = held.clone();
+        other[40] = 1;
+        assert!(matches!(ask(other).await, NackResponse::Nack(_)));
+        assert!(matches!(ask(batch(8)).await, NackResponse::Nack(_)));
+        assert_eq!(asked.load(Ordering::SeqCst), 2);
+    }
+
     fn head(on: bool) -> Probe {
         Probe::Head(Head {
             seq: 0,
@@ -2902,6 +3126,120 @@ mod tests {
                 assert!(s.amnesic_age_ms < 10_000, "{s:?}");
             } => {}
         }
+    }
+
+    /// A restarted enclave that stays amnesic: its probe (`rejoin` with no challenge outstanding) is
+    /// refused, and every rejoin over a fresh challenge is accepted (its target is never reached here).
+    #[derive(Default)]
+    struct StaysAmnesic {
+        challenged: std::sync::atomic::AtomicBool,
+        accepted: Mutex<Vec<Instant>>,
+    }
+
+    #[async_trait]
+    impl crate::log_rejoin::RejoinEnclave for StaysAmnesic {
+        async fn rejoin_challenge(&self) -> Result<[u8; 32], LogError> {
+            self.challenged
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok([2; 32])
+        }
+        async fn rejoin(&self, _: &[u8]) -> Result<(), LogError> {
+            if self
+                .challenged
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                self.accepted.lock().unwrap().push(Instant::now());
+                Ok(())
+            } else {
+                Err(LogError::Enclave(crate::log_client::LogOutcome::from_rc(
+                    rc::AMNESIC,
+                )))
+            }
+        }
+    }
+
+    /// LIVENESS (gen16): the loop keeps re-rejoining an enclave that stays amnesic after an accepted
+    /// rejoin, a new rejoin at least every few seconds (the Rejoiner's `off_recheck`, 5 s), not only
+    /// once. The enclave judges the batch at its top seq on the reports of its LATEST rejoin, so a batch
+    /// that was live at the first rejoin is seen as promised only at a later one.
+    #[tokio::test]
+    async fn the_loop_re_rejoins_an_amnesic_member_periodically() {
+        let me = PeerId::random();
+        let members = vec![me, PeerId::random(), PeerId::random()];
+        let d = tempfile::tempdir().unwrap();
+        let f = Follower::new(
+            FollowerCfg::default(),
+            other_members(&members, &me),
+            LogStore::open(d.path()).unwrap(),
+        );
+        let health = LogHealth::new("follow");
+        let (_tx, rx) = mpsc::channel(16);
+        let e = OneApply {
+            code: 0,
+            seq: Mutex::new(0),
+        };
+        let net = Serves::default();
+        let x: FixedXrpl = synced().into();
+        let rj = StaysAmnesic::default();
+        let parts = LoopParts {
+            enclave: &e,
+            net: &net,
+            xrpl: &x,
+            health: &health,
+            me,
+            tick: Duration::from_millis(50),
+            rejoin_enclave: &rj,
+            rejoin_net: &net,
+            peers: other_members(&members, &me),
+            election: None,
+            producer: None,
+            xfer: None,
+            proposals: None,
+            proposal_drops: None,
+            quiesce: Default::default(),
+            allowlist: None,
+        };
+        let run = run_follower(
+            f,
+            ViewBook::new(me, members.clone(), 16),
+            SyncGate::new(Default::default()),
+            rx,
+            parts,
+        );
+        tokio::pin!(run);
+        let bound = Duration::from_secs(6);
+        let want = 3usize;
+        let t0 = Instant::now();
+        tokio::select! {
+            _ = &mut run => panic!("the loop ended"),
+            _ = async {
+                loop {
+                    if rj.accepted.lock().unwrap().len() >= want {
+                        return;
+                    }
+                    assert!(
+                        t0.elapsed() < Duration::from_secs(14),
+                        "an amnesic member is not re-rejoined: {} accepted rejoin(s) in {:?}",
+                        rj.accepted.lock().unwrap().len(),
+                        t0.elapsed()
+                    );
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            } => {}
+        }
+        let at = rj.accepted.lock().unwrap().clone();
+        assert!(
+            at[0].saturating_duration_since(t0) < bound,
+            "the first rejoin runs at start"
+        );
+        for w in at.windows(2) {
+            let gap = w[1].saturating_duration_since(w[0]);
+            assert!(
+                gap <= bound,
+                "re-rejoined within {bound:?} while amnesic: a gap of {gap:?}"
+            );
+        }
+        assert!(health.snapshot().amnesic, "still amnesic");
     }
 
     #[async_trait]

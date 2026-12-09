@@ -74,6 +74,48 @@ pub mod rc {
     pub const XFER_BACKWARD: i64 = -451;
     pub const XFER_AEAD: i64 = -452;
     pub const XFER_ECDH: i64 = -453;
+    /// Retiring an uncertified batch (NACK / ABANDON). Apply: this node refused this exact batch
+    /// before (it signed a NACK for it, or retired it as its own head); another copy may apply. Never a halt.
+    pub const LOG_REFUSED: i64 = -242;
+    /// NACK: the batch is still inside the live window on the asked member's clock.
+    pub const NACK_LIVE: i64 = -243;
+    /// NACK: the asked member holds that batch, or is past its seq.
+    pub const NACK_HEAD: i64 = -244;
+    /// NACK: the asked member built that batch and retired it itself.
+    pub const NACK_SIGNED: i64 = -245;
+    /// The member's refusal record has no free slot.
+    pub const REFUSALS_FULL: i64 = -246;
+    /// ABANDON: the batch is not this node's head batch.
+    pub const ABANDON_NOT_HEAD: i64 = -247;
+    /// ABANDON: the head batch is still inside the live window on this node's clock.
+    pub const ABANDON_LIVE: i64 = -248;
+    /// ABANDON: fewer distinct NACKs from other members than the rule needs.
+    pub const ABANDON_SHORT: i64 = -249;
+    /// ABANDON: a NACK names another seq, chain or member.
+    pub const ABANDON_NACK: i64 = -250;
+    /// ABANDON: a NACK names another roster epoch or signer set.
+    pub const ABANDON_EPOCH: i64 = -251;
+    /// ABANDON: a NACK by this node itself, or two by one member.
+    pub const ABANDON_DUP: i64 = -252;
+    /// Install after ABANDON: the parent seq on another chain than the retired batch's parent, or the
+    /// retired batch itself.
+    pub const INSTALL_PARENT: i64 = -253;
+    /// Cosign (the leader's APPLIED share over its own head batch): the batch is not this node's head.
+    pub const COSIGN_NOT_HEAD: i64 = -257;
+    /// Cosign: this node's head batch was not built by this node.
+    pub const COSIGN_NOT_OWN: i64 = -258;
+    /// Cosign: the other member's share handed in is this node's own.
+    pub const COSIGN_SELF: i64 = -259;
+    /// The signing horizon after an enclave start: this node may not sign, or apply live, a batch at
+    /// this seq (it may have signed another one there before the start). A certificate catches it up.
+    /// Transient: it ends once the cluster has moved past the seq.
+    pub const HORIZON: i64 = -260;
+    /// ABANDON: this node signed an APPLIED share for its head batch; it never retires it.
+    pub const ABANDON_SIGNED: i64 = -261;
+    /// Witnessed apply: the witness share handed in is this node's own.
+    pub const WITNESS_SELF: i64 = -264;
+    /// Cosign: the head batch is no longer live on this node's clock; it is never cosigned.
+    pub const COSIGN_STALE: i64 = -262;
     /// The ecall did not run (enclave not initialised, SGX status, malformed account on the host side).
     pub const NOT_RUN: i64 = -1000;
     /// HOST code, never an enclave's: 10d-1c Q-P5, this node's producer left a batch open in its
@@ -81,6 +123,12 @@ pub mod rc {
     /// restarts the enclave (which drops the unsealed batch; the node rejoins).
     pub const PRODUCER_WEDGED: i64 = -1001;
 }
+
+/// `perp_log.h` PERP_LOG_NACK_LEN: seq u64 | chain hash 32 | member account 20 | roster epoch u64 |
+/// roster digest 32 | a member signature entry padded to its maximum.
+pub const NACK_LEN: usize = 206;
+/// `perp_log.h` PERP_LOG_NACK_MAX: the NACKs one ABANDON may carry.
+pub const NACK_MAX: usize = 16;
 
 /// What a log call came back with, classified for the caller's loop.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -107,7 +155,7 @@ impl LogOutcome {
         match code {
             rc::OK => LogOutcome::Ok,
             rc::ALREADY_APPLIED => LogOutcome::AlreadyApplied,
-            rc::GAP | rc::NOT_YET | rc::STALE | rc::BAD_BLOB | rc::BAD_SIG => {
+            rc::GAP | rc::NOT_YET | rc::STALE | rc::BAD_BLOB | rc::BAD_SIG | rc::HORIZON => {
                 LogOutcome::Transient(code)
             }
             rc::DIVERGED
@@ -214,7 +262,8 @@ pub struct Committed {
     pub batch: Vec<u8>,
     /// This node's member signature over the batch.
     pub sig: Vec<u8>,
-    /// This node's APPLIED share for the batch.
+    /// This node's APPLIED share for the batch: empty from an enclave whose leader share is a cosign
+    /// (#282: the share is signed only against another member's share, [`LogClient::cosign`]).
     pub cert: Vec<u8>,
     /// This node's post-batch view digest: the share is signed over it.
     pub view: [u8; 32],
@@ -396,7 +445,12 @@ pub struct ApplyInput<'a> {
     pub sig_bundle: &'a [u8],
     pub cert_bundle: &'a [u8],
     /// The view digest `cert_bundle` signs; required exactly when a certificate is passed.
+    /// With `witness`, the view that share signs.
     pub cert_view: Option<&'a [u8; 32]>,
+    /// #282 (b) the witnessed apply: ONE APPLIED share entry of ANOTHER member over this batch and
+    /// `cert_view`, for a batch stale on this node's clock (never with `cert_bundle`). The enclave then
+    /// applies and signs as on a live apply.
+    pub witness: Option<&'a [u8]>,
 }
 
 /// `capabilities.wd_settle_kind5` of a `/version` answer: true only when present and `true` (a missing
@@ -477,6 +531,10 @@ impl LogClient {
     async fn get(&self, path: &str) -> Result<Value, LogError> {
         self.send(self.client.get(format!("{}{}", self.base_url, path)))
             .await
+    }
+
+    async fn get_owned(&self, path: String) -> Result<Value, LogError> {
+        self.get(&path).await
     }
 
     fn shape<T>(v: Value, f: impl FnOnce(&Value) -> Result<T>) -> Result<T, LogError> {
@@ -636,7 +694,7 @@ impl LogClient {
                 body: "user id is not a plain account id".into(),
             });
         }
-        let v = self.get(&format!("/perp/balance?user_id={user}")).await?;
+        let v = self.balance_all(user).await?;
         Self::shape(v, |v| {
             let ps = v
                 .pointer("/data/positions")
@@ -655,8 +713,9 @@ impl LogClient {
         })
     }
 
-    /// 10d-1d R1: `user`'s balance and positions from the enclave (`/perp/balance` `data`), or `None`
-    /// when the enclave has none for it (the route answers 500 without a code for an unknown account).
+    /// 10d-1d R1: `user`'s balance and positions from the enclave (`/perp/balance` `data`, every
+    /// page of positions), or `None` when the enclave has none for it (the route answers 500
+    /// without a code for an unknown account, on the first page).
     pub async fn balance(&self, user: &str) -> Result<Option<Value>, LogError> {
         if !plain_account_id(user) {
             return Err(LogError::Http {
@@ -664,13 +723,38 @@ impl LogClient {
                 body: "user id is not a plain account id".into(),
             });
         }
-        match self.get(&format!("/perp/balance?user_id={user}")).await {
+        match self.balance_all(user).await {
             Ok(v) => Self::shape(v, |v| {
                 v.get("data").cloned().context("missing data").map(Some)
             }),
             Err(LogError::Http { status: 500, .. }) => Ok(None),
             Err(e) => Err(e),
         }
+    }
+
+    /// The balance route's whole answer with every page of `user`'s positions merged
+    /// (`crate::balance_pages`). Only the first page's error passes through as it came (so an
+    /// unknown account stays a 500); a later page's 500 is reported as 502, never as "no account".
+    async fn balance_all(&self, user: &str) -> Result<Value, LogError> {
+        use crate::balance_pages::{balance_path, walk, WalkError};
+        walk(|off| self.get_owned(balance_path(user, off)))
+            .await
+            .map_err(|e| match e {
+                WalkError::Fetch { page: 0, err, .. } => err,
+                WalkError::Fetch {
+                    err: LogError::Http { status: 500, body },
+                    page,
+                    offset,
+                } => LogError::Http {
+                    status: 502,
+                    body: format!("balance page {page} (positions_offset {offset}): {body}"),
+                },
+                WalkError::Fetch { err, .. } => err,
+                WalkError::Shape(m) => LogError::Http {
+                    status: 200,
+                    body: m,
+                },
+            })
     }
 
     pub async fn book(&self, offset: u32, limit: u32) -> Result<BookPage, LogError> {
@@ -931,6 +1015,71 @@ impl LogClient {
         Ok(())
     }
 
+    /// Ask this node's enclave for a NACK over another member's batch (`batch` and its member signature
+    /// `sig_bundle`): the enclave's signed word that it never applied that batch live and never will.
+    /// `Ok` is the [`NACK_LEN`]-byte NACK; a refusal comes back with its code.
+    pub async fn nack(
+        &self,
+        batch: &[u8],
+        sig_bundle: &[u8],
+        account_id: &str,
+        session_key: &[u8; 32],
+    ) -> Result<Vec<u8>, LogError> {
+        let v = self
+            .post(
+                "/perp/log/nack",
+                json!({"batch": hex::encode(batch), "sig_bundle": hex::encode(sig_bundle), "account_id": account_id, "session_key": hex::encode(session_key)}),
+            )
+            .await?;
+        Self::shape(v, |v| {
+            let n = hexv(v, "nack")?;
+            anyhow::ensure!(n.len() == NACK_LEN, "a NACK of {} bytes", n.len());
+            Ok(n)
+        })
+    }
+
+    /// Retire this node's own head batch `batch` with the other members' NACKs over it (concatenated).
+    /// On `Ok` the enclave is fenced at that head; the certified state transfer takes it on.
+    pub async fn abandon(
+        &self,
+        batch: &[u8],
+        nacks: &[u8],
+        account_id: &str,
+        session_key: &[u8; 32],
+    ) -> Result<(), LogError> {
+        self.post(
+            "/perp/log/abandon",
+            json!({"batch": hex::encode(batch), "nacks": hex::encode(nacks), "account_id": account_id, "session_key": hex::encode(session_key)}),
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// The leader's APPLIED share over its own head batch `batch` (`sig`: this node's member signature
+    /// entry over it, as commit returned it), signed by the enclave only against `share`, another
+    /// member's APPLIED share entry over the same batch and view, and only while the batch is live on
+    /// its clock. `Ok` is this node's share entry; a refusal comes back with its code (COSIGN_*).
+    pub async fn cosign(
+        &self,
+        batch: &[u8],
+        sig: &[u8],
+        share: &[u8],
+        account_id: &str,
+        session_key: &[u8; 32],
+    ) -> Result<Vec<u8>, LogError> {
+        let v = self
+            .post(
+                "/perp/log/cosign",
+                json!({"batch": hex::encode(batch), "sig": hex::encode(sig), "share": hex::encode(share), "account_id": account_id, "session_key": hex::encode(session_key)}),
+            )
+            .await?;
+        Self::shape(v, |v| {
+            let c = hexv(v, "cert")?;
+            anyhow::ensure!(!c.is_empty(), "a cosign without a share");
+            Ok(c)
+        })
+    }
+
     /// Inc 11: seed the log (one-way) from the owner-signed 52-byte genesis descriptor.
     pub async fn genesis_seed(&self, descriptor: &[u8], gov_sigs: &[u8]) -> Result<(), LogError> {
         self.post(
@@ -1007,22 +1156,22 @@ impl LogClient {
         account_id: &str,
         session_key: &[u8; 32],
     ) -> Result<Applied, LogError> {
-        let v = self
-            .post(
-                "/perp/log/apply",
-                json!({
-                    "batch": hex::encode(input.batch),
-                    "quote_blob": hex::encode(input.quote_blob),
-                    "market_id": input.market_id,
-                    "side_blobs": hex::encode(input.side_blobs),
-                    "sig_bundle": hex::encode(input.sig_bundle),
-                    "cert_bundle": hex::encode(input.cert_bundle),
-                    "cert_view": input.cert_view.map(hex::encode).unwrap_or_default(),
-                    "account_id": account_id,
-                    "session_key": hex::encode(session_key),
-                }),
-            )
-            .await?;
+        let mut body = json!({
+            "batch": hex::encode(input.batch),
+            "quote_blob": hex::encode(input.quote_blob),
+            "market_id": input.market_id,
+            "side_blobs": hex::encode(input.side_blobs),
+            "sig_bundle": hex::encode(input.sig_bundle),
+            "cert_bundle": hex::encode(input.cert_bundle),
+            "cert_view": input.cert_view.map(hex::encode).unwrap_or_default(),
+            "account_id": account_id,
+            "session_key": hex::encode(session_key),
+        });
+        // only when there is one: an enclave before the witnessed apply never sees the field
+        if let Some(w) = input.witness {
+            body["witness"] = json!(hex::encode(w));
+        }
+        let v = self.post("/perp/log/apply", body).await?;
         Self::shape(v, |v| {
             let share = hexv(v, "cert")?;
             // The enclave reports zeros when it could not compute its view; no view → no share.
@@ -1077,6 +1226,69 @@ mod tests {
         }
         assert_eq!(LogOutcome::from_rc(-229), LogOutcome::Refused(-229));
         assert_eq!(LogOutcome::from_rc(-242), LogOutcome::Refused(-242));
+    }
+
+    /// NACK / ABANDON codes are refusals with their code: none is a retry the follower loops on, none
+    /// is a halt (a retired batch is skipped like a badly signed copy; the fence after an ABANDON is
+    /// read from the head).
+    #[test]
+    fn the_retire_codes_are_refusals() {
+        for c in -253..=-242 {
+            assert_eq!(LogOutcome::from_rc(c), LogOutcome::Refused(c), "code {c}");
+        }
+        let named = [
+            rc::LOG_REFUSED,
+            rc::NACK_LIVE,
+            rc::NACK_HEAD,
+            rc::NACK_SIGNED,
+            rc::REFUSALS_FULL,
+            rc::ABANDON_NOT_HEAD,
+            rc::ABANDON_LIVE,
+            rc::ABANDON_SHORT,
+            rc::ABANDON_NACK,
+            rc::ABANDON_EPOCH,
+            rc::ABANDON_DUP,
+            rc::INSTALL_PARENT,
+        ];
+        assert_eq!(named.to_vec(), (-253..=-242).rev().collect::<Vec<i64>>());
+        for c in named {
+            assert!(
+                crate::enclave_store_codes::lookup(c).is_none(),
+                "{c} is not a store code"
+            );
+        }
+    }
+
+    /// #282: the cosign codes and ABANDON of a signed head are refusals with their code (the follower
+    /// decides per code); the signing horizon (-260) is transient: a certificate lifts it on the apply.
+    #[test]
+    fn the_cosign_codes_are_refusals_and_the_horizon_is_transient() {
+        let named = [
+            rc::COSIGN_NOT_HEAD,
+            rc::COSIGN_NOT_OWN,
+            rc::COSIGN_SELF,
+            rc::HORIZON,
+            rc::ABANDON_SIGNED,
+            rc::COSIGN_STALE,
+        ];
+        assert_eq!(named.to_vec(), (-262..=-257).rev().collect::<Vec<i64>>());
+        assert_eq!(
+            LogOutcome::from_rc(rc::WITNESS_SELF),
+            LogOutcome::Refused(rc::WITNESS_SELF)
+        );
+        assert!(crate::enclave_store_codes::lookup(rc::WITNESS_SELF).is_none());
+        for c in named {
+            let want = if c == rc::HORIZON {
+                LogOutcome::Transient(c)
+            } else {
+                LogOutcome::Refused(c)
+            };
+            assert_eq!(LogOutcome::from_rc(c), want, "code {c}");
+            assert!(
+                crate::enclave_store_codes::lookup(c).is_none(),
+                "{c} is not a store code"
+            );
+        }
     }
 
     #[test]
@@ -1248,6 +1460,69 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn nack_and_abandon_routes_carry_the_wire_contract() {
+        let app = Router::new()
+            .route(
+                "/v1/perp/log/nack",
+                post(|Json(b): Json<Value>| async move {
+                    assert_eq!(b["account_id"], "rMe");
+                    assert_eq!(b["session_key"], "11".repeat(32));
+                    assert_eq!(b["sig_bundle"], "22".repeat(67));
+                    match b["batch"].as_str().unwrap() {
+                        "aa" => (
+                            StatusCode::OK,
+                            Json(json!({"status":"success","nack":"cd".repeat(NACK_LEN)})),
+                        ),
+                        "bb" => (
+                            StatusCode::OK,
+                            Json(json!({"status":"success","nack":"cd".repeat(NACK_LEN - 1)})),
+                        ),
+                        _ => (
+                            StatusCode::CONFLICT,
+                            Json(json!({"status":"error","ret":-244})),
+                        ),
+                    }
+                }),
+            )
+            .route(
+                "/v1/perp/log/abandon",
+                post(|Json(b): Json<Value>| async move {
+                    assert_eq!(b["account_id"], "rMe");
+                    assert_eq!(b["batch"], "aa");
+                    if b["nacks"] == "cd".repeat(2 * NACK_LEN) {
+                        (StatusCode::OK, Json(json!({"status":"success"})))
+                    } else {
+                        (
+                            StatusCode::CONFLICT,
+                            Json(json!({"status":"error","ret":-249})),
+                        )
+                    }
+                }),
+            );
+        let c = LogClient::new(&serve(app).await).unwrap();
+        let sk = [0x11; 32];
+        assert_eq!(
+            c.nack(&[0xaa], &[0x22; 67], "rMe", &sk).await.unwrap(),
+            vec![0xcd; NACK_LEN]
+        );
+        assert!(
+            c.nack(&[0xbb], &[0x22; 67], "rMe", &sk).await.is_err(),
+            "a NACK of another length is refused"
+        );
+        assert!(matches!(
+            c.nack(&[0xcc], &[0x22; 67], "rMe", &sk).await,
+            Err(LogError::Enclave(LogOutcome::Refused(rc::NACK_HEAD)))
+        ));
+        c.abandon(&[0xaa], &[0xcd; 2 * NACK_LEN], "rMe", &sk)
+            .await
+            .unwrap();
+        assert!(matches!(
+            c.abandon(&[0xaa], &[0xcd; NACK_LEN], "rMe", &sk).await,
+            Err(LogError::Enclave(LogOutcome::Refused(rc::ABANDON_SHORT)))
+        ));
+    }
+
+    #[tokio::test]
     async fn rejoin_and_genesis_routes_carry_the_wire_contract() {
         let app = Router::new()
             .route(
@@ -1259,7 +1534,7 @@ mod tests {
                 post(|Json(b): Json<Value>| async move {
                     assert_eq!(b["account_id"], "rMe");
                     assert_eq!(b["session_key"], "11".repeat(32));
-                    let n = if b["challenge"] == "07".repeat(32) { 194 } else if b["challenge"] == "08".repeat(32) { 234 } else { 0 };
+                    let n = if b["challenge"] == "07".repeat(32) { 194 } else if b["challenge"] == "08".repeat(32) { 234 } else if b["challenge"] == "09".repeat(32) { 242 } else { 0 };
                     Json(json!({"status":"success","report":"ab".repeat(n)}))
                 }),
             )
@@ -1305,6 +1580,11 @@ mod tests {
         assert_eq!(
             c.head_report(&[8; 32], "rMe", &[0x11; 32]).await.unwrap(),
             vec![0xab; 234]
+        );
+        // and the report that also carries the reporter's clock
+        assert_eq!(
+            c.head_report(&[9; 32], "rMe", &[0x11; 32]).await.unwrap(),
+            vec![0xab; 242]
         );
         c.rejoin(&[], "rMe", &[0x11; 32]).await.unwrap();
         assert!(matches!(
@@ -1389,6 +1669,20 @@ mod tests {
                 }),
             )
             .route(
+                "/v1/perp/log/cosign",
+                post(|Json(b): Json<Value>| async move {
+                    assert_eq!(b["batch"], "aa");
+                    assert_eq!(b["sig"], "bb");
+                    assert_eq!(b["account_id"], "0x11");
+                    assert_eq!(b["session_key"], "11".repeat(32));
+                    match b["share"].as_str() {
+                        Some("e1") => (StatusCode::OK, Json(json!({"status":"success","cert":"c5"}))),
+                        Some("e2") => (StatusCode::OK, Json(json!({"status":"success","cert":""}))),
+                        _ => (StatusCode::CONFLICT, Json(json!({"status":"error","ret":-262}))),
+                    }
+                }),
+            )
+            .route(
                 "/v1/perp/log/add",
                 post(|| async { (StatusCode::BAD_REQUEST, Json(json!({"status":"error","message":"entry"}))) }),
             )
@@ -1414,8 +1708,15 @@ mod tests {
                         }
                         // the enclave could not compute its view: zeros, and then no share is used
                         Some(2) => (StatusCode::OK, Json(json!({"status":"success","cert":"cc","view":"00".repeat(32)}))),
+                        // the witnessed apply: the other member's share with the view it signs, no certificate
+                        Some(3) => {
+                            assert_eq!((b["witness"].as_str(), b["cert_bundle"].as_str()), (Some("e1e2"), Some("")));
+                            assert_eq!(b["cert_view"], "9a".repeat(32));
+                            (StatusCode::OK, Json(json!({"status":"success","cert":"c5","view":"77".repeat(32)})))
+                        }
                         _ => {
                             assert_eq!(b["cert_view"], "", "no certificate, no view");
+                            assert!(b.get("witness").is_none(), "no witness field without a witness");
                             (StatusCode::CONFLICT, Json(json!({"status":"error","ret":-62})))
                         }
                     }
@@ -1483,6 +1784,23 @@ mod tests {
             (cm.batch, cm.sig, cm.cert, cm.view),
             (vec![0xaa], vec![0xbb], vec![0xcc], [0xdd; 32])
         );
+        assert_eq!(
+            c.cosign(&[0xaa], &[0xbb], &[0xe1], "0x11", &k)
+                .await
+                .unwrap(),
+            vec![0xc5]
+        );
+        assert!(
+            matches!(
+                c.cosign(&[0xaa], &[0xbb], &[0xe2], "0x11", &k).await,
+                Err(LogError::Http { status: 200, .. })
+            ),
+            "a cosign answer without a share is malformed"
+        );
+        assert!(matches!(
+            c.cosign(&[0xaa], &[0xbb], &[0xe3], "0x11", &k).await,
+            Err(LogError::Enclave(LogOutcome::Refused(-262)))
+        ));
         let mut input = ApplyInput {
             batch: &[1],
             quote_blob: &[2],
@@ -1491,6 +1809,7 @@ mod tests {
             sig_bundle: &[3],
             cert_bundle: &[],
             cert_view: None,
+            witness: None,
         };
         assert!(matches!(
             c.apply(&input, "0x11", &k).await,
@@ -1516,6 +1835,17 @@ mod tests {
             },
             "no view → no share, even if the enclave returned one"
         );
+        input.market_id = 3;
+        input.cert_bundle = &[];
+        input.witness = Some(&[0xe1, 0xe2]);
+        assert_eq!(
+            c.apply(&input, "0x11", &k).await.unwrap(),
+            Applied {
+                share: vec![0xc5],
+                view: Some([0x77; 32])
+            },
+            "a witnessed apply signs a share"
+        );
     }
 
     #[tokio::test]
@@ -1534,6 +1864,54 @@ mod tests {
     #[test]
     fn non_loopback_url_is_refused() {
         assert!(LogClient::new("https://10.0.0.5:9088/v1").is_err());
+    }
+
+    /// The balance route read page by page: 0, 1, 64, 65 and 8000 positions all come back whole,
+    /// through `balance` and `position_size` alike; an enclave that ignores positions_offset (and
+    /// so answers the whole list, or 409 past one page) still reads as before.
+    #[tokio::test]
+    async fn balance_and_position_size_walk_every_page() {
+        use crate::balance_pages::tests::serve_fake_enclave;
+        use std::sync::atomic::Ordering;
+        for (n, pages) in [(0u32, 1u32), (1, 1), (64, 1), (65, 2), (8000, 125)] {
+            let (url, calls) = serve_fake_enclave(n, true).await;
+            let c = LogClient::new(&url).unwrap();
+            let d = c.balance("rAlice").await.unwrap().unwrap();
+            let ps = d["positions"].as_array().unwrap();
+            assert_eq!(ps.len(), n as usize, "n={n}");
+            for (i, p) in ps.iter().enumerate() {
+                assert_eq!(p["position_id"], json!(1000 + i as u64), "n={n}");
+            }
+            assert_eq!(calls.load(Ordering::SeqCst), pages, "n={n}");
+            if n > 0 {
+                // the last position lives on the last page
+                assert_eq!(
+                    c.position_size("rAlice", 1000 + n - 1).await.unwrap(),
+                    Some(100_000_000),
+                    "n={n}"
+                );
+            }
+            assert_eq!(c.position_size("rAlice", 999).await.unwrap(), None);
+            assert_eq!(c.balance("rNobody").await.unwrap(), None);
+        }
+        // an enclave that predates paging
+        let (url, calls) = serve_fake_enclave(3, false).await;
+        let c = LogClient::new(&url).unwrap();
+        assert_eq!(
+            c.balance("rAlice").await.unwrap().unwrap()["positions"]
+                .as_array()
+                .unwrap()
+                .len(),
+            3
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            c.position_size("rAlice", 1002).await.unwrap(),
+            Some(100_000_000)
+        );
+        let (url, _) = serve_fake_enclave(65, false).await;
+        let c = LogClient::new(&url).unwrap();
+        assert!(c.balance("rAlice").await.is_err());
     }
 
     /// 10d-1d R1: the enclave's balance answer, an unknown account (500 without a code), and an id that

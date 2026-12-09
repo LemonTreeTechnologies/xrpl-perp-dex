@@ -91,3 +91,46 @@ jobs:
       # The script checks from the repo root itself, whatever this job's directory is.
       - name: no committed enclave binary
         run: scripts/ci_no_committed_enclave_binary.py
+
+  # A green suite proves nothing about a guard until the guard is broken and its test is seen
+  # to fail for the reason it names. Each row of the script's table removes one guard in the
+  # log's cosign / witness / term-tie / abandon code (or in the model enclave the tests run
+  # against), rebuilds, runs only the named tests and requires each to FAIL with the named
+  # text, then restores the file byte-exact; it fails on a green mutant, a missing or
+  # non-unique anchor, or a tree that differs at the end. Runs after the check job (cargo
+  # test). Each row is a rebuild, so the table is split across a matrix; shard 0 is the
+  # self-test, which proves the gate is not vacuous (an inert edit is reported NOT red, a known
+  # guard mutant IS red, bad anchors are refused).
+  mutation-probes:
+    name: mutation probes (${{ matrix.shard == 0 && 'self-test' || format('shard {0}/7', matrix.shard) }})
+    needs: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7]
+    defaults:
+      run:
+        working-directory: orchestrator
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@1.88.0
+
+      - name: Cache cargo registry + target
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: orchestrator
+          shared-key: mutation-probes
+
+      # Path is relative to this job's working-directory (orchestrator).
+      - name: mutation probes
+        run: |
+          if [ "${{ matrix.shard }}" = 0 ]; then
+            scripts/ci_mutation_probes.py --self-test
+          else
+            scripts/ci_mutation_probes.py --shard ${{ matrix.shard }}/7
+          fi

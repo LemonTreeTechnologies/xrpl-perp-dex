@@ -49,6 +49,24 @@ does not start a new batch until its previous one is final.
   ask again later or ask the third member.
 - A node whose own batch the cluster replaced stops, and its status shows `log.orphaned_seq` and
   `log.orphaned_term`.
+- A batch that two members hold in different versions at one seq, and that stays without a
+  certificate for twice the live window (2 × 60 s), is retired by its holder with the other members'
+  NACKs; the cluster then puts a fresh batch at that seq. The orphan rule above covers it unchanged:
+  an entry in a retired batch is not in the log (`final` at S answers with another chain hash), and
+  re-sending the same signed order is safe. The holder's status shows the retired seq and chain hash
+  in `log.abandon.last_abandoned_seq` and `log.abandon.last_abandoned_chain`; `log.abandon.state`,
+  `nacks_collected`, `nacks_needed` and `last_refusal` show a retirement in progress.
+- Protocol update: the leader signs its own batch only after another member's signature over it has
+  reached it, and only while the batch is within the live window (60 s) on the leader's clock. The
+  leader and one other member are enough, so a batch still becomes final with one member down. When
+  that signature reaches the leader only after the window, the leader does not sign the batch; it
+  forwards that signature to the members at once, and the third member, for which the batch is also
+  past the window, applies the batch on it and signs, so the batch still becomes final. A member that
+  holds such a signature for a batch does not sign a request to retire that batch. Status:
+  `log.cosign.state` (`idle`, `waiting`, `retrying`, `cosigned`, `stale`, `refused`),
+  `log.cosign.seq`, `calls`, `cosigned`, `stale`, `last_stale_seq`, `last_refusal`, `relayed`,
+  `witnessed`, `witness_refusals`, `last_witness_refusal` and `nacks_declined`. A member never
+  retires a batch it signed: `log.abandon.state` is then `signed`.
 
 ## WebSocket channel `log`
 

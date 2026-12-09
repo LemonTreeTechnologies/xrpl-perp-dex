@@ -209,7 +209,16 @@ impl Rejoiner {
                     self.next = now + self.off_recheck;
                     Event::None
                 } else {
-                    // accepted: amnesia ends once caught up — look again soon to see it end
+                    // accepted: amnesia ends once caught up — look again soon to see it end.
+                    // LIVENESS-LOAD-BEARING: while the enclave stays amnesic, every round here is a NEW
+                    // rejoin (fresh challenge, fresh head reports from every member), `off_recheck` apart.
+                    // The enclave reads the members' reports of its LATEST complete rejoin (a head
+                    // reported MAY_SIGN 1 at the first rejoin, while still live, is reported MAY_SIGN 0
+                    // once it went stale and was promised away). If these re-rejoins stopped, a batch
+                    // that was live at the first rejoin would be judged on that report forever, and the
+                    // seq it holds could stall for good. Pinned by
+                    // `an_amnesic_member_keeps_rejoining_at_the_accepted_pace` (here) and
+                    // `the_loop_re_rejoins_an_amnesic_member_periodically` (log_node).
                     self.next = now
                         + if matches!(r, Round::Accepted { .. }) {
                             self.off_recheck
@@ -237,17 +246,24 @@ impl Rejoiner {
     }
 }
 
-/// The one report length to hand the enclave: the more common one, the newer on a tie; `None` with no
+/// The one report length to hand the enclave: the most common one, the newest on a tie; `None` with no
 /// report.
 pub fn report_len_to_send(lens: &[usize]) -> Option<usize> {
-    use crate::log_transport::{HEAD_REPORT_LEN_V2, HEAD_REPORT_LEN_V3};
-    let v2 = lens.iter().filter(|n| **n == HEAD_REPORT_LEN_V2).count();
-    let v3 = lens.iter().filter(|n| **n == HEAD_REPORT_LEN_V3).count();
-    match (v2, v3) {
-        (0, 0) => None,
-        (a, b) if a > b => Some(HEAD_REPORT_LEN_V2),
-        _ => Some(HEAD_REPORT_LEN_V3),
-    }
+    use crate::log_transport::{
+        HEAD_REPORT_LEN_V2, HEAD_REPORT_LEN_V3, HEAD_REPORT_LEN_V4, HEAD_REPORT_LEN_V5,
+    };
+    // oldest first: a later length wins a tie because `max_by_key` keeps the last maximum
+    [
+        HEAD_REPORT_LEN_V2,
+        HEAD_REPORT_LEN_V3,
+        HEAD_REPORT_LEN_V4,
+        HEAD_REPORT_LEN_V5,
+    ]
+    .into_iter()
+    .map(|v| (v, lens.iter().filter(|n| **n == v).count()))
+    .filter(|(_, c)| *c > 0)
+    .max_by_key(|(_, c)| *c)
+    .map(|(v, _)| v)
 }
 
 #[cfg(test)]
@@ -437,6 +453,19 @@ mod tests {
         assert_eq!(report_len_to_send(&[V2, V3]), Some(V3));
         assert_eq!(report_len_to_send(&[V2, V3, V2]), Some(V2));
         assert_eq!(report_len_to_send(&[V3, V2, V3]), Some(V3));
+        use crate::log_transport::HEAD_REPORT_LEN_V4 as V4;
+        assert_eq!(report_len_to_send(&[V4]), Some(V4));
+        assert_eq!(report_len_to_send(&[V3, V4]), Some(V4));
+        assert_eq!(report_len_to_send(&[V2, V4]), Some(V4));
+        assert_eq!(report_len_to_send(&[V3, V4, V3]), Some(V3));
+        assert_eq!(report_len_to_send(&[V4, V2, V4]), Some(V4));
+        assert_eq!(report_len_to_send(&[V2, V3, V4]), Some(V4));
+        use crate::log_transport::HEAD_REPORT_LEN_V5 as V5;
+        assert_eq!(report_len_to_send(&[V5]), Some(V5));
+        assert_eq!(report_len_to_send(&[V4, V5]), Some(V5));
+        assert_eq!(report_len_to_send(&[V5, V4, V5]), Some(V5));
+        assert_eq!(report_len_to_send(&[V4, V5, V4]), Some(V4));
+        assert_eq!(report_len_to_send(&[V3, V4, V5]), Some(V5));
     }
 
     /// Reports from enclaves before the swap (194 bytes) still rejoin, and a mixed set hands the
@@ -487,6 +516,46 @@ mod tests {
         let mut e = enc(true);
         e.off = true;
         assert_eq!(round(&e, &n, &peers()).await, Round::Off);
+    }
+
+    /// LIVENESS: an enclave that stays amnesic after an accepted rejoin is rejoined again and again,
+    /// never more than `off_recheck` (5 s) apart, for as long as it stays amnesic (never the 60 s
+    /// recheck of a node known not amnesic, never once only).
+    #[test]
+    fn an_amnesic_member_keeps_rejoining_at_the_accepted_pace() {
+        let t0 = Instant::now();
+        let mut r = Rejoiner::new(t0);
+        let bound = r.off_recheck;
+        assert_eq!(bound, Duration::from_secs(5));
+        let step = Duration::from_millis(100);
+        let span = Duration::from_secs(600);
+        let mut now = t0;
+        let mut rounds: Vec<Instant> = Vec::new();
+        while now <= t0 + span {
+            if r.due(now) {
+                rounds.push(now);
+                assert_eq!(
+                    r.on_round(&Round::Accepted { reports: 2 }, now),
+                    Event::Settled
+                );
+            }
+            now += step;
+        }
+        let max_gap = rounds
+            .windows(2)
+            .map(|w| w[1].saturating_duration_since(w[0]))
+            .max()
+            .unwrap_or(span);
+        assert!(
+            max_gap <= bound + step,
+            "an amnesic member is rejoined at least every {bound:?}: max gap {max_gap:?} over {} rounds",
+            rounds.len()
+        );
+        assert!(
+            rounds.len() as u128 >= span.as_millis() / (bound + step).as_millis(),
+            "re-rejoined for as long as it stays amnesic: {} rounds in {span:?}",
+            rounds.len()
+        );
     }
 
     #[test]
