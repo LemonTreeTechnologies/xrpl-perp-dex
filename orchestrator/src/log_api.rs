@@ -1127,6 +1127,83 @@ mod tests {
         assert!(b.contains("-109"), "{b}");
     }
 
+    /// Request idempotency key: a resent signed order (the same bytes, e.g. an upstream retry after a
+    /// lost connection) reaches the enclave with the SAME owner-signed nonce and signature, so the
+    /// enclave's replicated per-user order nonce applies it at most once. This layer keeps no
+    /// cache of its own (it would not survive a leader change): it forwards both copies unchanged
+    /// and returns the enclave's refusal of the second as 409 with its code.
+    #[tokio::test]
+    async fn a_resent_signed_order_reaches_the_enclave_with_its_signed_nonce_and_is_refused_once_applied(
+    ) {
+        // the enclave's order-nonce refusal through the log (PERP_LOG_OAUTH_RC(OAUTH_ERR_NONCE))
+        const NONCE_REFUSED: i64 = -5108;
+        let cell: LogApiCell = Arc::new(OnceLock::new());
+        let (tx, mut rx) = mpsc::channel::<Pending>(8);
+        let (_lt, lr) = watch::channel(Leadership {
+            term: 1,
+            producing: true,
+            leader: None,
+        });
+        let _ = cell.set(LogApi {
+            queue: tx,
+            leadership: lr,
+            wall_ripple_secs: || NOW,
+            reply_timeout: Duration::from_secs(2),
+            store_dir: std::path::Path::new("/nonexistent/log-store").into(),
+            reads: Arc::new(FakeReads::default()),
+            health: Arc::new(crate::log_node::LogHealth::new("follow")),
+            withdraw: None,
+        });
+        // a stand-in for the enclave's rule: a nonce at or below the user's high-water is refused
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<Vec<u8>>::new()));
+        let s2 = seen.clone();
+        tokio::spawn(async move {
+            let mut high_water: u64 = 0;
+            let mut next_id = 5u64;
+            while let Some(p) = rx.recv().await {
+                let Req::Place(pl) = p.req else {
+                    panic!("only orders are sent here")
+                };
+                s2.lock()
+                    .unwrap()
+                    .push(crate::log_entry::encode_place(&pl).unwrap());
+                let r = if pl.auth.nonce <= high_water {
+                    Reply::Refused(NONCE_REFUSED)
+                } else {
+                    high_water = pl.auth.nonce;
+                    next_id += 1;
+                    Reply::Committed {
+                        order_id: next_id,
+                        seq: 9,
+                        term: 1,
+                        chain_hash: [0xab; 32],
+                    }
+                };
+                let _ = p.reply.send(r);
+            }
+        });
+        let r = Router::new()
+            .route("/v1/orders", post(|| async { "legacy" }))
+            .layer(axum::middleware::from_fn_with_state(cell, log_mode_gate));
+
+        let body = place_body(NOW);
+        let (st, b) = call(&r, "POST", "/v1/orders", body.clone()).await;
+        assert_eq!(st, StatusCode::OK, "{b}");
+        let (st, b) = call(&r, "POST", "/v1/orders", body).await;
+        assert_eq!(st, StatusCode::CONFLICT, "the resent order is refused: {b}");
+        assert!(b.contains(&NONCE_REFUSED.to_string()), "{b}");
+        let seen = seen.lock().unwrap();
+        assert_eq!(
+            seen.len(),
+            2,
+            "both copies reach the enclave: no host-side cache"
+        );
+        assert_eq!(
+            seen[0], seen[1],
+            "the same entry (order_id 0, the producer assigns it): signed nonce and signature unchanged"
+        );
+    }
+
     #[tokio::test]
     async fn a_node_that_is_not_producing_answers_503_and_queues_nothing() {
         let (r, seen) = app(
