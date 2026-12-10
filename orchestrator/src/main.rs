@@ -3403,6 +3403,10 @@ async fn main() -> Result<()> {
                 follower.set_witness_book(witness_book);
                 follower.set_cosign_book(cosign_book);
                 log_health.set_mode("follow");
+                // #199: the legacy UNL record's window gates nothing in log mode
+                clock_health
+                    .log_mode
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
                 let health = log_health.clone();
                 let views = log_view::ViewBook::new(p2p_node.peer_id, members.clone(), 256);
                 let me = p2p_node.peer_id;
@@ -3563,6 +3567,7 @@ async fn main() -> Result<()> {
                         proposal_drops: drop_rx,
                         quiesce,
                         allowlist: Some(&allowlist_reader),
+                        trust: Some(&enclave),
                     };
                     let gate = log_sync::SyncGate::new(log_sync::SyncCfg::default());
                     log_node::run_follower(follower, views, gate, in_rx, parts).await;

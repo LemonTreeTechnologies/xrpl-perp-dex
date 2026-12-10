@@ -143,6 +143,10 @@ pub struct ClockHealth {
     /// AND the anchor ledger does not exist on the live chain. Every SPV proof refuses until a new
     /// genesis; no re-pin can fix it (the enclave refuses an anchor regress).
     pub chain_reset: std::sync::atomic::AtomicBool,
+    /// #199: this node follows the replicated log. Deposit and withdrawal-settle proofs are then checked
+    /// against the log's trust section (E2 re-anchors it), not against the legacy record read above, so
+    /// that record's window gates nothing and its due/expired warnings are not raised.
+    pub log_mode: std::sync::atomic::AtomicBool,
 }
 
 /// Is the live chain's validated ledger below the enclave's anchor? Alone this is only a suspicion
@@ -700,6 +704,7 @@ pub async fn run_attested_clock(
                                     .unl_pinned_ledger_seq
                                     .store(rec.pinned_ledger_seq, Ordering::Relaxed);
                                 match anchor_gap(seq, rec.pinned_ledger_seq) {
+                                    _ if health.log_mode.load(Ordering::Relaxed) => {}
                                     AnchorGap::DueSoon(gap) => warn!(
                                         metric = "unl_anchor_due",
                                         gap,
