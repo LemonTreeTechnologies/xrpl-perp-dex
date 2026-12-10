@@ -404,7 +404,7 @@ At least `threshold` **distinct** role keys must have signed the exact object:
 - the same role's signature given twice counts once;
 - a signature by a key that is not a role does not count (the enclave ignores it; the operator tooling and the roster loader refuse the bundle);
 - a signature over a different descriptor does not count;
-- a bundle with more signatures than roles is malformed and refused;
+- a bundle is bounded (at most 16 signatures); extra signatures are ignored, not counted;
 - the threshold must be a strict majority of the roles (`2k > n`); a table that violates it does not compile, in either repository.
 
 A descriptor bundle is the concatenation of 64-byte signatures, one per role. A roster signature file (`<roster>.sig`) is the concatenation of one SSHSIG per role.

@@ -16,8 +16,8 @@
 //! PR in both repositories and ships with a Path-A bump.
 //!
 //! Descriptor signatures are raw ed25519 over a 32-byte digest (what the enclave's
-//! `crypto_ed25519_check` verifies). A bundle is the concatenation of 64-byte signatures, at most
-//! one per role; `combine` builds one from per-role signature files.
+//! `crypto_ed25519_check` verifies). A bundle is the concatenation of 64-byte signatures; `combine`
+//! builds one (one signature per role, in role order) from per-role signature files.
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
@@ -136,8 +136,9 @@ impl GovAuthority {
 
     /// The set of DISTINCT roles (0-based) with a signature in `sigs` over `digest`. Mirrors the
     /// enclave's `verify_membership_descriptor_authorization`: a malformed bundle (empty, not a
-    /// multiple of 64, more signatures than roles) is refused; the same role twice counts once;
-    /// a signature by a non-role key or over another digest counts for nothing.
+    /// multiple of 64, over `MAX_ROLES` signatures) is refused; a signature may sit anywhere; the
+    /// same role twice counts once; a signature by a non-role key or over another digest counts
+    /// for nothing.
     pub fn approving_roles(&self, digest: &[u8; 32], sigs: &[u8]) -> Result<BTreeSet<usize>> {
         ensure!(
             !sigs.is_empty() && sigs.len() % 64 == 0,
@@ -146,9 +147,8 @@ impl GovAuthority {
         );
         let n_sigs = sigs.len() / 64;
         ensure!(
-            n_sigs <= self.roles.len(),
-            "{n_sigs} signatures for {} roles: a bundle carries at most one signature per role",
-            self.roles.len()
+            n_sigs <= MAX_ROLES,
+            "{n_sigs} signatures: a bundle carries at most {MAX_ROLES}"
         );
         let mut approved = BTreeSet::new();
         for (i, role) in self.roles.iter().enumerate() {
@@ -483,10 +483,16 @@ mod tests {
             .verify(&D, &cat(&[sig(1, &OTHER), sig(2, &OTHER)]))
             .is_err());
         assert!(a.verify(&D, &cat(&[sig(1, &D), sig(2, &OTHER)])).is_err());
-        // more signatures than roles.
+        // extra signatures are ignored: one role among four refuses, two roles among four pass.
         assert!(a
-            .verify(&D, &cat(&[sig(1, &D), sig(2, &D), sig(3, &D), sig(9, &D)]))
+            .verify(&D, &cat(&[sig(9, &D), sig(1, &D), sig(1, &D), sig(9, &D)]))
             .is_err());
+        assert!(a
+            .verify(&D, &cat(&[sig(9, &D), sig(1, &D), sig(1, &D), sig(3, &D)]))
+            .is_ok());
+        // over MAX_ROLES signatures is malformed.
+        let many: Vec<[u8; 64]> = (0..=MAX_ROLES).map(|_| sig(1, &D)).collect();
+        assert!(a.verify(&D, &cat(&many)).is_err());
         // not a multiple of 64.
         let mut odd = cat(&[sig(1, &D), sig(2, &D)]);
         odd.pop();
