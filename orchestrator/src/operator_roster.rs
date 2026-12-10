@@ -399,7 +399,13 @@ pub fn load(
     })?;
     let authority = crate::gov_authority::GovAuthority::new(vec![raw], 1)
         .map_err(|e| RosterError::SignatureUnverified(e.to_string()))?;
-    load_bytes_with_authority(&bytes, sig_path, &authority, running_escrow, version_in_force)
+    load_bytes_with_authority(
+        &bytes,
+        sig_path,
+        &authority,
+        running_escrow,
+        version_in_force,
+    )
 }
 
 /// Read the roster first, so a missing roster keeps its own distinct cause (`Missing`).
@@ -431,9 +437,10 @@ pub fn load_baked(
             ))
         })?;
         match ed25519_raw_from_ssh_pubkey(&line) {
-            Some(raw) if crate::gov_authority::GovAuthority::baked()
-                .role_of(&raw)
-                .is_some() => {}
+            Some(raw)
+                if crate::gov_authority::GovAuthority::baked()
+                    .role_of(&raw)
+                    .is_some() => {}
             _ => {
                 return Err(RosterError::SignatureUnverified(format!(
                     "--operator-pub {} does not encode the compiled-in governance key — refusing \

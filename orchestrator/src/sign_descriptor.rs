@@ -485,17 +485,22 @@ mod tests {
         );
         assert!(vk.verify(&moved, &Signature::from_bytes(&sig)).is_err());
         // And a non-governance key is refused before signing.
-        assert!(
-            sign_unl_policy_descriptor(&pem, &[0x33; 20], &policy, &TEST_GEN, &GovAuthority::baked())
-                .is_err()
-        );
+        assert!(sign_unl_policy_descriptor(
+            &pem,
+            &[0x33; 20],
+            &policy,
+            &TEST_GEN,
+            &GovAuthority::baked()
+        )
+        .is_err());
     }
 
     #[test]
     fn mrenclave_govern_descriptor_refuses_a_non_governance_key() {
         let pem = synth_openssh_key(&[0x42u8; 32]);
-        let err = sign_mrenclave_govern_descriptor(&pem, &test_op(1), &TEST_GEN, &GovAuthority::baked())
-            .expect_err("a non-governance key must be refused");
+        let err =
+            sign_mrenclave_govern_descriptor(&pem, &test_op(1), &TEST_GEN, &GovAuthority::baked())
+                .expect_err("a non-governance key must be refused");
         assert!(
             err.to_string().contains("NOT the expected governance key"),
             "{err}"
@@ -526,13 +531,18 @@ mod tests {
             });
         }
         let d = parts[0].digest;
-        assert!(auth.verify(&d, &parts[0].sig).is_err(), "one role is not enough");
+        assert!(
+            auth.verify(&d, &parts[0].sig).is_err(),
+            "one role is not enough"
+        );
         let (_, bundle, roles) =
             crate::gov_authority::combine(&auth, Some(&d), &parts[1..]).unwrap();
         assert_eq!(roles, vec![1, 2]);
         assert!(auth.verify(&d, &bundle).is_ok());
         // a key outside the three roles is refused before it signs
         let stranger = synth_openssh_key(&[0x39u8; 32]);
-        assert!(sign_mrenclave_govern_descriptor(&stranger, &test_op(1), &TEST_GEN, &auth).is_err());
+        assert!(
+            sign_mrenclave_govern_descriptor(&stranger, &test_op(1), &TEST_GEN, &auth).is_err()
+        );
     }
 }

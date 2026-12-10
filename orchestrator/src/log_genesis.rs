@@ -142,13 +142,15 @@ pub async fn seed(
 ) -> Result<Seeded> {
     let g = Genesis::decode(descriptor)?;
     g.check_shape()?;
-    authority.verify(&g.digest(expect), gov_sigs).with_context(|| {
-        format!(
+    authority
+        .verify(&g.digest(expect), gov_sigs)
+        .with_context(|| {
+            format!(
             "the signatures do not authorize this descriptor for MRENCLAVE {} and epoch digest {}",
             hex::encode(expect.governing_mrenclave),
             hex::encode(expect.membership_epoch_digest)
         )
-    })?;
+        })?;
     let h = node.head().await.context("reading the log head")?;
     ensure!(!h.fenced, "the enclave is fenced; genesis refused");
     ensure!(
@@ -335,7 +337,9 @@ mod tests {
     /// 2-of-3 roles: the genesis seeds only with two distinct roles' signatures.
     #[tokio::test]
     async fn genesis_needs_two_distinct_roles_of_three() {
-        let ks: Vec<SigningKey> = (1..=3u8).map(|i| SigningKey::from_bytes(&[i; 32])).collect();
+        let ks: Vec<SigningKey> = (1..=3u8)
+            .map(|i| SigningKey::from_bytes(&[i; 32]))
+            .collect();
         let auth = crate::gov_authority::GovAuthority::new(
             ks.iter().map(|k| k.verifying_key().to_bytes()).collect(),
             2,
@@ -343,7 +347,10 @@ mod tests {
         .unwrap();
         let dg = g().digest(&gen());
         let s = |i: usize| ks[i].sign(&dg).to_bytes().to_vec();
-        let foreign = SigningKey::from_bytes(&[9; 32]).sign(&dg).to_bytes().to_vec();
+        let foreign = SigningKey::from_bytes(&[9; 32])
+            .sign(&dg)
+            .to_bytes()
+            .to_vec();
         let d = g().wire().to_vec();
         for (what, sigs) in [
             ("one role", s(0)),
@@ -352,7 +359,11 @@ mod tests {
         ] {
             let n = node();
             assert!(seed(&n, &d, &sigs, &gen(), &auth).await.is_err(), "{what}");
-            assert_eq!(*n.seeded.lock().unwrap(), 0, "{what}: the enclave was asked");
+            assert_eq!(
+                *n.seeded.lock().unwrap(),
+                0,
+                "{what}: the enclave was asked"
+            );
         }
         let n = node();
         seed(&n, &d, &[s(0), s(2)].concat(), &gen(), &auth)
@@ -429,7 +440,10 @@ mod tests {
         for (what, f, sigs, pk) in cases {
             let mut n = node();
             f(&mut n);
-            assert!(seed(&n, &d, &sigs, &gen(), &one(pk)).await.is_err(), "{what}");
+            assert!(
+                seed(&n, &d, &sigs, &gen(), &one(pk)).await.is_err(),
+                "{what}"
+            );
             assert_eq!(
                 *n.seeded.lock().unwrap(),
                 0,

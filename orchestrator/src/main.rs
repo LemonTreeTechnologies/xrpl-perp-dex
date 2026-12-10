@@ -20,6 +20,7 @@ mod dkg_coordinate;
 mod election;
 mod enclave_ready;
 mod enclave_store_codes; // the enclave's incremental sealed-state store codes (-230..-241)
+mod gov_authority; // governance ROLE keys + threshold of distinct roles (2-of-3 design)
 mod http_helpers;
 mod leader_gate; // O-H3 — validator leader-gate provenance decision (extracted + unit-tested)
 mod log_allowlist; // upgrade tooling: the E9 allowlist proposal (build the descriptor fields; propose with the offline signature)
@@ -75,7 +76,6 @@ mod safe_governance; // #131 Safe owner-management calldata + signature ordering
 mod safe_projection; // #131 the Safe owner set as a projection of sealed membership
 mod session_key_revoke; // rotate a leaked session key out of existence, with a live-key guard
 pub mod shard_router;
-mod gov_authority; // governance ROLE keys + threshold of distinct roles (2-of-3 design)
 mod sign_descriptor; // decision (b): operator signs a membership transition descriptor digest
 mod signerlist_update;
 mod singleton;
@@ -1743,7 +1743,9 @@ async fn main() -> Result<()> {
             report_role_sig(&key_pem, &authority, digest, sig, sig_out.as_deref())?;
             println!();
             println!("Paste `descriptor_sigs` (and op / new_member_mrenclave) into the");
-            println!("/admin/membership-change request — once `gov-combine-sigs` has assembled the");
+            println!(
+                "/admin/membership-change request — once `gov-combine-sigs` has assembled the"
+            );
             println!("threshold of distinct role signatures into one bundle.");
             return Ok(());
         }
@@ -1793,11 +1795,7 @@ async fn main() -> Result<()> {
             let key_pem = std::fs::read_to_string(&key_file)
                 .with_context(|| format!("cannot read governance key {}", key_file.display()))?;
             let (digest, sig) = sign_descriptor::sign_unl_policy_descriptor(
-                &key_pem,
-                &escrow_id,
-                &policy,
-                &gen,
-                &authority,
+                &key_pem, &escrow_id, &policy, &gen, &authority,
             )?;
             println!("escrow:                  {escrow}");
             println!("proposed unl epoch:      {proposed_epoch}");
@@ -1994,10 +1992,7 @@ async fn main() -> Result<()> {
                 prev_allowlist_hash: prev,
             };
             let (digest, sig) = sign_descriptor::sign_mrenclave_govern_descriptor(
-                &key_pem,
-                &gov_op,
-                &gen,
-                &authority,
+                &key_pem, &gov_op, &gen, &authority,
             )?;
             // What is being authorized, printed in full before the signature is used: the owner
             // reads these, never a bare digest.

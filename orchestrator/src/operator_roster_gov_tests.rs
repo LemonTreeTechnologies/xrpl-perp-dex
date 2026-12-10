@@ -94,7 +94,9 @@ fn a_roster_needs_two_distinct_roles_of_three() {
         return;
     }
     let d = tempfile::tempdir().unwrap();
-    let roles: Vec<Role> = (1..=3).map(|i| role(d.path(), &format!("gov-role-{i}"))).collect();
+    let roles: Vec<Role> = (1..=3)
+        .map(|i| role(d.path(), &format!("gov-role-{i}")))
+        .collect();
     let foreign = role(d.path(), "not-a-role");
     let auth = GovAuthority::new(roles.iter().map(|r| r.raw).collect(), 2).unwrap();
     let bytes = roster(7);
@@ -110,7 +112,13 @@ fn a_roster_needs_two_distinct_roles_of_three() {
             .unwrap_or_else(|e| panic!("roles {} + {} must load: {e:?}", a + 1, b + 1));
         assert_eq!(r.version, 7);
     }
-    assert!(load_with(d.path(), &bytes, &[s[0].as_str(), s[1].as_str(), s[2].as_str()], &auth).is_ok());
+    assert!(load_with(
+        d.path(),
+        &bytes,
+        &[s[0].as_str(), s[1].as_str(), s[2].as_str()],
+        &auth
+    )
+    .is_ok());
 
     // 0 signatures.
     assert!(load_with(d.path(), &bytes, &[], &auth).is_err(), "0 roles");
@@ -133,7 +141,13 @@ fn a_roster_needs_two_distinct_roles_of_three() {
         "one role + a foreign key"
     );
     assert!(
-        load_with(d.path(), &bytes, &[s[0].as_str(), s[1].as_str(), sf.as_str()], &auth).is_err(),
+        load_with(
+            d.path(),
+            &bytes,
+            &[s[0].as_str(), s[1].as_str(), sf.as_str()],
+            &auth
+        )
+        .is_err(),
         "a foreign block refuses the whole bundle"
     );
     // Two roles over a DIFFERENT roster; one role here + one over another roster.
@@ -156,7 +170,13 @@ fn a_roster_needs_two_distinct_roles_of_three() {
     );
     // Junk between blocks.
     assert!(
-        load_with(d.path(), &bytes, &[s[0].as_str(), "junk\n", s[1].as_str()], &auth).is_err(),
+        load_with(
+            d.path(),
+            &bytes,
+            &[s[0].as_str(), "junk\n", s[1].as_str()],
+            &auth
+        )
+        .is_err(),
         "junk in the bundle"
     );
 }
@@ -168,7 +188,9 @@ fn load_baked_refuses_a_bundle_of_test_roles() {
         return;
     }
     let d = tempfile::tempdir().unwrap();
-    let roles: Vec<Role> = (1..=3).map(|i| role(d.path(), &format!("gov-role-{i}"))).collect();
+    let roles: Vec<Role> = (1..=3)
+        .map(|i| role(d.path(), &format!("gov-role-{i}")))
+        .collect();
     let bytes = roster(7);
     let rp = d.path().join("cluster_roster.v7.toml");
     std::fs::write(&rp, &bytes).unwrap();

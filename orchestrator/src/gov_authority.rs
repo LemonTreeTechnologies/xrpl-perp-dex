@@ -337,7 +337,7 @@ pub fn split_sshsig_blocks(text: &str) -> Result<Vec<String>> {
         let end = e + SSHSIG_END.len();
         let block = &after[..end];
         ensure!(
-            block[SSHSIG_BEGIN.len()..].find(SSHSIG_BEGIN).is_none(),
+            !block[SSHSIG_BEGIN.len()..].contains(SSHSIG_BEGIN),
             "nested SSH signature marker"
         );
         blocks.push(format!("{block}\n"));
