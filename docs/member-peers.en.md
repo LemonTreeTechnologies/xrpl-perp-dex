@@ -44,6 +44,15 @@ When the enclave is in replicated-log mode, a node runs only with all three of: 
 - With all three set, the node follows the log. `/v1/system/status` reports it under `log`: mode,
   enclave and stored position, `halted`, `diverged` and recent alarms. The list must include this node
   itself, or the follower refuses to start.
+- **UNL anchor in log mode.** Deposit and withdrawal-settle proofs are checked against the log's own trust
+  section, which the leader re-anchors (E2). `/v1/system/status` reports its anchor as `log.trust_anchor`:
+  `pinned_ledger_seq`, `unl_epoch`, `quorum_num`/`quorum_den`, `gap_ledgers` (against the attested ledger),
+  `window_ledgers` (20 000), `state` and `age_ms` (how old this node's read of the section is). `state` is
+  `fresh`, `due`, `expired`, `chain_reset` or `unknown` (not read yet); `expired` means those proofs are
+  refused until the section is re-anchored. The legacy pinned-UNL record is no longer renewed in log mode;
+  `attested_clock.unl_anchor` still shows its numbers, but with `state: "superseded"` and
+  `superseded_by: "log.trust_anchor"`, because its window gates nothing there. Without the log,
+  `attested_clock.unl_anchor` is unchanged and its `state` is the deposit gate.
 - **Sync gate.** The follower applies entries only while the node's XRPL endpoint (`--xrpl-url`) reports
   `server_state` `full` or above, at least 3 peers, and a validated ledger younger than five measured close
   intervals plus 5 s (the interval is clamped to 2–10 s). Otherwise it waits; `log.sync` shows why.

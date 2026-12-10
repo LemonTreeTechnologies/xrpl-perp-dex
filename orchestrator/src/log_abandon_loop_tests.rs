@@ -575,6 +575,7 @@ impl Loops {
             proposal_drops: None,
             quiesce: Default::default(),
             allowlist: None,
+            trust: None,
         };
         let follow = tokio::spawn(run_follower(
             f,

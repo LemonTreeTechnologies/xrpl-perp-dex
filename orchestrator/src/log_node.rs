@@ -622,8 +622,32 @@ pub struct LogStatus {
     /// #282: this node's own share over a batch it built, signed by a cosign against another member's
     /// share: its state, the calls, and the own batches left uncosigned because they went stale first.
     pub cosign: crate::log_follower::CosignStatus,
+    /// #199: the anchor of the log's trust section, the record deposit and withdrawal-settle proofs are
+    /// checked against in log mode (E2 re-anchors it). Present in log mode only; filled in for the status
+    /// by [`LogStatus::classify_trust_anchor`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trust_anchor: Option<TrustAnchor>,
     #[serde(skip)]
     amnesic_at: Option<Instant>,
+}
+
+/// #199: the log trust section's anchor (`GET /v1/perp/log/trust`), judged against the attested ledger
+/// with the same window and classification as the legacy record's (`attested_clock::anchor_gap`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct TrustAnchor {
+    pub pinned_ledger_seq: u64,
+    pub unl_epoch: u64,
+    pub quorum_num: u32,
+    pub quorum_den: u32,
+    pub gap_ledgers: u64,
+    pub window_ledgers: u64,
+    /// "unknown" | "fresh" | "due" | "expired" | "chain_reset"; "expired" means deposit and
+    /// withdrawal-settle proofs above the window are refused until E2 re-anchors the section.
+    pub state: &'static str,
+    /// how old the read of the section is when the status is served (u64::MAX before the first read)
+    pub age_ms: u64,
+    #[serde(skip)]
+    at: Option<Instant>,
 }
 
 /// One read of the enclave's head and view at the same seq.
@@ -676,6 +700,29 @@ impl LogStatus {
     fn state_is_not_the_clusters(&self) -> bool {
         self.diverged || self.halted.is_some()
     }
+
+    /// #199: in log mode, judge the trust section's anchor against the attested ledger (the same
+    /// window and states as the legacy record). Before the first read it is reported as "unknown".
+    /// Outside log mode nothing is added.
+    pub fn classify_trust_anchor(&mut self, attested_ledger_seq: u64, chain_reset: bool) {
+        use crate::attested_clock::{anchor_gap, AnchorGap, UNL_PIN_WINDOW_LEDGERS};
+        if self.mode != "follow" {
+            return;
+        }
+        let t = self.trust_anchor.get_or_insert_with(|| TrustAnchor {
+            age_ms: u64::MAX,
+            ..TrustAnchor::default()
+        });
+        let (st, gap) = match anchor_gap(attested_ledger_seq, t.pinned_ledger_seq) {
+            AnchorGap::Unknown => ("unknown", 0),
+            AnchorGap::Fresh(g) => ("fresh", g),
+            AnchorGap::DueSoon(g) => ("due", g),
+            AnchorGap::Expired(g) => ("expired", g),
+        };
+        t.gap_ledgers = gap;
+        t.window_ledgers = UNL_PIN_WINDOW_LEDGERS;
+        t.state = if chain_reset { "chain_reset" } else { st };
+    }
 }
 
 #[derive(Debug, Default)]
@@ -717,7 +764,25 @@ impl LogHealth {
             a.age_ms = age_ms(a.at);
         }
         s.amnesic_age_ms = age_ms(s.amnesic_at);
+        if let Some(t) = s.trust_anchor.as_mut() {
+            t.age_ms = age_ms(t.at);
+        }
         s
+    }
+
+    /// #199: record a read of the log's trust section.
+    pub fn record_trust(&self, sec: &crate::unl_e2::Section) {
+        self.update(|s| {
+            s.trust_anchor = Some(TrustAnchor {
+                pinned_ledger_seq: sec.pinned_ledger_seq,
+                unl_epoch: sec.unl_epoch,
+                quorum_num: sec.quorum_num,
+                quorum_den: sec.quorum_den,
+                state: "unknown",
+                at: Some(Instant::now()),
+                ..TrustAnchor::default()
+            })
+        });
     }
 
     /// A rejoin probe's answer about this node's amnesia (see [`LogStatus::amnesic`]).
@@ -863,6 +928,8 @@ pub struct LoopParts<'a> {
     pub quiesce: std::sync::Arc<crate::log_quiesce::Quiesce>,
     /// Upgrade tooling: where the enclave's allowlist head is read for the status (off without it).
     pub allowlist: Option<&'a dyn crate::mrenclave_governance::AllowlistStatusSource>,
+    /// #199: where the log trust section is read for the status (off without it).
+    pub trust: Option<&'a dyn LogTrustSource>,
 }
 
 /// How often the consistent-cut read (head + view + allowlist) is refreshed for the status: often while
@@ -870,6 +937,15 @@ pub struct LoopParts<'a> {
 /// whole state).
 pub const CUT_READ_QUIESCED: Duration = Duration::from_secs(3);
 pub const CUT_READ_IDLE: Duration = Duration::from_secs(30);
+
+/// #199: refresh the trust section's anchor for the status. A failed read keeps the last one (its
+/// `age_ms` keeps growing).
+async fn read_trust(trust: &dyn LogTrustSource, health: &LogHealth) {
+    match trust.section().await {
+        Ok(sec) => health.record_trust(&sec),
+        Err(e) => tracing::debug!("log status: trust section unreadable: {e:#}"),
+    }
+}
 
 /// One consistent-cut read: head, builder flag, view, then the head again. Recorded only if the two head
 /// reads and the view agree on (seq, chain_hash), so the record never mixes two seqs.
@@ -1794,6 +1870,9 @@ pub async fn run_follower(
                         cut_q = q;
                         cut_next = now + if q { CUT_READ_QUIESCED } else { CUT_READ_IDLE };
                         read_cut(p.enclave, p.allowlist, q, p.health).await;
+                        if let Some(t) = p.trust {
+                            read_trust(t, p.health).await;
+                        }
                     }
                 }
                 // upgrade tooling: tell the members what this node's enclave can settle (kind 5), so
@@ -3124,6 +3203,7 @@ mod tests {
             proposal_drops: None,
             quiesce: quiesce.clone(),
             allowlist: None,
+            trust: None,
         };
         let run = run_follower(
             f,
@@ -3239,6 +3319,7 @@ mod tests {
             proposal_drops: None,
             quiesce: Default::default(),
             allowlist: None,
+            trust: None,
         };
         let run = run_follower(
             f,
@@ -3359,6 +3440,7 @@ mod tests {
             proposal_drops: None,
             quiesce: Default::default(),
             allowlist: None,
+            trust: None,
         };
         let run = run_follower(
             f,
@@ -3715,6 +3797,7 @@ mod tests {
             proposal_drops: None,
             quiesce: Default::default(),
             allowlist: None,
+            trust: None,
         };
         let run = run_follower(
             f,
@@ -3929,6 +4012,7 @@ mod tests {
             proposal_drops: None,
             quiesce: Default::default(),
             allowlist: None,
+            trust: None,
         };
         let run = run_follower(
             f,
@@ -4546,6 +4630,7 @@ mod tests {
             proposal_drops: None,
             quiesce: Default::default(),
             allowlist: None,
+            trust: None,
         };
         let run = run_follower(
             f,
@@ -5317,6 +5402,7 @@ mod producer_loop_tests {
                 proposal_drops: None,
                 quiesce: q2,
                 allowlist: None,
+                trust: None,
             };
             run_follower(
                 f,
@@ -6752,6 +6838,7 @@ mod abort_recovery_tests {
             proposal_drops: None,
             quiesce: Default::default(),
             allowlist: None,
+            trust: None,
         };
         let run = run_follower(
             f,

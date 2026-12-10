@@ -328,35 +328,49 @@ fn infer_network(xrpl_url: &str) -> &'static str {
     }
 }
 
+/// The UNL anchors `/v1/system/status` reports: `attested_clock.unl_anchor` (the legacy pinned-UNL
+/// record) and the log status, with `log.trust_anchor` classified in log mode.
+///
+/// Before log mode the legacy record is what SPV deposits are checked against, so its state is reported
+/// as is. In log mode deposit and withdrawal-settle proofs are checked against the log's trust section
+/// (re-anchored by E2) and the legacy record is no longer renewed; the attested clock still uses its
+/// validator keys and quorum, but not its window. So there `unl_anchor` keeps its numbers, its `state`
+/// is "superseded" and `superseded_by` names the record that does gate deposits.
+fn status_anchors(
+    clock: &crate::attested_clock::ClockHealth,
+    mut log: crate::log_node::LogStatus,
+) -> (serde_json::Value, crate::log_node::LogStatus) {
+    use crate::attested_clock::{anchor_gap, AnchorGap, UNL_PIN_WINDOW_LEDGERS};
+    let pinned = clock.unl_pinned_ledger_seq.load(Ordering::Relaxed);
+    let seq = clock.attested_ledger_seq.load(Ordering::Relaxed);
+    let chain_reset = clock.chain_reset.load(Ordering::Relaxed);
+    let (st, gap) = match anchor_gap(seq, pinned) {
+        AnchorGap::Unknown => ("unknown", 0),
+        AnchorGap::Fresh(g) => ("fresh", g),
+        AnchorGap::DueSoon(g) => ("due", g),
+        AnchorGap::Expired(g) => ("expired", g),
+    };
+    if log.mode == "follow" {
+        log.classify_trust_anchor(seq, chain_reset);
+        let unl_anchor = serde_json::json!({"pinned_ledger_seq": pinned, "gap_ledgers": gap,
+                                            "state": "superseded", "superseded_by": "log.trust_anchor",
+                                            "window_ledgers": UNL_PIN_WINDOW_LEDGERS});
+        return (unl_anchor, log);
+    }
+    // outside log mode the trust section gates nothing: never report one
+    log.trust_anchor = None;
+    // the network itself was reset under the anchor: no re-pin fixes it (new genesis)
+    let st = if chain_reset { "chain_reset" } else { st };
+    let unl_anchor = serde_json::json!({"pinned_ledger_seq": pinned, "gap_ledgers": gap, "state": st,
+                                        "window_ledgers": UNL_PIN_WINDOW_LEDGERS});
+    (unl_anchor, log)
+}
+
 async fn system_status(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let quorum = state.signers_config.as_ref().map(|c| c.quorum);
     let signer_count = state.signers_config.as_ref().map(|c| c.signers.len());
 
-    let unl_anchor = {
-        use crate::attested_clock::{anchor_gap, AnchorGap, UNL_PIN_WINDOW_LEDGERS};
-        let pinned = state
-            .attested_clock
-            .unl_pinned_ledger_seq
-            .load(Ordering::Relaxed);
-        let seq = state
-            .attested_clock
-            .attested_ledger_seq
-            .load(Ordering::Relaxed);
-        let (st, gap) = match anchor_gap(seq, pinned) {
-            AnchorGap::Unknown => ("unknown", 0),
-            AnchorGap::Fresh(g) => ("fresh", g),
-            AnchorGap::DueSoon(g) => ("due", g),
-            AnchorGap::Expired(g) => ("expired", g),
-        };
-        // the network itself was reset under the anchor: no re-pin fixes it (new genesis)
-        let st = if state.attested_clock.chain_reset.load(Ordering::Relaxed) {
-            "chain_reset"
-        } else {
-            st
-        };
-        serde_json::json!({"pinned_ledger_seq": pinned, "gap_ledgers": gap, "state": st,
-                           "window_ledgers": UNL_PIN_WINDOW_LEDGERS})
-    };
+    let (unl_anchor, log) = status_anchors(&state.attested_clock, state.log_health.snapshot());
     Json(serde_json::json!({
         "network": infer_network(&state.xrpl_url),
         "deposit_address": state.escrow_address,
@@ -387,8 +401,9 @@ async fn system_status(State(state): State<Arc<AppState>>) -> impl IntoResponse 
             "attested_ledger_seq": state.attested_clock.attested_ledger_seq.load(Ordering::Relaxed),
             // Ripple epoch, NAMED — a renderer that assumes Unix is 946684800 seconds wrong.
             "attested_close_time_ripple_epoch": state.attested_clock.attested_close_time.load(Ordering::Relaxed),
-            // The UNL freshness anchor against the attested ledger: "due" means re-pin now,
-            // "expired" means SPV deposits are refusing.
+            // The legacy pinned-UNL record's anchor against the attested ledger. Before log mode
+            // "due" means re-pin now and "expired" means SPV deposits are refusing. In log mode its
+            // window gates nothing ("superseded"): see `log.trust_anchor`.
             "unl_anchor": unl_anchor,
         },
         // The trust root both of the above rest on. `enabled: false` is not "healthy" —
@@ -396,7 +411,7 @@ async fn system_status(State(state): State<Arc<AppState>>) -> impl IntoResponse 
         // it, and a 5-of-6 floor spends its whole margin on ONE stale signing key.
         // The replicated log. `diverged: true` means this node's state is not the cluster's: its reads
         // must not be taken as the cluster's.
-        "log": state.log_health.snapshot(),
+        "log": log,
         "subsystems": state.subsystems.snapshot(),
         "unl_refresh": {
             "enabled": state.unl_refresh.enabled.load(Ordering::Relaxed),
@@ -1860,5 +1875,139 @@ mod state_gate_tests {
         health.update(|s| s.halted = Some(crate::log_client::rc::FENCED));
         let base = serve(health).await;
         assert_eq!(get_code(format!("{base}/v1/account/balance")).await, 503);
+    }
+}
+
+#[cfg(test)]
+mod status_anchor_tests {
+    use super::*;
+    use crate::attested_clock::ClockHealth;
+    use crate::log_node::LogHealth;
+    use serde_json::json;
+
+    fn clock(attested: u64, legacy_pin: u64, chain_reset: bool) -> ClockHealth {
+        let c = ClockHealth::default();
+        c.attested_ledger_seq.store(attested, Ordering::Relaxed);
+        c.unl_pinned_ledger_seq.store(legacy_pin, Ordering::Relaxed);
+        c.chain_reset.store(chain_reset, Ordering::Relaxed);
+        c
+    }
+
+    fn section(pin: u64) -> crate::unl_e2::Section {
+        crate::unl_e2::Section {
+            unl_epoch: 4,
+            digest: [0; 32],
+            pinned_ledger_seq: pin,
+            quorum_num: 5,
+            quorum_den: 6,
+            proven_ledger: pin,
+        }
+    }
+
+    fn body(c: &ClockHealth, h: &LogHealth) -> (serde_json::Value, serde_json::Value) {
+        let (u, l) = status_anchors(c, h.snapshot());
+        (u, serde_json::to_value(l).unwrap())
+    }
+
+    /// Pre-log mode: the legacy record is the deposit gate and is reported exactly as before, and the
+    /// log section carries no trust anchor.
+    #[test]
+    fn legacy_mode_reports_the_legacy_record_unchanged() {
+        let h = LogHealth::new("legacy");
+        for (attested, pin, reset, st, gap) in [
+            (355_726 + 1_000, 355_726, false, "fresh", 1_000),
+            (355_726 + 15_001, 355_726, false, "due", 15_001),
+            (355_726 + 20_001, 355_726, false, "expired", 20_001),
+            (355_726 + 20_001, 355_726, true, "chain_reset", 20_001),
+            (0, 355_726, false, "unknown", 0),
+        ] {
+            let (u, l) = body(&clock(attested, pin, reset), &h);
+            assert_eq!(
+                u,
+                json!({"pinned_ledger_seq": pin, "gap_ledgers": gap, "state": st,
+                       "window_ledgers": 20_000})
+            );
+            assert_eq!(
+                serde_json::to_string(&u).unwrap(),
+                format!(
+                    "{{\"gap_ledgers\":{gap},\"pinned_ledger_seq\":{pin},\"state\":\"{st}\",\
+                     \"window_ledgers\":20000}}"
+                ),
+                "byte-identical body"
+            );
+            assert!(l.get("trust_anchor").is_none(), "{l}");
+        }
+        // a stray trust read never surfaces outside log mode
+        h.record_trust(&section(1));
+        let (_, l) = body(&clock(1_000, 1, false), &h);
+        assert!(l.get("trust_anchor").is_none(), "{l}");
+    }
+
+    #[test]
+    fn log_mode_reports_a_fresh_trust_anchor() {
+        let h = LogHealth::new("follow");
+        h.record_trust(&section(400_000));
+        let (_, l) = body(&clock(400_000 + 1_234, 355_726, false), &h);
+        let t = &l["trust_anchor"];
+        assert_eq!(t["pinned_ledger_seq"], 400_000);
+        assert_eq!(t["unl_epoch"], 4);
+        assert_eq!(
+            (t["quorum_num"].clone(), t["quorum_den"].clone()),
+            (json!(5), json!(6))
+        );
+        assert_eq!(t["gap_ledgers"], 1_234);
+        assert_eq!(t["window_ledgers"], 20_000);
+        assert_eq!(t["state"], "fresh");
+        assert!(t["age_ms"].as_u64().unwrap() < 5_000);
+    }
+
+    #[test]
+    fn log_mode_reports_an_expired_trust_anchor() {
+        let h = LogHealth::new("follow");
+        h.record_trust(&section(400_000));
+        let (u, l) = body(&clock(400_000 + 20_001, 380_001, false), &h);
+        assert_eq!(l["trust_anchor"]["state"], "expired");
+        assert_eq!(l["trust_anchor"]["gap_ledgers"], 20_001);
+        // due sits between, as for the legacy record
+        let (_, l) = body(&clock(400_000 + 15_001, 380_001, false), &h);
+        assert_eq!(l["trust_anchor"]["state"], "due");
+        // in log mode the legacy record's own gap (here 40 000, past its window) is not a state
+        assert_eq!(u["state"], "superseded");
+        assert_eq!(u["gap_ledgers"], 40_000);
+    }
+
+    /// The live case of #199: the legacy record is past its window while the trust section, which
+    /// E2 keeps re-anchoring, is fresh. Nothing in the body may say deposits are refusing.
+    #[test]
+    fn legacy_record_expired_with_a_fresh_trust_anchor_is_not_reported_as_refusing() {
+        let h = LogHealth::new("follow");
+        h.record_trust(&section(375_000));
+        let (u, l) = body(&clock(375_800, 355_726, false), &h);
+        assert_eq!(
+            u,
+            json!({"pinned_ledger_seq": 355_726, "gap_ledgers": 20_074, "state": "superseded",
+                   "superseded_by": "log.trust_anchor", "window_ledgers": 20_000})
+        );
+        assert_eq!(l["trust_anchor"]["state"], "fresh");
+        assert_eq!(l["trust_anchor"]["gap_ledgers"], 800);
+        assert!(!serde_json::to_string(&(u, l)).unwrap().contains("expired"));
+    }
+
+    #[test]
+    fn log_mode_before_the_first_trust_read_is_unknown_not_fresh() {
+        let h = LogHealth::new("follow");
+        let (_, l) = body(&clock(400_000, 355_726, false), &h);
+        assert_eq!(l["trust_anchor"]["state"], "unknown");
+        assert_eq!(l["trust_anchor"]["pinned_ledger_seq"], 0);
+        assert_eq!(l["trust_anchor"]["age_ms"], u64::MAX);
+    }
+
+    #[test]
+    fn log_mode_reports_a_network_reset_on_the_trust_anchor() {
+        let h = LogHealth::new("follow");
+        h.record_trust(&section(400_000));
+        let (u, l) = body(&clock(400_100, 355_726, true), &h);
+        assert_eq!(l["trust_anchor"]["state"], "chain_reset");
+        assert_eq!(u["state"], "superseded");
     }
 }
