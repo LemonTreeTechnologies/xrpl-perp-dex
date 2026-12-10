@@ -1829,12 +1829,16 @@ pub async fn run_follower(
                             views.clear();
                             rejoiner = crate::log_rejoin::Rejoiner::new(Instant::now());
                             // #197: the status shows the restarted store together with the enclave's
-                            // head, not the head read before the install. The election gets the new
-                            // head at its next push (after the follow round's amnesia probe).
+                            // head, not the head read before the install.
                             head = p.enclave.head().await.ok();
                             if let Some(h) = &head {
                                 el.head = Some(h.clone());
                             }
+                            // The halt is lifted, but this node's standing is unknown until it is probed
+                            // again (as for a restart: restarted => amnesic): it does not stand for
+                            // election until the next amnesia probe and sync check say so.
+                            el.not_amnesic = false;
+                            el.in_sync = false;
                         }
                         Err(e) => {
                             f.alarm(Alarm::XferFailed { why: format!("storing the installed record: {e:#}") });
@@ -3786,16 +3790,15 @@ mod tests {
         }
     }
 
-    /// O-c in the loop: a node halted DIVERGED takes the certified state from a member (through the real
-    /// recover flow over fakes), stores the installed head's record from the peers, and leaves the halt.
-    /// A first transfer that fails leaves it halted with an XferFailed alarm until the next attempt.
-    #[tokio::test]
-    async fn a_diverged_node_repairs_itself_by_a_state_transfer() {
+    /// A member that receives the certified state (Xe: its install fails twice, then the enclave is at
+    /// seq 3) and the members that serve it (Xn), for the O-c loop tests.
+    mod xfer_fx {
+        use super::*;
         use crate::log_client::{XferEvidence, XferExported, XferOpened};
         use crate::log_xfer::{XferEnclave, XferNet, XferReq, XferResponse};
-        struct Xe<'a> {
-            e: &'a OneApply,
-            installs: Mutex<u32>,
+        pub(super) struct Xe<'a> {
+            pub(super) e: &'a OneApply,
+            pub(super) installs: Mutex<u32>,
         }
         fn entry() -> Vec<u8> {
             let mut v = vec![2u8; 33];
@@ -3865,7 +3868,7 @@ mod tests {
                 Ok(())
             }
         }
-        struct Xn;
+        pub(super) struct Xn;
         #[async_trait]
         impl XferNet for Xn {
             async fn xfer(&self, _: PeerId, req: XferReq) -> anyhow::Result<XferResponse> {
@@ -3894,7 +3897,14 @@ mod tests {
                 }))
             }
         }
+    }
 
+    /// O-c in the loop: a node halted DIVERGED takes the certified state from a member (through the real
+    /// recover flow over fakes), stores the installed head's record from the peers, and leaves the halt.
+    /// A first transfer that fails leaves it halted with an XferFailed alarm until the next attempt.
+    #[tokio::test]
+    async fn a_diverged_node_repairs_itself_by_a_state_transfer() {
+        use xfer_fx::{Xe, Xn};
         let me = PeerId::random();
         let members = vec![me, PeerId::random(), PeerId::random()];
         let d = tempfile::tempdir().unwrap();
@@ -3986,6 +3996,138 @@ mod tests {
         let st = LogStore::open(&store_dir).unwrap();
         assert_eq!((st.first_seq(), st.last_seq()), (Some(3), Some(3)));
         assert!(st.get_cert(3).unwrap().is_some());
+    }
+
+    /// #197: a node repaired by a state transfer does not stand for election on what it knew before the
+    /// transfer. Between storing the installed record (the halt is lifted) and its first amnesia probe
+    /// after it, the election input says not eligible. The probe after the install never answers here,
+    /// so the loop stops right there and the input it last pushed is the one checked.
+    #[tokio::test]
+    async fn a_reinstalled_node_does_not_stand_before_it_is_probed_again() {
+        use xfer_fx::{Xe, Xn};
+        /// Not amnesic before the install; the first probe after it never answers.
+        struct HangsAfterInstall<'a> {
+            e: &'a OneApply,
+            before: Mutex<u32>,
+            reached: std::sync::atomic::AtomicBool,
+        }
+        #[async_trait]
+        impl crate::log_rejoin::RejoinEnclave for HangsAfterInstall<'_> {
+            async fn rejoin_challenge(&self) -> Result<[u8; 32], LogError> {
+                Ok([1; 32])
+            }
+            async fn rejoin(&self, _: &[u8]) -> Result<(), LogError> {
+                if *self.e.seq.lock().unwrap() == 3 {
+                    self.reached
+                        .store(true, std::sync::atomic::Ordering::SeqCst);
+                    std::future::pending::<()>().await;
+                }
+                *self.before.lock().unwrap() += 1;
+                Ok(())
+            }
+        }
+        let me = PeerId::random();
+        let members = vec![me, PeerId::random(), PeerId::random()];
+        let d = tempfile::tempdir().unwrap();
+        let f = Follower::new(
+            FollowerCfg::default(),
+            other_members(&members, &me),
+            LogStore::open(&d.path().join("store")).unwrap(),
+        );
+        let health = std::sync::Arc::new(LogHealth::new("follow"));
+        let (_tx, rx) = mpsc::channel(16);
+        let e = OneApply {
+            code: rc::DIVERGED,
+            seq: Mutex::new(0),
+        };
+        let xe = Xe {
+            e: &e,
+            installs: Mutex::new(0),
+        };
+        let net = Serves::default();
+        // as in the test above: the installed record is stored at a tick, before a follow round
+        let x = FixedXrpl(synced(), Duration::from_millis(200));
+        let rj = HangsAfterInstall {
+            e: &e,
+            before: Mutex::new(0),
+            reached: Default::default(),
+        };
+        let (it, ir) = tokio::sync::watch::channel(ElectInputs::default());
+        let (ct, _cr) = mpsc::channel(16);
+        let (_lt, lr) = tokio::sync::watch::channel(Leadership::default());
+        let parts = LoopParts {
+            enclave: &e,
+            net: &net,
+            xrpl: &x,
+            health: &health,
+            me,
+            tick: Duration::from_millis(5),
+            rejoin_enclave: &rj,
+            rejoin_net: &net,
+            peers: other_members(&members, &me),
+            election: Some(ElectionLink {
+                inputs: it,
+                ctrl: ct,
+                leadership: lr,
+            }),
+            producer: None,
+            xfer: Some(XferParts {
+                enclave: &xe,
+                net: &Xn,
+                same_platform: false,
+                backoff: Duration::from_millis(20),
+                retry: Duration::from_millis(20),
+            }),
+            proposals: None,
+            proposal_drops: None,
+            quiesce: Default::default(),
+            allowlist: None,
+        };
+        let run = run_follower(
+            f,
+            ViewBook::new(me, members, 16),
+            SyncGate::new(Default::default()),
+            rx,
+            parts,
+        );
+        tokio::pin!(run);
+        let deadline = tokio::time::sleep(Duration::from_secs(5));
+        tokio::pin!(deadline);
+        // every election input seen while polling: (head seq, eligible)
+        let mut seen: Vec<(Option<u64>, bool)> = Vec::new();
+        let mut saw_halt = false;
+        loop {
+            tokio::select! {
+                _ = &mut run => panic!("the loop ended"),
+                _ = &mut deadline => panic!("never reached the probe after the install: {:?} {seen:?}", health.snapshot()),
+                _ = tokio::time::sleep(Duration::from_millis(5)) => {
+                    let i = ir.borrow().clone();
+                    let v = (i.head.as_ref().map(|h| h.seq), i.eligible);
+                    if seen.last() != Some(&v) {
+                        seen.push(v);
+                    }
+                    saw_halt |= health.snapshot().halted == Some(rc::DIVERGED);
+                    if rj.reached.load(std::sync::atomic::Ordering::SeqCst) {
+                        break;
+                    }
+                }
+            }
+        }
+        // the loop waits on the probe: what it pushed last stays
+        let s = health.snapshot();
+        assert!(saw_halt, "it was halted DIVERGED first");
+        assert!(
+            s.recent_alarms.iter().any(|a| a.starts_with("Reinstalled")) && s.halted.is_none(),
+            "{s:?}"
+        );
+        // before the install a probe said "not amnesic" and the node was in sync: the standing this
+        // node had before the transfer, which must not carry over it
+        assert!(*rj.before.lock().unwrap() > 0);
+        let i = ir.borrow().clone();
+        assert!(
+            !i.eligible,
+            "a reinstalled node stood before its amnesia probe: {i:?}, seen {seen:?}"
+        );
     }
 
     #[tokio::test]
