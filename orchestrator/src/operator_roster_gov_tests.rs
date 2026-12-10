@@ -52,7 +52,7 @@ fn role(dir: &std::path::Path, name: &str) -> Role {
         .status()
         .unwrap();
     assert!(ok.success());
-    let line = std::fs::read_to_string(key.with_extension("pub")).unwrap();
+    let line = std::fs::read_to_string(d.join("gov-role.key.pub")).unwrap();
     Role {
         raw: ed25519_raw_from_ssh_pubkey(&line).unwrap(),
         key,
