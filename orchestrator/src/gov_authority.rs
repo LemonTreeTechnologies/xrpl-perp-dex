@@ -570,7 +570,9 @@ mod tests {
         // a role file whose signature does not verify
         let mut bad = rs(2, &D);
         bad.sig[0] ^= 1;
-        assert!(combine(&a, None, &[rs(1, &D), bad]).is_err());
+        assert!(combine(&a, None, &[rs(1, &D), bad.clone()]).is_err());
+        // ...even next to two good roles: a bad file is refused, never silently dropped
+        assert!(combine(&a, None, &[rs(1, &D), rs(3, &D), bad]).is_err());
         // a role file claiming role 2's key with role 1's signature
         let forged = RoleSig {
             role_pub: pubk(2),
