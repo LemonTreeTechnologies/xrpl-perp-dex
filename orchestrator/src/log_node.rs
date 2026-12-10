@@ -1823,17 +1823,25 @@ pub async fn run_follower(
                 }
                 // O-c: an installed transfer's record, then a new transfer for a repairable halt
                 if let Some(i) = xfer_installed.take() {
+                    let mut head = None;
                     match store_installed(&mut f, p.net, &p.peers, &i).await {
                         Ok(()) => {
                             views.clear();
                             rejoiner = crate::log_rejoin::Rejoiner::new(Instant::now());
+                            // #197: the status shows the restarted store together with the enclave's
+                            // head, not the head read before the install. The election gets the new
+                            // head at its next push (after the follow round's amnesia probe).
+                            head = p.enclave.head().await.ok();
+                            if let Some(h) = &head {
+                                el.head = Some(h.clone());
+                            }
                         }
                         Err(e) => {
                             f.alarm(Alarm::XferFailed { why: format!("storing the installed record: {e:#}") });
                             xfer_installed = Some(i);
                         }
                     }
-                    p.health.record(&mut f, None, None, views.hold());
+                    p.health.record(&mut f, None, head.as_ref(), views.hold());
                 } else if let Some(x) = p.xfer.as_ref() {
                     if xfer_run.is_none() && f.halt_is_repairable() && Instant::now() >= xfer_next {
                         let leader = link.as_ref().and_then(|l| l.leadership.borrow().leader);
@@ -1858,10 +1866,13 @@ pub async fn run_follower(
                 xfer_run = None;
                 let _stall = StallGuard::new("xfer");
                 let x = p.xfer.as_ref().expect("a transfer runs only with its parts");
+                let mut head = None;
                 match r {
                     Ok(i) => {
                         xfer_next = Instant::now() + x.retry;
                         xfer_installed = Some(i);
+                        // #197: the enclave is at the installed head now
+                        head = p.enclave.head().await.ok();
                     }
                     Err(crate::log_xfer::XferFail::NotAhead) => {
                         xfer_next = Instant::now() + x.retry;
@@ -1871,7 +1882,7 @@ pub async fn run_follower(
                         f.alarm(Alarm::XferFailed { why });
                     }
                 }
-                p.health.record(&mut f, None, None, views.hold());
+                p.health.record(&mut f, None, head.as_ref(), views.hold());
             }
             _ = prod_tick.tick(), if prod.is_some() => {
                 let (Some(pp), Some(l)) = (prod.as_mut(), link.as_ref()) else { continue };
@@ -3904,7 +3915,11 @@ mod tests {
             installs: Mutex::new(0),
         };
         let net = Serves::default();
-        let x: FixedXrpl = synced().into();
+        // #197: the local XRPL node answers 40 times slower than a tick, so the tick that stores the
+        // installed record almost always runs before the follow round reads the enclave's new head (as on
+        // a 1 s production tick, where the transfer ends between ticks). The status must show the new
+        // head with the reinstall.
+        let x = FixedXrpl(synced(), Duration::from_millis(200));
         let rj = NoRejoin::default();
         let parts = LoopParts {
             enclave: &e,
