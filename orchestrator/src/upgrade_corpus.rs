@@ -321,7 +321,7 @@ pub async fn corpus_genesis(
                 &genesis_signers,
                 quorum,
                 &[0u8; 32],
-                &derived,
+                &crate::gov_authority::GovAuthority::new(vec![derived], 1)?,
             )?;
             sig.to_vec()
         }
@@ -443,7 +443,7 @@ pub async fn corpus_admit_new_on_old(
     let repro_bundle = corpus_repro_bundle(signers, mrenclave_new).await?;
 
     // The governance-key descriptor over THIS op, signed with the test key the measurement
-    // under test bakes. The expected pub is the key's own (a test measurement), never BAKED_GOV_PUB.
+    // under test bakes. The authority is the key's own (a 1-role test measurement), never the baked one.
     let descriptor_sigs: Vec<u8> = match gov_key {
         None => Vec::new(),
         Some(path) => {
@@ -456,7 +456,10 @@ pub async fn corpus_admit_new_on_old(
             // The generation that will verify it: OLD, which holds this allowlist.
             let gen = corpus_gov_context(old_base).await?;
             let (_digest, sig) = crate::sign_descriptor::sign_mrenclave_govern_descriptor(
-                &key_pem, &op, &gen, &derived,
+                &key_pem,
+                &op,
+                &gen,
+                &crate::gov_authority::GovAuthority::new(vec![derived], 1)?,
             )?;
             sig.to_vec()
         }

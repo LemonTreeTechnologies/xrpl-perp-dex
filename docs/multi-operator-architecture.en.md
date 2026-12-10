@@ -4,6 +4,8 @@
 **Audience:** anyone writing or reviewing code that crosses node boundaries.
 **Companion:** `testnet-enclave-bump-procedure.{en,ru}.md` (concrete operator runbook for testnet today).
 
+> **Correction (2026-12-11) — governance and FROST.** Two claims in earlier versions of this document did not match the code. (1) The membership authority is **not** the on-chain SignerList: each enclave's sealed signer-list epoch, changed only by a descriptor signed by the governance authority and the current members' enclave consents, is the authority; the on-chain SignerList is its projection. (2) FROST/DKG shares play **no** part in custody or governance; the DKG steps in §5–§9 describe an earlier design and are not required for a membership change. §1, §3.3, §3.4 are corrected below; §13 describes the governance authority (2-of-3 operator roles) as implemented.
+
 ## 0. Why this document exists
 
 This system is a perpetuals DEX whose security guarantee is "no operator can move user funds alone." That guarantee survives only if the cluster runs the **same code paths** on testnet and mainnet. Two-mode codebases (one path for testnet, another for production) leak assumptions: testnet validates one set of behaviors, audit then objects to a different set in production, we rewrite, the rewrite is again partly temporary, and we loop. Every loop is observable as a "we'll redo this for production later" comment, a `--testnet-only` flag, an SSH chain that orchestrates code that should orchestrate itself.
@@ -29,7 +31,7 @@ The trust we place in each component:
 
 | Component | Trusted? | What it can do | What it cannot do |
 |---|---|---|---|
-| Intel SGX enclave (after DCAP attestation) | Yes | Hold sealed FROST shares, sign with them, perform AEAD over ECDH-derived keys | Persist anything that survives MRENCLAVE bump; communicate without going through host |
+| Intel SGX enclave (after DCAP attestation) | Yes | Hold sealed state (signer-list epoch, its XRPL signing key, customer state); sign with its own keys; verify governance descriptors against the governance authority baked into its measurement (§13); perform AEAD over ECDH-derived keys | Persist anything that survives MRENCLAVE bump; communicate without going through host |
 | Host OS on each operator's VM | No | Read/write any file outside the enclave; manipulate network; observe enclave timing | Read enclave memory; forge a DCAP quote; produce shares matching a different MRENCLAVE |
 | Operator (human running their node) | No relative to other operators | Operate their own VM; observe their own network; substitute or stop their own host binary | Access another operator's VM; sign multisig transactions alone (quorum is 2-of-N for N≥3); produce another operator's enclave-bound key material |
 | XRPL ledger | Yes (within Byzantine-resilience of the consensus) | Reflect SignerListSet, AccountSet, Payment transactions; provide durable public storage for `AccountSet.Domain` operator entries | Be unilaterally rewritten by any single party; resolve operator-internal disputes |
@@ -38,8 +40,8 @@ The trust we place in each component:
 Cluster invariants that fall out of this:
 
 1. **No single operator can sign a withdrawal.** XRPL multisig with quorum ≥ 2 prevents it; the SignerList is the on-chain authority and is updatable only by quorum-met multisig.
-2. **No single operator can produce a valid FROST signature.** FROST 2-of-N (or higher) prevents it; `frost_group` state is sealed inside each enclave. This is a **separate mechanism from #1 and is not what protects XRPL custody** — no perp-dex product path signs with FROST today; the FROST group exists for the planned Bitcoin/Taproot leg, and the FROST group key is not on the XRPL SignerList.
-3. **No single operator can rotate operator membership.** The on-chain SignerList is the membership source of truth; SignerListSet updates require existing-quorum multisig.
+2. **FROST is not part of custody or governance.** XRPL custody is the independent-ECDSA SignerList quorum (#1); governance is the role authority (§13). A FROST group, where one exists, is a separate threshold-Schnorr facility for a Bitcoin/Taproot leg: its group key is not on the XRPL SignerList, XRPL cannot verify its signatures, and no membership or governance step depends on a DKG.
+3. **No single operator can rotate operator membership.** A membership change needs (a) a descriptor of exactly that transition signed by at least the threshold of distinct governance roles (§13), verified inside every enclave against the role keys baked into its measurement, and (b) consent from the current members' enclaves, which chain it onto their sealed signer-list epoch. That sealed epoch is the membership authority. The on-chain SignerList is its projection: the resulting SignerListSet is multisigned by the current quorum and confirmed back into the enclaves.
 4. **No single operator can deny progress alone.** N-1 of N operators can sign and execute (when quorum is met).
 5. **Production-mode is unreachable without a working enclave-software-upgrade mechanism that preserves real customer state.** This is the foundation invariant established 2026-05-02 after discovery that current Mode S sync rip-and-replaces sealed state. Building DEX features on top of an unfounded upgrade assumption is forbidden. The current sandbox modes (§1.1, §1.2 of `docs/development-operating-model.md`) tolerate state-loss because they hold no real customer state; production-mode (§1.3) needs the cross-enclave Local Attestation migration mechanism (Path A) to land first. See `feedback_upgrade_path_is_foundation.md` for the rule and `feedback_tee_thesis_no_chain_state.md` for why chain-checkpointing is not an alternative.
 6. **The signing-policy check is orchestrator-anchored — Pattern 318 deviation acknowledged.** The orchestrator-anchored signing-policy check (X-C1 hardening per audit Round 4-6) lives in code that the operator host controls and SGX does not attest. The compensating control is the loopback constraint — three layers: enclave `bind_address` self-check (perp REQ-6 C3), orchestrator `ensure_loopback_url` on `local_signer.enclave_url` (perp REQ-6 C2), OS firewall ACLs (out-of-band, see `feedback_firewall_topology_neutrality.md`). Any future change putting `/pool/sign` non-loopback or any new signing path bypassing `validate_signing_policy` invalidates this equivalence and requires a fresh policy-anchor analysis (Pattern 318 deviation per audit playbook). The structurally-correct enclave-anchored alternative (`ecall_check_pending_signing`) is tracked as RESP-5 §C5 follow-up, scheduled post-mainnet-thaw.
@@ -91,7 +93,7 @@ The XRPL ledger is the durable, public, tamper-evident memory of the cluster. We
 
 | What lives on chain | Field | Updated by |
 |---|---|---|
-| Cluster membership | `SignerList` on the escrow account | SignerListSet via existing-quorum multisig |
+| Cluster membership (projection) | `SignerList` on the escrow account | SignerListSet multisigned by the current quorum, after the governance descriptor (§13) and the enclave consents have sealed the new epoch |
 | Each operator's ECDH pubkey | `AccountSet.Domain` on each operator's own XRPL account | Each operator independently |
 | Cluster operations (withdrawals etc) | Payment / Escrow transactions on the escrow account | 2-of-N multisig signed by the orchestrators |
 
@@ -99,7 +101,7 @@ The XRPL ledger is the durable, public, tamper-evident memory of the cluster. We
 
 ### 3.4 Out-of-band — governance only
 
-Some decisions are inherently social: who is in the initial set of operators, when to bump MRENCLAVE for a security release, how to respond to an incident. These happen on whatever channel the operator group chooses (Discord, mailing list, a separate governance contract). This document does not specify the off-chain channel because the system code never reads from it. The only output of off-chain governance that matters to the system is **on-chain XRPL transactions**. Governance happens, an `SignerListSet` lands on chain, the system observes it.
+Some decisions are inherently social: who is in the initial set of operators, when to bump MRENCLAVE for a security release, how to respond to an incident. These happen on whatever channel the operator group chooses (Discord, mailing list, a separate governance contract). This document does not specify the off-chain channel because the system code never reads from it. The outputs of off-chain governance that the system reads are **governance descriptors signed by the governance roles** (§13) — membership changes, MRENCLAVE allowlist changes, UNL policy, log genesis — and the operator roster. Enclaves verify the descriptors; on-chain transactions such as `SignerListSet` follow from them.
 
 ## 4. The operator workflow vs system code distinction
 
@@ -129,7 +131,7 @@ Six events in the cluster's life. Each is described concretely in §6–§9.
 | **Operator removal** | Rare (governance / emergency) | Existing quorum (excluding removed); SignerListSet removes member; new DKG |
 | **Disaster recovery** | Per-incident | Affected operator + remaining quorum; reduces to membership change + new DKG |
 
-All five events past genesis are mechanically the same: governance produces a SignerListSet transaction signed by current quorum, the cluster observes the new membership, then a fresh DKG runs over libp2p. Genesis is special only because there is no current quorum to sign yet.
+All five events past genesis are mechanically the same: a governance descriptor (§13) authorizes the change, the members' enclaves consent and seal the new epoch, and the current quorum multisigns the resulting SignerListSet. (Earlier drafts added "then a fresh DKG runs"; custody and governance do not need one.) Genesis is special only because there is no current quorum to sign yet.
 
 ## 6. Bootstrap protocol — genesis
 
@@ -370,3 +372,75 @@ The full §8 add/remove-operator flow is now code-complete: `node-bootstrap` (ne
 | FROST group | The set of operators that participated in a single DKG ceremony. Each participant holds a sealed share; together they can produce one BIP340-style signature. |
 | Path A v2 | The ECDH-over-DCAP protocol for cross-machine share transport. Wraps shares in AES-128-GCM keyed on enclave-pair ECDH after both sides have DCAP-attested each other. |
 | ECDH identity | A per-enclave secp256k1 keypair used only for Path A transport. Distinct from FROST signing keys. Public key published on-chain via `AccountSet.Domain`. |
+
+## 13. Governance authority: operator roles vs people
+
+### 13.1 What the authority signs
+
+One authority signs every governance decision the system reads:
+
+| Decision | Signed object | Verified by |
+|---|---|---|
+| Membership change (add / remove / set, and the founding set) | membership descriptor digest (raw ed25519) | every member's enclave, at consent and at founding |
+| MRENCLAVE allowlist (add / remove a trusted measurement) | allowlist descriptor digest | every enclave holding the allowlist (also via the replicated log) |
+| UNL policy (SPV quorum fraction, freshness anchor) | UNL policy descriptor digest | every enclave (node chain and replicated log) |
+| Replicated-log genesis | log genesis descriptor digest | every member's enclave |
+| Operator roster (who may call which admin op) | the roster file, SSHSIG namespace `perp-roster` | every orchestrator (`operator_roster::load_baked`) |
+
+Each descriptor binds its exact fields; the allowlist, UNL-policy and log-genesis descriptors also bind the governing MRENCLAVE and the signer-list epoch digest, so a signature is valid in one enclave generation only.
+
+### 13.2 Roles, not people
+
+The authority is a set of **governance roles**. A role is one ed25519 key, kept in its own directory by whoever holds it. The enclave and the orchestrator see only role **keys**; they do not know, and cannot check, who holds them.
+
+- The design is **2-of-3 roles**: a decision needs signatures from at least two distinct role keys.
+- Roles are not people. Today one person holds all three role directories and signs three times, once per role — that is how the 2-of-3 flow is practised. Later one person may hold two roles and another the third. Nothing in the code assumes one person per role, or that three people exist.
+- What the threshold protects against is the loss or compromise of **one role key**. Whether two role keys are held by one person is an operational decision, not something software can see.
+
+### 13.3 The rule
+
+At least `threshold` **distinct** role keys must have signed the exact object:
+
+- the same role's signature given twice counts once;
+- a signature by a key that is not a role does not count (the enclave ignores it; the operator tooling and the roster loader refuse the bundle);
+- a signature over a different descriptor does not count;
+- a bundle with more signatures than roles is malformed and refused;
+- the threshold must be a strict majority of the roles (`2k > n`); a table that violates it does not compile, in either repository.
+
+A descriptor bundle is the concatenation of 64-byte signatures, one per role. A roster signature file (`<roster>.sig`) is the concatenation of one SSHSIG per role.
+
+### 13.4 Where the authority lives
+
+The role keys and the threshold are **baked into the enclave measurement** (`EthSignerEnclave/Enclave/gov_authority_baked.h`) and mirrored in the orchestrator (`orchestrator/src/gov_authority.rs`). They are committed source, so every operator who rebuilds a tag reproduces the same MRENCLAVE and can read which keys it trusts. A host cannot change them or lower the threshold.
+
+Changing the role keys is therefore a measurement change: one PR updates both files (`scripts/gov-roles.sh bake-snippet` prints both tables), and the new measurement ships through a Path-A bump. The allowlist entry for the new measurement is signed under the authority of the **running** measurement; from the bump on, the new measurement's authority applies.
+
+Current content is transitional: role 1 is the existing governance key; roles 2 and 3 are pending until their keys are generated; the threshold is 1 until then. The 2-of-3 code paths are in place and tested with throwaway keys.
+
+### 13.5 Practice flow
+
+`scripts/gov-roles.sh` (run on the signer's machine, never on a node):
+
+```sh
+# once, by the key holder: three role dirs, keys 0600, only the public keys are printed
+scripts/gov-roles.sh init                       # ~/.secrets/perp-dex-xrpl/gov-role-{1,2,3}/
+scripts/gov-roles.sh bake-snippet --threshold 2 \
+  --role-dir ~/.secrets/perp-dex-xrpl/gov-role-1 \
+  --role-dir ~/.secrets/perp-dex-xrpl/gov-role-2 \
+  --role-dir ~/.secrets/perp-dex-xrpl/gov-role-3
+
+# a descriptor: run once per role (same person or different people), then combine
+for r in 1 2; do
+  scripts/gov-roles.sh sign --role-dir ~/.secrets/perp-dex-xrpl/gov-role-$r --sig-dir ./sigs -- \
+    sign-mrenclave-govern-descriptor --op add --mrenclave … --escrow … --proposed-epoch … \
+    --prev-allowlist-hash … --governing-mrenclave … --membership-epoch-digest …
+done
+scripts/gov-roles.sh combine --sig-dir ./sigs   # prints descriptor_sigs_hex
+
+# the roster: one SSHSIG per role, then one bundle file beside the roster
+scripts/gov-roles.sh sign-roster --role-dir ~/.secrets/perp-dex-xrpl/gov-role-1 --roster cluster_roster.v4.toml
+scripts/gov-roles.sh sign-roster --role-dir ~/.secrets/perp-dex-xrpl/gov-role-3 --roster cluster_roster.v4.toml
+scripts/gov-roles.sh combine-roster --roster cluster_roster.v4.toml   # writes cluster_roster.v4.toml.sig
+```
+
+Each `sign` refuses a key that is not one of the target measurement's roles. `combine` refuses unless every signature verifies, is by a role, is over the same descriptor, and at least the threshold of distinct roles signed. A role directory can be copied to another machine for another person; nothing else changes.

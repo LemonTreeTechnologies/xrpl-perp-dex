@@ -75,6 +75,7 @@ mod safe_governance; // #131 Safe owner-management calldata + signature ordering
 mod safe_projection; // #131 the Safe owner set as a projection of sealed membership
 mod session_key_revoke; // rotate a leaked session key out of existence, with a live-key guard
 pub mod shard_router;
+mod gov_authority; // governance ROLE keys + threshold of distinct roles (2-of-3 design)
 mod sign_descriptor; // decision (b): operator signs a membership transition descriptor digest
 mod signerlist_update;
 mod singleton;
@@ -525,9 +526,10 @@ enum Command {
     /// is refused there. This tool computes the digest EXACTLY as the enclave does (pinned
     /// cross-language) and refuses outright if the key file does not derive to the baked pub.
     SignDescriptorDigest {
-        /// The governance OpenSSH private key (ed25519, unencrypted for the testnet ceremony),
-        /// e.g. `~/.config/perp-roster/operator.key`. A FILE, never an argv value.
-        #[arg(long)]
+        /// ONE governance role's OpenSSH private key (ed25519, unencrypted for the testnet
+        /// practice), e.g. `<role-dir>/gov-role.key`. Run once per role; combine the outputs with
+        /// `gov-combine-sigs`. A FILE, never an argv value.
+        #[arg(long, alias = "role-key")]
         key_file: PathBuf,
         /// Transition kind: `add`, `remove`, or `set`.
         #[arg(long)]
@@ -553,11 +555,19 @@ enum Command {
         /// For `add`: the new member's MRENCLAVE, hex. Omit (or all-zero) for `remove`/`set`.
         #[arg(long)]
         new_member_mrenclave: Option<String>,
-        /// TEST-ONLY override: the expected governance pub (hex) the key is self-checked against,
-        /// = the pub BAKED into the TARGET enclave measurement. Defaults to the production baked
-        /// pub. Set ONLY for a test measurement (M_test) founded with a throwaway gov key.
+        /// TEST-ONLY override of the governance ROLE keys (hex; repeat once per role) the key is
+        /// self-checked against, = the role keys BAKED into the TARGET enclave measurement.
+        /// Defaults to the authority baked into this binary. Set ONLY for a test measurement.
         #[arg(long)]
-        expect_gov_pub: Option<String>,
+        expect_gov_pub: Vec<String>,
+        /// TEST-ONLY, with `--expect-gov-pub`: the threshold of distinct roles (default: the
+        /// smallest strict majority of the roles given).
+        #[arg(long)]
+        expect_gov_threshold: Option<usize>,
+        /// Also write this role's signature to a file (`perp-gov-role-sig v1`), the input of
+        /// `gov-combine-sigs`. Nothing in it is secret.
+        #[arg(long)]
+        sig_out: Option<PathBuf>,
     },
 
     /// Sign a trusted-MRENCLAVE allowlist operation with the governance key, producing the
@@ -581,8 +591,9 @@ enum Command {
     /// GET /version; `--membership-epoch-digest` from GET /v1/admin/signerlist/epoch-digest. The
     /// host cannot change the anchor you sign: any other value is refused (-18).
     SignUnlPolicyDescriptor {
-        /// The governance OpenSSH private key (ed25519). A FILE, never an argv value.
-        #[arg(long)]
+        /// ONE governance role's OpenSSH private key (ed25519), e.g. `<role-dir>/gov-role.key`.
+        /// Run once per role; combine the outputs with `gov-combine-sigs`. A FILE, never argv.
+        #[arg(long, alias = "role-key")]
         key_file: PathBuf,
         /// The cluster escrow r-address.
         #[arg(long)]
@@ -608,9 +619,18 @@ enum Command {
         /// That enclave's signer-list epoch digest, 32-byte hex.
         #[arg(long)]
         membership_epoch_digest: String,
-        /// TEST-ONLY override of the expected governance pub (hex), for a test measurement.
+        /// TEST-ONLY override of the governance ROLE keys (hex; repeat once per role), for a test
+        /// measurement founded with throwaway keys. Defaults to the authority baked into this binary.
         #[arg(long)]
-        expect_gov_pub: Option<String>,
+        expect_gov_pub: Vec<String>,
+        /// TEST-ONLY, with `--expect-gov-pub`: the threshold of distinct roles (default: the
+        /// smallest strict majority of the roles given).
+        #[arg(long)]
+        expect_gov_threshold: Option<usize>,
+        /// Also write this role's signature to a file (`perp-gov-role-sig v1`), the input of
+        /// `gov-combine-sigs`. Nothing in it is secret.
+        #[arg(long)]
+        sig_out: Option<PathBuf>,
     },
 
     /// Inc 11 (owner, offline): sign the replicated log's GENESIS descriptor with the governance key.
@@ -618,8 +638,9 @@ enum Command {
     /// `log-genesis`. The signature binds the escrow, the enclave build (MRENCLAVE) and the roster
     /// generation (signer-list epoch digest): it seeds nothing else.
     SignLogGenesisDescriptor {
-        /// The governance OpenSSH private key (ed25519). A FILE, never an argv value.
-        #[arg(long)]
+        /// ONE governance role's OpenSSH private key (ed25519), e.g. `<role-dir>/gov-role.key`.
+        /// Run once per role; combine the outputs with `gov-combine-sigs`. A FILE, never argv.
+        #[arg(long, alias = "role-key")]
         key_file: PathBuf,
         /// The cluster escrow r-address.
         #[arg(long)]
@@ -644,9 +665,18 @@ enum Command {
         /// Their signer-list epoch digest (/v1/admin/signerlist/epoch-digest), 32-byte hex.
         #[arg(long)]
         membership_epoch_digest: String,
-        /// TEST-ONLY override of the expected governance pub (hex), for a test measurement.
+        /// TEST-ONLY override of the governance ROLE keys (hex; repeat once per role), for a test
+        /// measurement founded with throwaway keys. Defaults to the authority baked into this binary.
         #[arg(long)]
-        expect_gov_pub: Option<String>,
+        expect_gov_pub: Vec<String>,
+        /// TEST-ONLY, with `--expect-gov-pub`: the threshold of distinct roles (default: the
+        /// smallest strict majority of the roles given).
+        #[arg(long)]
+        expect_gov_threshold: Option<usize>,
+        /// Also write this role's signature to a file (`perp-gov-role-sig v1`), the input of
+        /// `gov-combine-sigs`. Nothing in it is secret.
+        #[arg(long)]
+        sig_out: Option<PathBuf>,
     },
 
     /// Inc 11 (each member's operator, on their own node): seed THIS node's replicated log from the
@@ -669,14 +699,44 @@ enum Command {
         /// The signer-list epoch digest the descriptor was signed for, 32-byte hex.
         #[arg(long)]
         expect_membership_epoch_digest: String,
-        /// TEST-ONLY override of the expected governance pub (hex), for a test measurement.
+        /// TEST-ONLY override of the governance ROLE keys (hex; repeat once per role), for a test
+        /// measurement founded with throwaway keys. Defaults to the authority baked into this binary.
         #[arg(long)]
-        expect_gov_pub: Option<String>,
+        expect_gov_pub: Vec<String>,
+        /// TEST-ONLY, with `--expect-gov-pub`: the threshold of distinct roles (default: the
+        /// smallest strict majority of the roles given).
+        #[arg(long)]
+        expect_gov_threshold: Option<usize>,
+    },
+
+    /// Assemble per-role governance signatures into ONE bundle for any governance descriptor
+    /// (membership, allowlist, UNL policy, log genesis). Each `--sig-file` is the `--sig-out` of
+    /// one role's sign command over the SAME descriptor. Refuses unless every file verifies, is by
+    /// a governance role key, and at least the threshold of DISTINCT roles signed (the same role
+    /// twice counts once). Prints `descriptor_sigs_hex`: the value the request carries.
+    GovCombineSigs {
+        /// A role signature file (repeat once per role).
+        #[arg(long = "sig-file", required = true)]
+        sig_files: Vec<PathBuf>,
+        /// The descriptor digest the signatures must be over (as printed by the sign command).
+        /// Optional cross-check; all files must agree with each other regardless.
+        #[arg(long)]
+        expect_digest: Option<String>,
+        /// TEST-ONLY override of the governance ROLE keys (hex; repeat once per role).
+        #[arg(long)]
+        expect_gov_pub: Vec<String>,
+        /// TEST-ONLY, with `--expect-gov-pub`: the threshold of distinct roles.
+        #[arg(long)]
+        expect_gov_threshold: Option<usize>,
+        /// Also write the bundle (hex, one line) to this file.
+        #[arg(long)]
+        out: Option<PathBuf>,
     },
 
     SignMrenclaveGovernDescriptor {
-        /// The governance OpenSSH private key (ed25519). A FILE, never an argv value.
-        #[arg(long)]
+        /// ONE governance role's OpenSSH private key (ed25519), e.g. `<role-dir>/gov-role.key`.
+        /// Run once per role; combine the outputs with `gov-combine-sigs`. A FILE, never argv.
+        #[arg(long, alias = "role-key")]
         key_file: PathBuf,
         /// `add` or `remove`.
         #[arg(long)]
@@ -699,9 +759,18 @@ enum Command {
         /// That enclave's signer-list epoch digest (/v1/admin/signerlist/epoch-digest), 32-byte hex.
         #[arg(long)]
         membership_epoch_digest: String,
-        /// TEST-ONLY override of the expected governance pub (hex), for a test measurement.
+        /// TEST-ONLY override of the governance ROLE keys (hex; repeat once per role), for a test
+        /// measurement founded with throwaway keys. Defaults to the authority baked into this binary.
         #[arg(long)]
-        expect_gov_pub: Option<String>,
+        expect_gov_pub: Vec<String>,
+        /// TEST-ONLY, with `--expect-gov-pub`: the threshold of distinct roles (default: the
+        /// smallest strict majority of the roles given).
+        #[arg(long)]
+        expect_gov_threshold: Option<usize>,
+        /// Also write this role's signature to a file (`perp-gov-role-sig v1`), the input of
+        /// `gov-combine-sigs`. Nothing in it is secret.
+        #[arg(long)]
+        sig_out: Option<PathBuf>,
     },
 
     /// Phase 2.1c-E — node-local deploy. Each operator runs this on
@@ -1004,17 +1073,17 @@ struct RunArgs {
     signers_config: Option<PathBuf>,
 
     /// Operator roster file (`cluster_roster.vN.toml`) — authority model B. It is the SOURCE of
-    /// the allowlist for EVERY admin listener: who may request which admin op. Its SSHSIG is
-    /// verified against the governance key COMPILED INTO this binary (`BAKED_GOV_PUB`), never a
-    /// file. If unset, or the roster does not verify/load, every admin surface comes up
+    /// the allowlist for EVERY admin listener: who may request which admin op. Its signature file
+    /// `<roster>.sig` holds one SSHSIG per governance role (concatenated); at least the threshold
+    /// of DISTINCT role keys COMPILED INTO this binary (`gov_authority`) must have signed. If unset, or the roster does not verify/load, every admin surface comes up
     /// FAIL-CLOSED (serves nothing) — never open. Replaces the old `signers_config.signers[]`
     /// allowlist source.
     #[arg(long)]
     operator_roster: Option<PathBuf>,
 
     /// DEPRECATED, not a trust root. Accepted so existing start scripts keep working: if given,
-    /// the file must encode exactly the compiled-in governance key, or the roster load REFUSES.
-    /// The detached signature is expected beside the roster as `<roster>.sig`.
+    /// the file must encode one of the compiled-in governance role keys, or the roster load
+    /// REFUSES. The detached signature bundle is expected beside the roster as `<roster>.sig`.
     #[arg(long)]
     operator_pub: Option<PathBuf>,
 
@@ -1294,6 +1363,61 @@ fn replicate_into_enclave(perp: &PerpClient, event: &p2p::StateEvent) {
 // ── Main ────────────────────────────────────────────────────────
 
 /// A 32-byte hex CLI argument (an optional 0x prefix).
+/// The governance authority a gov CLI command checks against: the one baked into this binary,
+/// or — TEST-ONLY, for a test measurement — the role keys given with `--expect-gov-pub` (repeat
+/// per role) and `--expect-gov-threshold` (default: the smallest strict majority).
+fn gov_authority_arg(
+    pubs: &[String],
+    threshold: Option<usize>,
+) -> Result<gov_authority::GovAuthority> {
+    if pubs.is_empty() {
+        anyhow::ensure!(
+            threshold.is_none(),
+            "--expect-gov-threshold needs --expect-gov-pub (the baked authority has its own)"
+        );
+        return Ok(gov_authority::GovAuthority::baked());
+    }
+    let roles = pubs
+        .iter()
+        .map(|h| hex32_arg("--expect-gov-pub", h))
+        .collect::<Result<Vec<_>>>()?;
+    let k = threshold.unwrap_or_else(|| gov_authority::GovAuthority::majority(roles.len()));
+    gov_authority::GovAuthority::new(roles, k)
+}
+
+/// After a role signed: say WHICH role it was, and optionally write the role signature file that
+/// `gov-combine-sigs` reads.
+fn report_role_sig(
+    key_pem: &str,
+    authority: &gov_authority::GovAuthority,
+    digest: [u8; 32],
+    sig: [u8; 64],
+    sig_out: Option<&std::path::Path>,
+) -> Result<()> {
+    let role_pub = sign_descriptor::role_pub_of_key(key_pem)?;
+    let role = authority
+        .role_of(&role_pub)
+        .context("the signing key is not a governance role")?;
+    println!(
+        "signed as role:      {} of {} (threshold {}), key {}",
+        role + 1,
+        authority.roles().len(),
+        authority.threshold(),
+        hex::encode(role_pub)
+    );
+    if let Some(path) = sig_out {
+        let rs = gov_authority::RoleSig {
+            role_pub,
+            digest,
+            sig,
+        };
+        std::fs::write(path, rs.render())
+            .with_context(|| format!("cannot write {}", path.display()))?;
+        println!("role signature file: {}", path.display());
+    }
+    Ok(())
+}
+
 fn hex32_arg(name: &str, h: &str) -> Result<[u8; 32]> {
     let b =
         hex::decode(h.trim_start_matches("0x")).with_context(|| format!("{name} must be hex"))?;
@@ -1560,6 +1684,8 @@ async fn main() -> Result<()> {
             quorum,
             new_member_mrenclave,
             expect_gov_pub,
+            expect_gov_threshold,
+            sig_out,
         }) => {
             let op_code = match op.to_ascii_lowercase().as_str() {
                 "add" => membership_coordinator::MEMBERSHIP_DESC_OP_ADD,
@@ -1600,17 +1726,7 @@ async fn main() -> Result<()> {
             }
             let key_pem = std::fs::read_to_string(&key_file)
                 .with_context(|| format!("cannot read governance key {}", key_file.display()))?;
-            let expect_pub: [u8; 32] = match expect_gov_pub.as_ref() {
-                None => sign_descriptor::BAKED_GOV_PUB,
-                Some(h) => {
-                    let b = hex::decode(h.trim_start_matches("0x"))
-                        .context("--expect-gov-pub must be hex")?;
-                    anyhow::ensure!(b.len() == 32, "--expect-gov-pub must be 32 bytes");
-                    let mut a = [0u8; 32];
-                    a.copy_from_slice(&b);
-                    a
-                }
-            };
+            let authority = gov_authority_arg(&expect_gov_pub, expect_gov_threshold)?;
             let (digest, sig) = sign_descriptor::sign_descriptor(
                 &key_pem,
                 op_code,
@@ -1620,16 +1736,15 @@ async fn main() -> Result<()> {
                 &entries,
                 quorum,
                 &member,
-                &expect_pub,
+                &authority,
             )?;
             println!("descriptor_digest: {}", hex::encode(digest));
             println!("descriptor_sigs:   {}", hex::encode(sig));
+            report_role_sig(&key_pem, &authority, digest, sig, sig_out.as_deref())?;
             println!();
             println!("Paste `descriptor_sigs` (and op / new_member_mrenclave) into the");
-            println!(
-                "/admin/membership-change request. For an M-of-N (S2) descriptor, concatenate"
-            );
-            println!("each operator's 64-byte signature in descriptor_sigs.");
+            println!("/admin/membership-change request — once `gov-combine-sigs` has assembled the");
+            println!("threshold of distinct role signatures into one bundle.");
             return Ok(());
         }
         Some(Command::SignUnlPolicyDescriptor {
@@ -1643,6 +1758,8 @@ async fn main() -> Result<()> {
             governing_mrenclave,
             membership_epoch_digest,
             expect_gov_pub,
+            expect_gov_threshold,
+            sig_out,
         }) => {
             let hex32 = |name: &str, h: &str| -> Result<[u8; 32]> {
                 let b = hex::decode(h.trim_start_matches("0x"))
@@ -1672,10 +1789,7 @@ async fn main() -> Result<()> {
                     &membership_epoch_digest,
                 )?,
             };
-            let expect_pub = match expect_gov_pub.as_ref() {
-                None => sign_descriptor::BAKED_GOV_PUB,
-                Some(h) => hex32("--expect-gov-pub", h)?,
-            };
+            let authority = gov_authority_arg(&expect_gov_pub, expect_gov_threshold)?;
             let key_pem = std::fs::read_to_string(&key_file)
                 .with_context(|| format!("cannot read governance key {}", key_file.display()))?;
             let (digest, sig) = sign_descriptor::sign_unl_policy_descriptor(
@@ -1683,7 +1797,7 @@ async fn main() -> Result<()> {
                 &escrow_id,
                 &policy,
                 &gen,
-                &expect_pub,
+                &authority,
             )?;
             println!("escrow:                  {escrow}");
             println!("proposed unl epoch:      {proposed_epoch}");
@@ -1703,6 +1817,7 @@ async fn main() -> Result<()> {
             );
             println!("descriptor_digest:   {}", hex::encode(digest));
             println!("descriptor_sigs_hex: {}", hex::encode(sig));
+            report_role_sig(&key_pem, &authority, digest, sig, sig_out.as_deref())?;
             return Ok(());
         }
         Some(Command::SignLogGenesisDescriptor {
@@ -1716,6 +1831,8 @@ async fn main() -> Result<()> {
             governing_mrenclave,
             membership_epoch_digest,
             expect_gov_pub,
+            expect_gov_threshold,
+            sig_out,
         }) => {
             let gen = mrenclave_governance::GovContext {
                 governing_mrenclave: hex32_arg("--governing-mrenclave", &governing_mrenclave)?,
@@ -1724,10 +1841,7 @@ async fn main() -> Result<()> {
                     &membership_epoch_digest,
                 )?,
             };
-            let expect_pub = match expect_gov_pub.as_ref() {
-                None => sign_descriptor::BAKED_GOV_PUB,
-                Some(h) => hex32_arg("--expect-gov-pub", h)?,
-            };
+            let authority = gov_authority_arg(&expect_gov_pub, expect_gov_threshold)?;
             let g = log_genesis::Genesis {
                 escrow: xrpl_signer::decode_xrpl_address(&escrow)
                     .context("--escrow must be a valid XRPL r-address")?,
@@ -1740,7 +1854,7 @@ async fn main() -> Result<()> {
             let key_pem = std::fs::read_to_string(&key_file)
                 .with_context(|| format!("cannot read governance key {}", key_file.display()))?;
             let (digest, sig) =
-                sign_descriptor::sign_log_genesis_descriptor(&key_pem, &g, &gen, &expect_pub)?;
+                sign_descriptor::sign_log_genesis_descriptor(&key_pem, &g, &gen, &authority)?;
             println!("escrow:                  {escrow}");
             println!("pinned ledger:           {pinned_ledger_seq}");
             println!("spv quorum:              {quorum_num}/{quorum_den}");
@@ -1756,6 +1870,7 @@ async fn main() -> Result<()> {
             println!("descriptor_digest:   {}", hex::encode(digest));
             println!("descriptor_hex:      {}", hex::encode(g.wire()));
             println!("descriptor_sigs_hex: {}", hex::encode(sig));
+            report_role_sig(&key_pem, &authority, digest, sig, sig_out.as_deref())?;
             return Ok(());
         }
         Some(Command::LogGenesis {
@@ -1765,6 +1880,7 @@ async fn main() -> Result<()> {
             expect_mrenclave,
             expect_membership_epoch_digest,
             expect_gov_pub,
+            expect_gov_threshold,
         }) => {
             let gen = mrenclave_governance::GovContext {
                 governing_mrenclave: hex32_arg("--expect-mrenclave", &expect_mrenclave)?,
@@ -1773,22 +1889,61 @@ async fn main() -> Result<()> {
                     &expect_membership_epoch_digest,
                 )?,
             };
-            let expect_pub = match expect_gov_pub.as_ref() {
-                None => sign_descriptor::BAKED_GOV_PUB,
-                Some(h) => hex32_arg("--expect-gov-pub", h)?,
-            };
+            let authority = gov_authority_arg(&expect_gov_pub, expect_gov_threshold)?;
             let desc = hex::decode(descriptor.trim_start_matches("0x"))
                 .context("--descriptor must be hex")?;
             let sigs =
                 hex::decode(gov_sigs.trim_start_matches("0x")).context("--gov-sigs must be hex")?;
+            // `authority` is the role set the descriptor must satisfy (>= threshold distinct roles).
             let client = log_client::LogClient::new(&enclave_url)?;
-            let r = log_genesis::seed(&client, &desc, &sigs, &gen, &expect_pub).await?;
+            let r = log_genesis::seed(&client, &desc, &sigs, &gen, &authority).await?;
             println!("log genesis: seeded (seq 0)");
             println!("chain_hash: {}", hex::encode(r.chain_hash));
             println!("view:       {}", hex::encode(r.view));
             println!(
                 "every member must print the same two lines; the running node rejoins once a quorum is seeded"
             );
+            return Ok(());
+        }
+        Some(Command::GovCombineSigs {
+            sig_files,
+            expect_digest,
+            expect_gov_pub,
+            expect_gov_threshold,
+            out,
+        }) => {
+            let authority = gov_authority_arg(&expect_gov_pub, expect_gov_threshold)?;
+            let expect = expect_digest
+                .as_deref()
+                .map(|h| hex32_arg("--expect-digest", h))
+                .transpose()?;
+            let mut parts = Vec::with_capacity(sig_files.len());
+            for f in &sig_files {
+                let text = std::fs::read_to_string(f)
+                    .with_context(|| format!("cannot read {}", f.display()))?;
+                parts.push(
+                    gov_authority::RoleSig::parse(&text)
+                        .with_context(|| format!("{}", f.display()))?,
+                );
+            }
+            let (digest, bundle, roles) =
+                gov_authority::combine(&authority, expect.as_ref(), &parts)?;
+            println!("descriptor_digest:   {}", hex::encode(digest));
+            println!(
+                "roles:               {} of {} (threshold {})",
+                roles
+                    .iter()
+                    .map(|r| (r + 1).to_string())
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                authority.roles().len(),
+                authority.threshold()
+            );
+            println!("descriptor_sigs_hex: {}", hex::encode(&bundle));
+            if let Some(o) = out {
+                std::fs::write(&o, format!("{}\n", hex::encode(&bundle)))
+                    .with_context(|| format!("cannot write {}", o.display()))?;
+            }
             return Ok(());
         }
         Some(Command::SignMrenclaveGovernDescriptor {
@@ -1801,6 +1956,8 @@ async fn main() -> Result<()> {
             governing_mrenclave,
             membership_epoch_digest,
             expect_gov_pub,
+            expect_gov_threshold,
+            sig_out,
         }) => {
             let op_code = match op.to_ascii_lowercase().as_str() {
                 "add" => mrenclave_governance::OP_ADD,
@@ -1826,10 +1983,7 @@ async fn main() -> Result<()> {
             };
             let escrow_id = xrpl_signer::decode_xrpl_address(&escrow)
                 .context("--escrow must be a valid XRPL r-address")?;
-            let expect_pub = match expect_gov_pub.as_ref() {
-                None => sign_descriptor::BAKED_GOV_PUB,
-                Some(h) => hex32("--expect-gov-pub", h)?,
-            };
+            let authority = gov_authority_arg(&expect_gov_pub, expect_gov_threshold)?;
             let key_pem = std::fs::read_to_string(&key_file)
                 .with_context(|| format!("cannot read governance key {}", key_file.display()))?;
             let gov_op = mrenclave_governance::GovernanceOp {
@@ -1843,7 +1997,7 @@ async fn main() -> Result<()> {
                 &key_pem,
                 &gov_op,
                 &gen,
-                &expect_pub,
+                &authority,
             )?;
             // What is being authorized, printed in full before the signature is used: the owner
             // reads these, never a bare digest.
@@ -1862,11 +2016,10 @@ async fn main() -> Result<()> {
             );
             println!("descriptor_digest:   {}", hex::encode(digest));
             println!("descriptor_sigs_hex: {}", hex::encode(sig));
+            report_role_sig(&key_pem, &authority, digest, sig, sig_out.as_deref())?;
             println!();
-            println!("Pass descriptor_sigs_hex in the /admin/mrenclave-govern request (with op +");
-            println!(
-                "mrenclave). For an M-of-N governance set, concatenate each 64-byte signature."
-            );
+            println!("Pass the bundle from `gov-combine-sigs` (the threshold of distinct role");
+            println!("signatures) as descriptor_sigs_hex in the /admin/mrenclave-govern request.");
             return Ok(());
         }
         Some(Command::SignerlistBootstrapRotate {

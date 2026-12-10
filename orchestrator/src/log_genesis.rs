@@ -89,22 +89,6 @@ impl Genesis {
     }
 }
 
-/// True when one of the 64-byte signatures in `sigs` is `gov_pub`'s over `digest` (raw ed25519, as the
-/// enclave checks). Only an early, readable refusal: the enclave verifies again.
-pub fn signed_by(digest: &[u8; 32], sigs: &[u8], gov_pub: &[u8; 32]) -> bool {
-    use ed25519_dalek::{Signature, Verifier, VerifyingKey};
-    if sigs.is_empty() || sigs.len() % 64 != 0 {
-        return false;
-    }
-    let Ok(vk) = VerifyingKey::from_bytes(gov_pub) else {
-        return false;
-    };
-    sigs.chunks_exact(64).any(|s| {
-        let sig = Signature::from_bytes(s.try_into().expect("64 bytes"));
-        vk.verify(digest, &sig).is_ok()
-    })
-}
-
 /// The node, as `log-genesis` sees it.
 #[async_trait]
 pub trait GenesisNode: Send + Sync {
@@ -146,23 +130,25 @@ pub struct Seeded {
 
 /// Seed this node. Preconditions (each a refusal with its reason, before the enclave is asked): not in log
 /// mode and not fenced; the enclave runs the MRENCLAVE and roster generation the descriptor was signed for;
-/// the signatures verify under `gov_pub`; the attested clock is set. Postcondition: in log mode at seq 0,
+/// at least the authority's threshold of DISTINCT governance roles signed it (an early, readable
+/// refusal — the enclave verifies again); the attested clock is set. Postcondition: in log mode at seq 0,
 /// not fenced. The chain hash and the view are returned so the operators can compare them across members.
 pub async fn seed(
     node: &dyn GenesisNode,
     descriptor: &[u8],
     gov_sigs: &[u8],
     expect: &GovContext,
-    gov_pub: &[u8; 32],
+    authority: &crate::gov_authority::GovAuthority,
 ) -> Result<Seeded> {
     let g = Genesis::decode(descriptor)?;
     g.check_shape()?;
-    ensure!(
-        signed_by(&g.digest(expect), gov_sigs, gov_pub),
-        "the signatures are not the governance key's over this descriptor for MRENCLAVE {} and epoch digest {}",
-        hex::encode(expect.governing_mrenclave),
-        hex::encode(expect.membership_epoch_digest)
-    );
+    authority.verify(&g.digest(expect), gov_sigs).with_context(|| {
+        format!(
+            "the signatures do not authorize this descriptor for MRENCLAVE {} and epoch digest {}",
+            hex::encode(expect.governing_mrenclave),
+            hex::encode(expect.membership_epoch_digest)
+        )
+    })?;
     let h = node.head().await.context("reading the log head")?;
     ensure!(!h.fenced, "the enclave is fenced; genesis refused");
     ensure!(
@@ -342,6 +328,39 @@ mod tests {
         }
     }
 
+    fn one(p: [u8; 32]) -> crate::gov_authority::GovAuthority {
+        crate::gov_authority::GovAuthority::new(vec![p], 1).unwrap()
+    }
+
+    /// 2-of-3 roles: the genesis seeds only with two distinct roles' signatures.
+    #[tokio::test]
+    async fn genesis_needs_two_distinct_roles_of_three() {
+        let ks: Vec<SigningKey> = (1..=3u8).map(|i| SigningKey::from_bytes(&[i; 32])).collect();
+        let auth = crate::gov_authority::GovAuthority::new(
+            ks.iter().map(|k| k.verifying_key().to_bytes()).collect(),
+            2,
+        )
+        .unwrap();
+        let dg = g().digest(&gen());
+        let s = |i: usize| ks[i].sign(&dg).to_bytes().to_vec();
+        let foreign = SigningKey::from_bytes(&[9; 32]).sign(&dg).to_bytes().to_vec();
+        let d = g().wire().to_vec();
+        for (what, sigs) in [
+            ("one role", s(0)),
+            ("the same role twice", [s(1), s(1)].concat()),
+            ("one role + a foreign key", [s(2), foreign.clone()].concat()),
+        ] {
+            let n = node();
+            assert!(seed(&n, &d, &sigs, &gen(), &auth).await.is_err(), "{what}");
+            assert_eq!(*n.seeded.lock().unwrap(), 0, "{what}: the enclave was asked");
+        }
+        let n = node();
+        seed(&n, &d, &[s(0), s(2)].concat(), &gen(), &auth)
+            .await
+            .expect("two distinct roles seed");
+        assert_eq!(*n.seeded.lock().unwrap(), 1);
+    }
+
     fn signed() -> (Vec<u8>, Vec<u8>, [u8; 32]) {
         let sk = SigningKey::from_bytes(&[5; 32]);
         let sig = sk.sign(&g().digest(&gen())).to_bytes().to_vec();
@@ -352,7 +371,7 @@ mod tests {
     async fn seeds_and_confirms_a_fresh_log() {
         let (d, s, p) = signed();
         let n = node();
-        let r = seed(&n, &d, &s, &gen(), &p).await.unwrap();
+        let r = seed(&n, &d, &s, &gen(), &one(p)).await.unwrap();
         assert_eq!(
             r,
             Seeded {
@@ -410,7 +429,7 @@ mod tests {
         for (what, f, sigs, pk) in cases {
             let mut n = node();
             f(&mut n);
-            assert!(seed(&n, &d, &sigs, &gen(), &pk).await.is_err(), "{what}");
+            assert!(seed(&n, &d, &sigs, &gen(), &one(pk)).await.is_err(), "{what}");
             assert_eq!(
                 *n.seeded.lock().unwrap(),
                 0,
@@ -420,12 +439,12 @@ mod tests {
         // an OK the head does not reflect is not a genesis
         let mut n = node();
         n.silent = true;
-        let e = seed(&n, &d, &s, &gen(), &p).await.unwrap_err();
+        let e = seed(&n, &d, &s, &gen(), &one(p)).await.unwrap_err();
         assert!(format!("{e:#}").contains("not a fresh log"), "{e:#}");
         // the enclave's own refusal is surfaced, never confirmed
         let mut n = node();
         n.refuse = Some(-165);
-        let e = seed(&n, &d, &s, &gen(), &p).await.unwrap_err();
+        let e = seed(&n, &d, &s, &gen(), &one(p)).await.unwrap_err();
         assert!(format!("{e:#}").contains("-165"), "{e:#}");
     }
 }
