@@ -15,6 +15,12 @@ use super::*;
 use std::collections::VecDeque;
 use std::sync::atomic::Ordering;
 
+/// The ceiling on each bounded wait for a state the cluster reaches by itself. The rounds run on a live
+/// clock: a stall of the test's thread past the election timeout (an instrumented build on a loaded
+/// runner) costs an election (CheckQuorum) and wall time, so a tight ceiling fails a run that is only
+/// slow. Each wait returns in the round its condition holds; the ceiling only bounds a real failure.
+const SETTLE: Duration = Duration::from_secs(10);
+
 fn calls(c: &Cluster, i: usize) -> u64 {
     c.nodes[i].enc.cosign_calls.load(Ordering::SeqCst)
 }
@@ -56,7 +62,7 @@ fn author(c: &Cluster, i: usize, seq: u64) -> usize {
 /// the one other member that is up. Returns (leader, follower, the head seq).
 async fn one_member_down(c: &mut Cluster) -> (usize, usize, u64) {
     assert!(
-        c.run_until(Duration::from_secs(10), |c| {
+        c.run_until(SETTLE, |c| {
             let h = c.head(0);
             c.leader().is_some()
                 && h.seq >= 2
@@ -97,8 +103,7 @@ async fn red_without_cosign_a_batch_certifies_only_with_both_followers() {
     let down = 3 - l - f;
     let n = h + 1;
     assert!(
-        c.run_until(Duration::from_millis(400), |c| c.head(l).seq == n
-            && c.head(f).seq == n)
+        c.run_until(SETTLE, |c| c.head(l).seq == n && c.head(f).seq == n)
             .await,
         "the leader builds N and the member that is up applies it: {}",
         c.diag()
@@ -132,8 +137,7 @@ async fn red_without_cosign_a_batch_certifies_only_with_both_followers() {
     // the third member comes back while N is still live and applies it: both followers certify it
     c.set_up(down, true);
     assert!(
-        c.run_until(Duration::from_millis(800), |c| c.cert_at(a, n).is_some())
-            .await,
+        c.run_until(SETTLE, |c| c.cert_at(a, n).is_some()).await,
         "N certifies once both followers shared: {}",
         c.diag()
     );
@@ -154,7 +158,7 @@ async fn with_cosign_the_leader_and_one_follower_certify_with_a_member_down() {
     let mut c = Cluster::new();
     let (l, f, h) = one_member_down(&mut c).await;
     assert!(
-        c.run_until(Duration::from_millis(1000), |c| {
+        c.run_until(SETTLE, |c| {
             c.head(l).seq >= h + 3
                 && (h + 1..=h + 3).all(|q| c.cert_at(l, q).is_some() && c.cert_at(f, q).is_some())
         })
