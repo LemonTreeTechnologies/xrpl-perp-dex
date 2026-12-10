@@ -4166,6 +4166,7 @@ mod tests {
             proposal_drops: None,
             quiesce: Default::default(),
             allowlist: None,
+            trust: None,
         };
         let run = run_follower(
             f,
