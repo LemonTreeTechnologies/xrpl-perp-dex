@@ -46,6 +46,16 @@ pub enum RosterError {
     SignatureUnverified(String),
     /// The signature was checked and did NOT verify.
     SignatureInvalid(String),
+    /// A validly signed roster OLDER than the highest version this node has ever accepted for
+    /// this cluster (the persisted high-water). Equal is allowed — that is a plain restart.
+    BelowHighWater { high_water: u64, offered: u64 },
+    /// The persisted high-water could not be read, parsed or written. Fail closed: a floor we
+    /// cannot read is never treated as "no floor".
+    HighWater(String),
+    /// The roster sets an `op_thresholds` value this build cannot enforce. A request carries ONE
+    /// operator signature, so only threshold 1 is meaningful; anything else would promise a
+    /// co-signing quorum that no code checks.
+    UnsupportedThreshold { op: String, threshold: u32 },
 }
 
 impl std::fmt::Display for RosterError {
@@ -58,6 +68,9 @@ impl std::fmt::Display for RosterError {
             RosterError::Rollback { in_force, offered } => write!(f, "roster rollback refused: version {offered} is not newer than the {in_force} in force"),
             RosterError::SignatureUnverified(w) => write!(f, "roster signature NOT verified ({w}) — refusing to trust it"),
             RosterError::SignatureInvalid(w) => write!(f, "roster signature did not verify: {w}"),
+            RosterError::BelowHighWater { high_water, offered } => write!(f, "roster version {offered} is older than the highest version this node has accepted ({high_water}) — refused"),
+            RosterError::HighWater(w) => write!(f, "roster version high-water unusable: {w} (fail closed)"),
+            RosterError::UnsupportedThreshold { op, threshold } => write!(f, "roster sets op_thresholds.{op} = {threshold}, but only 1 is supported: an admin request carries a single operator signature, so a multi-operator threshold cannot be enforced"),
         }
     }
 }
@@ -81,17 +94,23 @@ pub struct OperatorEntry {
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 pub struct Roster {
     /// Monotonic. A node refuses to load a roster whose version is not strictly greater than the
-    /// one already in force — anti-rollback, mirroring the enclave's epoch check.
+    /// one already in force — anti-rollback, mirroring the enclave's epoch check. Across
+    /// restarts the floor is the persisted high-water (`HighWater`): a roster older than the
+    /// highest version ever accepted for this cluster is refused; the same version is accepted
+    /// (a restart with an unchanged roster).
     pub version: u64,
     /// The escrow r-address this roster authorizes. A roster for one cluster must not authorize
     /// another; checked against the node's running escrow.
     pub cluster_escrow: String,
     pub operators: Vec<OperatorEntry>,
-    /// Per-op threshold: how many DISTINCT operators must co-sign that op. Carried in the file so
-    /// the quorum layer can enforce it; the single-membership check does not read it. Absent ⇒
-    /// the op is treated as threshold 1 by any future quorum enforcement. Owner's decision (b)
-    /// sets whether the request layer enforces it; the file carries it either way so that lands
-    /// without a reshape.
+    /// Per-op threshold: how many DISTINCT operators must co-sign that op. Absent ⇒ 1.
+    ///
+    /// NOT ENFORCEABLE YET, so REFUSED above 1: an admin request carries exactly one operator
+    /// signature (`X-XRPL-Address` + `X-XRPL-Signature`, checked by
+    /// `auth::verify_operator_request`), and there is no request format that carries several. A
+    /// roster setting any value other than 1 is refused at load (`UnsupportedThreshold`), so the
+    /// field never silently promises a quorum that nothing checks. The field stays in the format
+    /// so a multi-signature request layer can land later without a reshape.
     #[serde(default)]
     pub op_thresholds: std::collections::BTreeMap<String, u32>,
 }
@@ -138,6 +157,14 @@ impl Roster {
             return Err(RosterError::WrongCluster {
                 file: self.cluster_escrow.clone(),
                 running: running_escrow.to_string(),
+            });
+        }
+        // op_thresholds: only 1 is enforceable (one signature per request). Refuse anything else
+        // rather than carry a quorum promise the request layer does not keep.
+        if let Some((op, &threshold)) = self.op_thresholds.iter().find(|(_, &t)| t != 1) {
+            return Err(RosterError::UnsupportedThreshold {
+                op: op.clone(),
+                threshold,
             });
         }
         if let Some(in_force) = version_in_force {
@@ -503,6 +530,152 @@ fn load_bytes_with_pubkey(
         .map_err(|e| RosterError::Malformed(format!("roster is not UTF-8: {e}")))?;
     let roster = Roster::parse(text)?;
     roster.check_invariants(running_escrow, version_in_force)?;
+    Ok(roster)
+}
+
+/// The persisted roster-version high-water: per cluster escrow, the highest roster version this
+/// node has ever accepted. It survives restarts, so a validly signed but OLDER roster put back in
+/// place of the current one is refused on the next start, not silently accepted.
+///
+/// On disk: a small JSON object `{"floors": {"<cluster_escrow>": <version>, ...}}`, written
+/// durably (temp sibling, fsync, rename, fsync the directory). Keyed by escrow so a re-genesis
+/// onto a new escrow (whose rosters restart at a low version) is not blocked by the old
+/// cluster's floor, while the old floor is kept.
+///
+/// Missing file ⇒ no floor yet (first load). Present but unreadable, oversized or unparseable ⇒
+/// `RosterError::HighWater`: fail closed, never "reset to no floor".
+pub struct HighWater {
+    path: std::path::PathBuf,
+}
+
+#[derive(Debug, Default, serde::Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HighWaterFile {
+    floors: std::collections::BTreeMap<String, u64>,
+}
+
+/// A high-water file is a handful of entries; anything larger is not ours.
+const HIGH_WATER_MAX_BYTES: u64 = 64 * 1024;
+
+impl HighWater {
+    pub fn new(path: impl Into<std::path::PathBuf>) -> Self {
+        Self { path: path.into() }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn read_file(&self) -> Result<Option<HighWaterFile>, RosterError> {
+        use std::io::Read;
+        let f = match std::fs::File::open(&self.path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => {
+                return Err(RosterError::HighWater(format!(
+                    "{} unreadable: {e}",
+                    self.path.display()
+                )))
+            }
+        };
+        // Bounded read: take one byte past the cap so an oversized file is detected, not
+        // truncated into something that parses.
+        let mut bytes = Vec::new();
+        f.take(HIGH_WATER_MAX_BYTES.saturating_add(1))
+            .read_to_end(&mut bytes)
+            .map_err(|e| {
+                RosterError::HighWater(format!("{} unreadable: {e}", self.path.display()))
+            })?;
+        let len_ok = u64::try_from(bytes.len()).is_ok_and(|n| n <= HIGH_WATER_MAX_BYTES);
+        if !len_ok {
+            return Err(RosterError::HighWater(format!(
+                "{} exceeds {HIGH_WATER_MAX_BYTES} bytes",
+                self.path.display()
+            )));
+        }
+        let file: HighWaterFile = serde_json::from_slice(&bytes).map_err(|e| {
+            RosterError::HighWater(format!("{} is corrupt: {e}", self.path.display()))
+        })?;
+        Ok(Some(file))
+    }
+
+    /// The floor for this cluster: `None` when nothing was ever accepted for it.
+    pub fn floor(&self, cluster_escrow: &str) -> Result<Option<u64>, RosterError> {
+        Ok(self
+            .read_file()?
+            .and_then(|f| f.floors.get(cluster_escrow).copied()))
+    }
+
+    /// Raise this cluster's floor to `version`. Never lowers it; a no-op (no write at all) when
+    /// the floor is already `version` or higher, so an unchanged restart needs no writable disk.
+    pub fn raise(&self, cluster_escrow: &str, version: u64) -> Result<(), RosterError> {
+        let mut file = self.read_file()?.unwrap_or_default();
+        if file
+            .floors
+            .get(cluster_escrow)
+            .is_some_and(|&cur| cur >= version)
+        {
+            return Ok(());
+        }
+        file.floors.insert(cluster_escrow.to_string(), version);
+        let bytes = serde_json::to_vec(&file)
+            .map_err(|e| RosterError::HighWater(format!("cannot encode: {e}")))?;
+        self.write_durable(&bytes)
+    }
+
+    fn write_durable(&self, bytes: &[u8]) -> Result<(), RosterError> {
+        let err = |what: &str, p: &Path, e: std::io::Error| {
+            RosterError::HighWater(format!("{what} {}: {e}", p.display()))
+        };
+        let tmp = self.path.with_extension("tmp");
+        {
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&tmp)
+                .map_err(|e| err("cannot create", &tmp, e))?;
+            f.write_all(bytes)
+                .map_err(|e| err("cannot write", &tmp, e))?;
+            f.sync_all().map_err(|e| err("cannot sync", &tmp, e))?;
+        }
+        std::fs::rename(&tmp, &self.path).map_err(|e| err("cannot rename into", &self.path, e))?;
+        let dir = match self.path.parent() {
+            Some(d) if !d.as_os_str().is_empty() => d,
+            _ => Path::new("."),
+        };
+        std::fs::File::open(dir)
+            .and_then(|d| d.sync_all())
+            .map_err(|e| err("cannot sync directory", dir, e))?;
+        Ok(())
+    }
+}
+
+/// Load a roster under the persisted high-water. Every roster load — the start-up load and any
+/// future reload — goes through here, so they share one floor.
+///
+///   1. Read the floor FIRST. A corrupt/unreadable high-water fails closed before the roster
+///      is even read.
+///   2. `loader` does the full signed load (signature, parse, invariants).
+///   3. A roster older than the floor is refused (`BelowHighWater`); the same version passes.
+///   4. The floor is raised to the accepted version, durably. If that write fails the roster is
+///      NOT returned: an accepted-but-unrecorded version would let the next restart go back.
+pub fn load_with_high_water(
+    high_water: &HighWater,
+    running_escrow: &str,
+    loader: impl FnOnce() -> Result<Roster, RosterError>,
+) -> Result<Roster, RosterError> {
+    let floor = high_water.floor(running_escrow)?;
+    let roster = loader()?;
+    if let Some(hw) = floor {
+        if roster.version < hw {
+            return Err(RosterError::BelowHighWater {
+                high_water: hw,
+                offered: roster.version,
+            });
+        }
+    }
+    high_water.raise(running_escrow, roster.version)?;
     Ok(roster)
 }
 
@@ -897,6 +1070,248 @@ ops = ["membership-change"]
             load(&rp4, &sig, &apx, ESCROW, None).is_err(),
             "an empty baked key must be refused"
         );
+    }
+
+    // ---- version high-water across restarts -----------------------------------------------------
+
+    fn hw_in(dir: &tempfile::TempDir) -> HighWater {
+        HighWater::new(dir.path().join("roster_version_high_water.json"))
+    }
+
+    /// A "restart": a fresh `HighWater` over the same file, loading roster version `v`.
+    fn restart_with(dir: &tempfile::TempDir, v: u64) -> Result<Roster, RosterError> {
+        load_with_high_water(&hw_in(dir), ESCROW, || Ok(parse_ok(v)))
+    }
+
+    #[test]
+    fn high_water_missing_file_is_a_first_load_and_records_the_version() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(hw_in(&dir).floor(ESCROW), Ok(None));
+        restart_with(&dir, 7).expect("first load with no high-water must pass");
+        assert_eq!(hw_in(&dir).floor(ESCROW), Ok(Some(7)));
+    }
+
+    #[test]
+    fn high_water_restart_with_an_older_roster_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        restart_with(&dir, 7).unwrap();
+        assert_eq!(
+            restart_with(&dir, 5).unwrap_err(),
+            RosterError::BelowHighWater {
+                high_water: 7,
+                offered: 5
+            }
+        );
+        // the refusal does not lower the floor
+        assert_eq!(hw_in(&dir).floor(ESCROW), Ok(Some(7)));
+    }
+
+    #[test]
+    fn high_water_restart_with_the_same_version_is_accepted() {
+        let dir = tempfile::tempdir().unwrap();
+        restart_with(&dir, 7).unwrap();
+        let r = restart_with(&dir, 7).expect("a restart with the same roster must load");
+        assert_eq!(r.version, 7);
+        assert_eq!(hw_in(&dir).floor(ESCROW), Ok(Some(7)));
+    }
+
+    #[test]
+    fn high_water_newer_roster_is_accepted_and_the_floor_rises() {
+        let dir = tempfile::tempdir().unwrap();
+        restart_with(&dir, 7).unwrap();
+        restart_with(&dir, 9).expect("a newer roster must load");
+        assert_eq!(hw_in(&dir).floor(ESCROW), Ok(Some(9)));
+        // and the risen floor now refuses what was accepted before
+        assert!(matches!(
+            restart_with(&dir, 7),
+            Err(RosterError::BelowHighWater {
+                high_water: 9,
+                offered: 7
+            })
+        ));
+    }
+
+    #[test]
+    fn high_water_corrupt_or_unreadable_file_fails_closed_and_is_not_reset() {
+        for bad in [
+            &b"not json"[..],
+            &b""[..],
+            &b"{\"floors\":{\"rX\":-1}}"[..],
+            &b"{\"floors\":{},\"extra\":1}"[..],
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let p = dir.path().join("roster_version_high_water.json");
+            std::fs::write(&p, bad).unwrap();
+            let mut loader_ran = false;
+            let res = load_with_high_water(&hw_in(&dir), ESCROW, || {
+                loader_ran = true;
+                Ok(parse_ok(1))
+            });
+            assert!(
+                matches!(res, Err(RosterError::HighWater(_))),
+                "corrupt high-water {bad:?} must fail closed, got {res:?}"
+            );
+            assert!(
+                !loader_ran,
+                "the roster must not even be loaded under a corrupt floor"
+            );
+            assert_eq!(
+                std::fs::read(&p).unwrap(),
+                bad,
+                "a corrupt file must not be reset"
+            );
+        }
+        // oversized
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("roster_version_high_water.json");
+        let big = vec![
+            b' ';
+            usize::try_from(HIGH_WATER_MAX_BYTES)
+                .unwrap()
+                .checked_add(1)
+                .unwrap()
+        ];
+        std::fs::write(&p, &big).unwrap();
+        assert!(matches!(
+            restart_with(&dir, 1),
+            Err(RosterError::HighWater(_))
+        ));
+        // unreadable: a directory where the file should be
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("roster_version_high_water.json")).unwrap();
+        assert!(matches!(
+            restart_with(&dir, 1),
+            Err(RosterError::HighWater(_))
+        ));
+    }
+
+    #[test]
+    fn high_water_failed_persist_refuses_the_roster() {
+        // The floor path's parent does not exist, so the raise cannot be written: the roster
+        // must not be handed out as accepted-but-unrecorded.
+        let dir = tempfile::tempdir().unwrap();
+        let hw = HighWater::new(dir.path().join("no-such-dir").join("hw.json"));
+        assert!(matches!(
+            load_with_high_water(&hw, ESCROW, || Ok(parse_ok(3))),
+            Err(RosterError::HighWater(_))
+        ));
+    }
+
+    #[test]
+    fn high_water_is_per_cluster_escrow() {
+        let dir = tempfile::tempdir().unwrap();
+        restart_with(&dir, 9).unwrap();
+        // a different cluster (re-genesis onto a new escrow) starts with no floor ...
+        let other = "rOtherClusterEscrow0000000000000000";
+        assert_eq!(hw_in(&dir).floor(other), Ok(None));
+        hw_in(&dir).raise(other, 1).unwrap();
+        // ... and recording it keeps the first cluster's floor
+        assert_eq!(hw_in(&dir).floor(ESCROW), Ok(Some(9)));
+        assert_eq!(hw_in(&dir).floor(other), Ok(Some(1)));
+    }
+
+    /// End to end with REAL SSHSIG-signed rosters: an older validly-signed roster put back after
+    /// a restart is refused; the same one reloads; a newer one raises the floor.
+    #[test]
+    fn high_water_with_signed_rosters_refuses_a_restart_rollback() {
+        if skip_sshsig_unavailable("high-water") {
+            return;
+        }
+        let d = tempfile::tempdir().unwrap();
+        let key = d.path().join("id");
+        assert!(Command::new("ssh-keygen")
+            .args(["-t", "ed25519", "-N", "", "-C", ROSTER_IDENTITY, "-f"])
+            .arg(&key)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .unwrap()
+            .success());
+        let ap = key.with_extension("pub");
+        // write + sign roster vN with the one operator key; returns (roster, sig)
+        let signed = |v: u64| -> (std::path::PathBuf, std::path::PathBuf) {
+            let rp = d.path().join(format!("cluster_roster.v{v}.toml"));
+            std::fs::write(&rp, roster_toml(v, "mrenclave-govern")).unwrap();
+            assert!(Command::new("ssh-keygen")
+                .args(["-Y", "sign", "-n", ROSTER_NAMESPACE, "-f"])
+                .arg(&key)
+                .arg(&rp)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .unwrap()
+                .success());
+            let sig = rp.with_extension("toml.sig");
+            (rp, sig)
+        };
+        let (r5, s5) = signed(5);
+        let (r7, s7) = signed(7);
+        let (r9, s9) = signed(9);
+        let state = tempfile::tempdir().unwrap();
+        let boot = |rp: &Path, sp: &Path| {
+            load_with_high_water(&hw_in(&state), ESCROW, || load(rp, sp, &ap, ESCROW, None))
+        };
+        // the older roster is itself validly signed — it loads on a node with no floor
+        assert_eq!(load(&r5, &s5, &ap, ESCROW, None).map(|r| r.version), Ok(5));
+        assert_eq!(boot(&r7, &s7).map(|r| r.version), Ok(7));
+        assert_eq!(
+            boot(&r5, &s5).unwrap_err(),
+            RosterError::BelowHighWater {
+                high_water: 7,
+                offered: 5
+            }
+        );
+        assert_eq!(boot(&r7, &s7).map(|r| r.version), Ok(7));
+        assert_eq!(boot(&r9, &s9).map(|r| r.version), Ok(9));
+        assert_eq!(hw_in(&state).floor(ESCROW), Ok(Some(9)));
+        assert!(matches!(
+            boot(&r7, &s7),
+            Err(RosterError::BelowHighWater { .. })
+        ));
+    }
+
+    // ---- op_thresholds ---------------------------------------------------------------------------
+
+    fn with_thresholds(t: &[(&str, u32)]) -> Roster {
+        let mut r = parse_ok(1);
+        r.op_thresholds = t.iter().map(|(k, v)| (k.to_string(), *v)).collect();
+        r
+    }
+
+    #[test]
+    fn op_threshold_above_one_is_refused_as_unsupported() {
+        assert_eq!(
+            with_thresholds(&[("membership-change", 2)]).check_invariants(ESCROW, None),
+            Err(RosterError::UnsupportedThreshold {
+                op: "membership-change".into(),
+                threshold: 2
+            })
+        );
+        // also when it arrives from the file
+        let text = format!(
+            "{}\n[op_thresholds]\n\"membership-change\" = 3\n",
+            roster_toml(1, "mrenclave-govern")
+        );
+        assert!(matches!(
+            Roster::parse(&text).unwrap().check_invariants(ESCROW, None),
+            Err(RosterError::UnsupportedThreshold { threshold: 3, .. })
+        ));
+    }
+
+    #[test]
+    fn op_threshold_zero_is_refused() {
+        assert!(matches!(
+            with_thresholds(&[("membership-change", 0)]).check_invariants(ESCROW, None),
+            Err(RosterError::UnsupportedThreshold { threshold: 0, .. })
+        ));
+    }
+
+    #[test]
+    fn op_threshold_one_or_absent_is_accepted() {
+        with_thresholds(&[]).check_invariants(ESCROW, None).unwrap();
+        with_thresholds(&[("membership-change", 1), ("mrenclave-govern", 1)])
+            .check_invariants(ESCROW, None)
+            .unwrap();
     }
 
     #[test]

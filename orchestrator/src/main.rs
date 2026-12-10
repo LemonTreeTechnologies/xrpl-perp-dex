@@ -1018,6 +1018,14 @@ struct RunArgs {
     #[arg(long)]
     operator_pub: Option<PathBuf>,
 
+    /// Where the operator-roster version HIGH-WATER is persisted: per cluster escrow, the highest
+    /// roster version this node has accepted. A roster older than it is refused on every later
+    /// start; the same version is accepted. Relative paths resolve against the working directory
+    /// (the node's data dir, like `p2p_identity.key`). An unreadable or corrupt file makes the
+    /// roster fail to load (admin surfaces fail closed); it is never reset silently.
+    #[arg(long, default_value = "roster_version_high_water.json")]
+    roster_high_water: PathBuf,
+
     /// Enable the Market Making Vault (automated liquidity provider).
     /// The vault deposits initial margin and continuously quotes bid/ask
     /// around the mark price on the CLOB.
@@ -2611,16 +2619,22 @@ async fn main() -> Result<()> {
                         .and_then(|s| s.to_str())
                         .unwrap_or("toml")
                 ));
-                match operator_roster::load_baked(
-                    &roster_path,
-                    &sig_path,
-                    cli.operator_pub.as_deref(),
-                    &escrow_address,
-                    None,
-                ) {
+                // Anti-rollback across restarts: the persisted high-water is the version floor.
+                // This is the ONLY roster load (there is no SIGHUP/admin reload); any future
+                // reload must go through `load_with_high_water` with this same file.
+                let high_water = operator_roster::HighWater::new(cli.roster_high_water.clone());
+                match operator_roster::load_with_high_water(&high_water, &escrow_address, || {
+                    operator_roster::load_baked(
+                        &roster_path,
+                        &sig_path,
+                        cli.operator_pub.as_deref(),
+                        &escrow_address,
+                        None,
+                    )
+                }) {
                     Ok(r) => {
                         let a = Arc::new(RosterAuthority::new(r));
-                        info!(version = ?a.version(), "operator roster loaded and SSHSIG-verified; admin surfaces gated by it");
+                        info!(version = ?a.version(), high_water = %high_water.path().display(), "operator roster loaded and SSHSIG-verified; admin surfaces gated by it");
                         a
                     }
                     Err(e) => {
