@@ -383,11 +383,12 @@ Relay теперь принимает два `TransactionType`'а — `Payment` 
 |---|---|---|
 | Смена состава (add / remove / set, и стартовый состав) | дайджест membership-дескриптора (raw ed25519) | энклав каждого участника — при согласии и при founding |
 | Allowlist MRENCLAVE (добавить / убрать доверенный measurement) | дайджест allowlist-дескриптора | каждый энклав, держащий allowlist (в том числе через реплицируемый лог) |
-| UNL-политика (доля SPV-кворума, якорь свежести) | дайджест дескриптора UNL-политики | каждый энклав (цепочка ноды и реплицируемый лог) |
+| UNL-политика собственной цепочки ноды (доля SPV-кворума, якорь свежести) | дайджест дескриптора UNL-политики (`PERP_UNL_POLICY_GOV_DESCRIPTOR_v1`, `sign-unl-policy-descriptor`) | энклав этой ноды (`/admin/unl-policy`) |
+| Параметры доверия UNL реплицируемого лога (запись лога UNL_POLICY, меняющая долю SPV-кворума) | дайджест дескриптора UNL-политики лога (`PERP_UNL_LOG_POLICY_GOV_DESCRIPTOR_v1`, `sign-log-unl-policy-descriptor`) | энклав каждого участника при применении записи; перепривязка только якоря подписи владельца не несёт |
 | Genesis реплицируемого лога | дайджест genesis-дескриптора лога | энклав каждого участника |
 | Operator roster (кто какую admin-операцию может вызывать) | файл roster, SSHSIG в namespace `perp-roster` | каждый orchestrator (`operator_roster::load_baked`) |
 
-Каждый дескриптор связывает свои точные поля; дескрипторы allowlist, UNL-политики и genesis лога связывают ещё и управляющий MRENCLAVE и дайджест эпохи signer-list, поэтому подпись действительна только в одном поколении энклава.
+Каждый дескриптор связывает свои точные поля; дескрипторы allowlist, обоих видов UNL-политики и genesis лога связывают ещё и управляющий MRENCLAVE и дайджест эпохи signer-list, поэтому подпись действительна только в одном поколении энклава.
 
 ### 13.2 Роли, а не люди
 
@@ -437,10 +438,25 @@ for r in 1 2; do
 done
 scripts/gov-roles.sh combine --sig-dir ./sigs   # печатает descriptor_sigs_hex
 
+# смена параметров доверия UNL реплицируемого лога (на admin-листенере лога у лидера):
+#   POST /v1/admin/log/unl-dials/build {pinned_ledger_seq, quorum_num, quorum_den}
+#     -> escrow, proposed_epoch, prev_hash, governing_mrenclave, membership_epoch_digest, descriptor_digest
+for r in 1 2; do
+  scripts/gov-roles.sh sign --role-dir ~/.secrets/perp-dex-xrpl/gov-role-$r --sig-dir ./sigs-dials -- \
+    sign-log-unl-policy-descriptor --escrow … --proposed-epoch … --prev-hash … \
+    --pinned-ledger-seq … --quorum-num … --quorum-den … \
+    --governing-mrenclave … --membership-epoch-digest …
+done
+scripts/gov-roles.sh combine --sig-dir ./sigs-dials -- --expect-digest <descriptor_digest>
+#   POST /v1/admin/log/unl-dials/propose {proposed_epoch, prev_hash, pinned_ledger_seq, quorum_num,
+#     quorum_den, descriptor_sigs_hex}   (отказ, если различных ролей с проверенной подписью меньше порога)
+
 # roster: по одной SSHSIG на роль, затем один bundle-файл рядом с roster
 scripts/gov-roles.sh sign-roster --role-dir ~/.secrets/perp-dex-xrpl/gov-role-1 --roster cluster_roster.v4.toml
 scripts/gov-roles.sh sign-roster --role-dir ~/.secrets/perp-dex-xrpl/gov-role-3 --roster cluster_roster.v4.toml
 scripts/gov-roles.sh combine-roster --roster cluster_roster.v4.toml   # пишет cluster_roster.v4.toml.sig
 ```
+
+`sign-log-unl-policy-descriptor` подписывает собственный домен реплицируемого лога; подпись `sign-unl-policy-descriptor` (собственная цепочка ноды) лог отвергает, и наоборот. Якорь должен попасть не дальше 256 леджеров ниже леджера, который доказывает запись: подписывайте со свежим валидированным леджером и сразу отправляйте propose; лидер выбрасывает удерживаемый шаг, чей якорь отстал, и роли подписывают заново.
 
 Каждый `sign` отказывает ключу, который не является ролью целевого measurement. `combine` отказывает, если хоть одна подпись не проверяется, сделана не ролью, сделана над другим дескриптором, или различных ролей меньше порога. Директорию роли можно перенести на другую машину другому человеку; больше ничего не меняется.

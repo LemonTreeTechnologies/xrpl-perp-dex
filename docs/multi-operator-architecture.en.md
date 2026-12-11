@@ -383,11 +383,12 @@ One authority signs every governance decision the system reads:
 |---|---|---|
 | Membership change (add / remove / set, and the founding set) | membership descriptor digest (raw ed25519) | every member's enclave, at consent and at founding |
 | MRENCLAVE allowlist (add / remove a trusted measurement) | allowlist descriptor digest | every enclave holding the allowlist (also via the replicated log) |
-| UNL policy (SPV quorum fraction, freshness anchor) | UNL policy descriptor digest | every enclave (node chain and replicated log) |
+| UNL policy of a node's own chain (SPV quorum fraction, freshness anchor) | UNL policy descriptor digest (`PERP_UNL_POLICY_GOV_DESCRIPTOR_v1`, `sign-unl-policy-descriptor`) | that node's enclave (`/admin/unl-policy`) |
+| UNL trust dials of the replicated log (a UNL_POLICY log entry that changes the SPV quorum fraction) | log UNL policy descriptor digest (`PERP_UNL_LOG_POLICY_GOV_DESCRIPTOR_v1`, `sign-log-unl-policy-descriptor`) | every member's enclave, when it applies the entry; an anchor-only re-anchor carries no owner signature |
 | Replicated-log genesis | log genesis descriptor digest | every member's enclave |
 | Operator roster (who may call which admin op) | the roster file, SSHSIG namespace `perp-roster` | every orchestrator (`operator_roster::load_baked`) |
 
-Each descriptor binds its exact fields; the allowlist, UNL-policy and log-genesis descriptors also bind the governing MRENCLAVE and the signer-list epoch digest, so a signature is valid in one enclave generation only.
+Each descriptor binds its exact fields; the allowlist, both UNL-policy and the log-genesis descriptors also bind the governing MRENCLAVE and the signer-list epoch digest, so a signature is valid in one enclave generation only.
 
 ### 13.2 Roles, not people
 
@@ -437,10 +438,25 @@ for r in 1 2; do
 done
 scripts/gov-roles.sh combine --sig-dir ./sigs   # prints descriptor_sigs_hex
 
+# a change of the replicated log's UNL trust dials (on the leader's log admin listener):
+#   POST /v1/admin/log/unl-dials/build {pinned_ledger_seq, quorum_num, quorum_den}
+#     -> escrow, proposed_epoch, prev_hash, governing_mrenclave, membership_epoch_digest, descriptor_digest
+for r in 1 2; do
+  scripts/gov-roles.sh sign --role-dir ~/.secrets/perp-dex-xrpl/gov-role-$r --sig-dir ./sigs-dials -- \
+    sign-log-unl-policy-descriptor --escrow … --proposed-epoch … --prev-hash … \
+    --pinned-ledger-seq … --quorum-num … --quorum-den … \
+    --governing-mrenclave … --membership-epoch-digest …
+done
+scripts/gov-roles.sh combine --sig-dir ./sigs-dials -- --expect-digest <descriptor_digest>
+#   POST /v1/admin/log/unl-dials/propose {proposed_epoch, prev_hash, pinned_ledger_seq, quorum_num,
+#     quorum_den, descriptor_sigs_hex}   (refused unless >= threshold distinct roles verify)
+
 # the roster: one SSHSIG per role, then one bundle file beside the roster
 scripts/gov-roles.sh sign-roster --role-dir ~/.secrets/perp-dex-xrpl/gov-role-1 --roster cluster_roster.v4.toml
 scripts/gov-roles.sh sign-roster --role-dir ~/.secrets/perp-dex-xrpl/gov-role-3 --roster cluster_roster.v4.toml
 scripts/gov-roles.sh combine-roster --roster cluster_roster.v4.toml   # writes cluster_roster.v4.toml.sig
 ```
+
+`sign-log-unl-policy-descriptor` signs the replicated log's own domain; a `sign-unl-policy-descriptor` signature (a node's own chain) is refused by the log, and the reverse. The anchor must land within 256 ledgers below the ledger the entry proves, so sign with a recent validated ledger and propose promptly; the leader drops a held step whose anchor fell behind, and the roles sign again.
 
 Each `sign` refuses a key that is not one of the target measurement's roles. `combine` refuses unless every signature verifies, is by a role, is over the same descriptor, and at least the threshold of distinct roles signed. A role directory can be copied to another machine for another person; nothing else changes.

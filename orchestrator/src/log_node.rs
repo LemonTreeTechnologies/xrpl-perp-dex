@@ -1171,8 +1171,14 @@ impl XclkSource for BufferedXclk {
 #[async_trait]
 impl LogTrustSource for EnclaveAdapter {
     async fn section(&self) -> Result<crate::unl_e2::Section> {
-        self.client
-            .trust()
+        LogTrustSource::section(&self.client).await
+    }
+}
+
+#[async_trait]
+impl LogTrustSource for crate::log_client::LogClient {
+    async fn section(&self) -> Result<crate::unl_e2::Section> {
+        self.trust()
             .await
             .map_err(|e| anyhow::anyhow!("reading the log trust section: {e}"))?
             .ok_or_else(|| {
@@ -1207,7 +1213,23 @@ pub struct E2Parts<'a> {
     pub min_signers: usize,
     /// how often the section is checked (and a failed attempt retried)
     pub every: Duration,
+    /// the owner-signed dial change, when one is held on this node (`log_unl_dials`); None = anchor-only
+    pub owner: Option<OwnerParts<'a>>,
 }
+
+/// E2, the owner-signed dial change: what the producer needs to frame one. The step and its combined
+/// governance bundle wait in `slot` (filled by the operator's `log_unl_dials` route on this node); the
+/// producer re-verifies the bundle against `authority` in THIS enclave's generation before framing.
+pub struct OwnerParts<'a> {
+    pub slot: crate::unl_e2::OwnerDialSlot,
+    pub escrow: [u8; 20],
+    pub context: &'a dyn crate::log_allowlist::GovContextSource,
+    pub authority: crate::gov_authority::GovAuthority,
+}
+
+/// How often a held owner-signed dial change is retried (its anchor must land within
+/// `unl_e2::ANCHOR_W` ledgers of the proven S, so it is not left to the re-anchor cadence).
+pub const E2_OWNER_RETRY: Duration = Duration::from_secs(20);
 
 /// `PERP_LOG_MAX_BLOBS` (perp_log.h): at most this many side blobs per record.
 pub const MAX_SIDE_BLOBS: usize = 16;
@@ -1261,6 +1283,8 @@ struct ProdState {
     /// E2: when the trust section is checked next, and a framed entry waiting for a batch without E1
     e2_next: Option<Instant>,
     e2_ready: Option<(Vec<u8>, Vec<u8>)>,
+    /// E2: when a held owner-signed dial change is tried next
+    e2_owner_next: Option<Instant>,
 }
 
 /// E2: the UNL_POLICY lead entry, when a re-anchor is due. Checked every `every`; a failure at any step
@@ -1272,10 +1296,22 @@ async fn e2_lead(e2: &E2Parts<'_>, ps: &mut ProdState) -> Option<(Vec<u8>, Vec<u
         return Some(r.clone());
     }
     let now = Instant::now();
-    if ps.e2_next.is_some_and(|t| now < t) {
-        return None;
+    // a held owner-signed dial change takes the E2 slot (it changes the dials; a re-anchor waits)
+    let owner = e2
+        .owner
+        .as_ref()
+        .and_then(|o| o.slot.lock().ok().and_then(|g| g.clone()).map(|d| (o, d)));
+    if owner.is_some() {
+        if ps.e2_owner_next.is_some_and(|t| now < t) {
+            return None;
+        }
+        ps.e2_owner_next = Some(now + E2_OWNER_RETRY.min(e2.every));
+    } else {
+        if ps.e2_next.is_some_and(|t| now < t) {
+            return None;
+        }
+        ps.e2_next = Some(now + e2.every);
     }
-    ps.e2_next = Some(now + e2.every);
     let sec = match e2.trust.section().await {
         Ok(s) => s,
         Err(e) => {
@@ -1290,6 +1326,9 @@ async fn e2_lead(e2: &E2Parts<'_>, ps: &mut ProdState) -> Option<(Vec<u8>, Vec<u
             return None;
         }
     };
+    if let Some((o, d)) = owner {
+        return e2_owner_lead(e2, o, d, &sec, &proof, s, ps).await;
+    }
     if !crate::unl_e2::due(&sec, s) {
         return None;
     }
@@ -1322,6 +1361,89 @@ async fn e2_lead(e2: &E2Parts<'_>, ps: &mut ProdState) -> Option<(Vec<u8>, Vec<u
         }
         Err(e) => {
             tracing::warn!("log producer E2: {e:#}; retry next cycle");
+            None
+        }
+    }
+}
+
+/// E2, the owner-signed dial change `d` held on this node. Dropped (the owner re-signs) once it can never
+/// apply: the section moved past it, or its anchor fell more than `ANCHOR_W` ledgers below the newest
+/// provable S. Otherwise a failure is retried. Framed only through `unl_e2::owner_signed_entry`, which
+/// re-runs `GovAuthority::verify` over the log-domain descriptor in this enclave's generation.
+async fn e2_owner_lead(
+    e2: &E2Parts<'_>,
+    o: &OwnerParts<'_>,
+    d: crate::unl_e2::OwnerDial,
+    sec: &crate::unl_e2::Section,
+    proof: &[u8],
+    s: u64,
+    ps: &mut ProdState,
+) -> Option<(Vec<u8>, Vec<u8>)> {
+    let drop_held = |why: String| {
+        tracing::error!(
+            "log producer E2 (owner dial change): dropped, the owner must re-sign: {why}"
+        );
+        crate::unl_e2::clear_owner_dial(&o.slot, &d);
+    };
+    if let Err(e) = crate::unl_e2::extends_section(sec, &d.policy) {
+        drop_held(format!("{e:#}"));
+        return None;
+    }
+    let anchor = d.policy.pinned_ledger_seq;
+    if s > anchor && s - anchor > crate::unl_e2::ANCHOR_W {
+        drop_held(format!(
+            "its anchor {anchor} is more than {} ledgers below the newest provable ledger {s}",
+            crate::unl_e2::ANCHOR_W
+        ));
+        return None;
+    }
+    let gen = match o.context.context().await {
+        Ok(g) => g,
+        Err(e) => {
+            tracing::warn!("log producer E2 (owner dial change): {e:#}; retry");
+            return None;
+        }
+    };
+    let bundle = match e2.quorum.collect(&d.policy).await {
+        Ok((b, n)) if n >= e2.min_signers => b,
+        Ok((_, n)) => {
+            tracing::warn!(
+                signers = n,
+                needed = e2.min_signers,
+                "log producer E2 (owner dial change): the member quorum was not reached; retry"
+            );
+            return None;
+        }
+        Err(e) => {
+            tracing::warn!(
+                "log producer E2 (owner dial change): no member signatures ({e:#}); retry"
+            );
+            return None;
+        }
+    };
+    match crate::unl_e2::owner_signed_entry(
+        sec,
+        &d.policy,
+        &bundle,
+        proof,
+        &d.owner_sigs,
+        &o.escrow,
+        &gen,
+        &o.authority,
+    ) {
+        Ok(x) => {
+            crate::unl_e2::clear_owner_dial(&o.slot, &d);
+            tracing::info!(
+                epoch = d.policy.epoch,
+                quorum_num = d.policy.quorum_num,
+                quorum_den = d.policy.quorum_den,
+                "log producer E2: the owner-signed dial change is framed"
+            );
+            ps.e2_ready = Some(x.clone());
+            Some(x)
+        }
+        Err(e) => {
+            tracing::warn!("log producer E2 (owner dial change): {e:#}; retry");
             None
         }
     }
@@ -5404,6 +5526,8 @@ mod producer_loop_tests {
         signers: Mutex<usize>,
         collected: Mutex<Vec<crate::log_entry::UnlPolicy>>,
         every: Duration,
+        /// the owner-signed dial change slot the producer reads (k = 2 of throwaway roles)
+        owner: crate::unl_e2::OwnerDialSlot,
     }
 
     fn e2f(s: u64, signers: usize, every: Duration) -> &'static E2F {
@@ -5420,7 +5544,32 @@ mod producer_loop_tests {
             signers: Mutex::new(signers),
             collected: Mutex::new(vec![]),
             every,
+            owner: Default::default(),
         }))
+    }
+
+    const E2_GEN: crate::mrenclave_governance::GovContext =
+        crate::mrenclave_governance::GovContext {
+            governing_mrenclave: [0x44; 32],
+            membership_epoch_digest: [0x55; 32],
+        };
+    fn e2_role(i: u8) -> ed25519_dalek::SigningKey {
+        ed25519_dalek::SigningKey::from_bytes(&[i; 32])
+    }
+    fn e2_authority() -> crate::gov_authority::GovAuthority {
+        crate::gov_authority::GovAuthority::new(
+            (1..=3)
+                .map(|i| e2_role(i).verifying_key().to_bytes())
+                .collect(),
+            2,
+        )
+        .unwrap()
+    }
+    #[async_trait]
+    impl crate::log_allowlist::GovContextSource for E2F {
+        async fn context(&self) -> Result<crate::mrenclave_governance::GovContext> {
+            Ok(E2_GEN)
+        }
     }
 
     fn xclk_of(s: u64) -> Vec<u8> {
@@ -5553,6 +5702,12 @@ mod producer_loop_tests {
                         quorum: f,
                         min_signers: 2,
                         every: f.every,
+                        owner: Some(OwnerParts {
+                            slot: f.owner.clone(),
+                            escrow: [0x33; 20],
+                            context: f,
+                            authority: e2_authority(),
+                        }),
                     }),
                 }),
                 xfer: None,
@@ -6263,6 +6418,105 @@ mod producer_loop_tests {
         want.extend(&proof);
         assert_eq!(adds[0].2, want);
         assert_eq!(adds[0].1, crate::log_entry::encode_unl_policy(&p, &want));
+    }
+
+    /// An owner-signed dial change held on the leader: framed with the members' quorum over EXACTLY the
+    /// signed step and the owner bundle last; the slot is emptied. Before it is due for a re-anchor.
+    #[tokio::test]
+    async fn a_held_owner_dial_change_is_framed_with_the_owner_bundle() {
+        use ed25519_dalek::Signer;
+        let pf = leak(PF {
+            clock: NOW,
+            ..Default::default()
+        });
+        let f = e2f(1_100, 3, Duration::from_secs(3600));
+        let p = crate::log_entry::UnlPolicy {
+            epoch: 2,
+            prev_hash: [0xDD; 32],
+            pinned_ledger_seq: 1_092,
+            quorum_num: 4,
+            quorum_den: 5,
+        };
+        let d = crate::unl_e2::log_gov_digest(&[0x33; 20], &p, &E2_GEN);
+        let sigs: Vec<u8> = [1u8, 3]
+            .iter()
+            .flat_map(|i| e2_role(*i).sign(&d).to_bytes())
+            .collect();
+        *f.owner.lock().unwrap() = Some(crate::unl_e2::OwnerDial {
+            policy: p.clone(),
+            owner_sigs: sigs.clone(),
+        });
+        let r = rig_full(pf, true, None, None, true, Some(f));
+        for _ in 0..2 {
+            assert!(matches!(ask(&r, place()).await, Reply::Committed { .. }));
+        }
+        let adds = pf.e2_adds.lock().unwrap().clone();
+        assert_eq!(adds.len(), 1, "ONE entry");
+        assert_eq!(*f.collected.lock().unwrap(), vec![p.clone()]);
+        let proof = xclk_of(1_100);
+        let mut want = 9u32.to_be_bytes().to_vec();
+        want.extend([0xB5; 9]);
+        want.extend((proof.len() as u32).to_be_bytes());
+        want.extend(&proof);
+        want.extend(&sigs);
+        assert_eq!(adds[0].2, want);
+        assert_eq!(adds[0].1, crate::log_entry::encode_unl_policy(&p, &want));
+        assert!(f.owner.lock().unwrap().is_none(), "taken");
+    }
+
+    /// k - 1 roles: never framed (the producer re-verifies), and no anchor-only E2 is proposed meanwhile
+    /// (not due). An anchor that fell out of [S - 256, S] is dropped for good.
+    #[tokio::test]
+    async fn a_held_owner_dial_change_fails_closed() {
+        use ed25519_dalek::Signer;
+        let pf = leak(PF {
+            clock: NOW,
+            ..Default::default()
+        });
+        let f = e2f(1_100, 3, Duration::from_secs(3600));
+        let p = crate::log_entry::UnlPolicy {
+            epoch: 2,
+            prev_hash: [0xDD; 32],
+            pinned_ledger_seq: 1_092,
+            quorum_num: 4,
+            quorum_den: 5,
+        };
+        let d = crate::unl_e2::log_gov_digest(&[0x33; 20], &p, &E2_GEN);
+        let one = e2_role(1).sign(&d).to_bytes().to_vec();
+        let held = crate::unl_e2::OwnerDial {
+            policy: p.clone(),
+            owner_sigs: [one.clone(), one].concat(),
+        };
+        *f.owner.lock().unwrap() = Some(held.clone());
+        let r = rig_full(pf, true, None, None, true, Some(f));
+        assert!(matches!(ask(&r, place()).await, Reply::Committed { .. }));
+        assert!(pf.e2_adds.lock().unwrap().is_empty(), "the same role twice");
+        assert_eq!(*f.owner.lock().unwrap(), Some(held), "kept for a retry");
+
+        let pg = leak(PF {
+            clock: NOW,
+            ..Default::default()
+        });
+        let g = e2f(
+            1_100 + crate::unl_e2::ANCHOR_W + 100,
+            3,
+            Duration::from_secs(3600),
+        );
+        *g.owner.lock().unwrap() = Some(crate::unl_e2::OwnerDial {
+            policy: p.clone(),
+            owner_sigs: [1u8, 3]
+                .iter()
+                .flat_map(|i| e2_role(*i).sign(&d).to_bytes())
+                .collect(),
+        });
+        let r = rig_full(pg, true, None, None, true, Some(g));
+        assert!(matches!(ask(&r, place()).await, Reply::Committed { .. }));
+        assert!(pg.e2_adds.lock().unwrap().is_empty());
+        assert!(
+            g.owner.lock().unwrap().is_none(),
+            "an anchor too old is dropped"
+        );
+        assert!(g.collected.lock().unwrap().is_empty(), "nothing collected");
     }
 
     #[tokio::test]

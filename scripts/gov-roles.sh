@@ -36,6 +36,10 @@
 #       sign-mrenclave-govern-descriptor --op add --mrenclave ... --escrow ... ...
 #   done
 #   scripts/gov-roles.sh combine --sig-dir ./sigs               # prints descriptor_sigs_hex
+#
+# Any role sign subcommand works the same way: sign-descriptor-digest, sign-mrenclave-govern-descriptor,
+# sign-unl-policy-descriptor (a node's own chain), sign-log-unl-policy-descriptor (the replicated log's
+# UNL trust dials), sign-log-genesis-descriptor.
 set -euo pipefail
 umask 077
 
