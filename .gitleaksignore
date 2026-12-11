@@ -11,10 +11,10 @@ docs/frontend-api-guide.md:generic-api-key:475
 orchestrator/src/deposit_spv.rs:generic-api-key:1052
 
 # PEM "BEGIN ... PRIVATE KEY" marker constant used by the parser; no key material.
-orchestrator/src/sign_descriptor.rs:private-key:56
+orchestrator/src/sign_descriptor.rs:private-key:55
 
 # Test-corpus value, not a live key.
-orchestrator/src/upgrade_corpus.rs:generic-api-key:589
+orchestrator/src/upgrade_corpus.rs:generic-api-key:592
 
 # Session keys of retired enclave test accounts (verified by sha256 comparison: none equals
 # a live session key).

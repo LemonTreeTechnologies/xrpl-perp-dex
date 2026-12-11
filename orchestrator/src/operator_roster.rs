@@ -417,7 +417,22 @@ pub fn load(
             operator_pub_path.display()
         ))
     })?;
-    load_bytes_with_pubkey(&bytes, sig_path, &pubkey, running_escrow, version_in_force)
+    // A one-role authority from the file (fail closed if it is not exactly one ed25519 key).
+    let raw = ed25519_raw_from_ssh_pubkey(&pubkey).ok_or_else(|| {
+        RosterError::SignatureUnverified(format!(
+            "operator.pub at {} is not an ssh-ed25519 public key",
+            operator_pub_path.display()
+        ))
+    })?;
+    let authority = crate::gov_authority::GovAuthority::new(vec![raw], 1)
+        .map_err(|e| RosterError::SignatureUnverified(e.to_string()))?;
+    load_bytes_with_authority(
+        &bytes,
+        sig_path,
+        &authority,
+        running_escrow,
+        version_in_force,
+    )
 }
 
 /// Read the roster first, so a missing roster keeps its own distinct cause (`Missing`).
@@ -426,13 +441,14 @@ fn read_roster(roster_path: &Path) -> Result<Vec<u8>, RosterError> {
         .map_err(|e| RosterError::Missing(format!("{}: {e}", roster_path.display())))
 }
 
-/// The production loader. The trust root is the governance key COMPILED INTO this binary
-/// (`sign_descriptor::BAKED_GOV_PUB`, byte-identical to the enclave's `kMembershipGovPubs[0]`),
-/// never a file on the node: a deploy-time `operator.pub` is writable by whoever runs the node, so
-/// trusting it let anyone with that access re-sign the operator set (REQ
-/// roster-trust-boundary, finding 2). `cross_check_pub` is the legacy `--operator-pub` file,
+/// The production loader. The trust root is the governance authority COMPILED INTO this binary
+/// (`gov_authority`: the role keys + threshold, byte-identical to the enclave's bake input), never
+/// a file on the node: the signature file must carry SSHSIGs by at least the threshold of DISTINCT
+/// role keys (`verify_roster_bundle`). Not a file, because a deploy-time `operator.pub` is
+/// writable by whoever runs the node, so trusting it let anyone with that access re-sign the
+/// operator set (REQ roster-trust-boundary, finding 2). `cross_check_pub` is the legacy `--operator-pub` file,
 /// still accepted so existing start scripts keep working. It is NOT trusted: if given, it must
-/// encode exactly the baked key, otherwise the load refuses instead of silently ignoring it.
+/// encode one of the baked role keys, otherwise the load refuses instead of silently ignoring it.
 pub fn load_baked(
     roster_path: &Path,
     sig_path: &Path,
@@ -448,7 +464,10 @@ pub fn load_baked(
             ))
         })?;
         match ed25519_raw_from_ssh_pubkey(&line) {
-            Some(raw) if raw == crate::sign_descriptor::BAKED_GOV_PUB => {}
+            Some(raw)
+                if crate::gov_authority::GovAuthority::baked()
+                    .role_of(&raw)
+                    .is_some() => {}
             _ => {
                 return Err(RosterError::SignatureUnverified(format!(
                     "--operator-pub {} does not encode the compiled-in governance key — refusing \
@@ -459,27 +478,12 @@ pub fn load_baked(
         }
     }
     let bytes = read_roster(roster_path)?;
-    load_bytes_with_pubkey(
+    load_bytes_with_authority(
         &bytes,
         sig_path,
-        &baked_operator_pub_line(),
+        &crate::gov_authority::GovAuthority::baked(),
         running_escrow,
         version_in_force,
-    )
-}
-
-/// The compiled-in governance key as an OpenSSH public-key line (`ssh-ed25519 <base64>`).
-pub fn baked_operator_pub_line() -> String {
-    use base64::Engine;
-    let algo = b"ssh-ed25519";
-    let mut blob = Vec::with_capacity(4 + algo.len() + 4 + 32);
-    blob.extend_from_slice(&(algo.len() as u32).to_be_bytes());
-    blob.extend_from_slice(algo);
-    blob.extend_from_slice(&32u32.to_be_bytes());
-    blob.extend_from_slice(&crate::sign_descriptor::BAKED_GOV_PUB);
-    format!(
-        "ssh-ed25519 {}",
-        base64::engine::general_purpose::STANDARD.encode(blob)
     )
 }
 
@@ -516,16 +520,85 @@ fn ed25519_raw_from_ssh_pubkey(line: &str) -> Option<[u8; 32]> {
     blob.get(kstart..kend)?.try_into().ok()
 }
 
-fn load_bytes_with_pubkey(
+/// Verify the roster's signature BUNDLE: one armored SSHSIG per governance role, concatenated in
+/// `sig_path`. Fail closed: every block must be an SSHSIG by one of `authority`'s role keys and must
+/// pass `ssh-keygen -Y verify` (`verify_roster_signature`, all four conditions) against THAT role's
+/// key; a block by any other key, or one that does not verify, refuses the whole bundle. The same
+/// role signing twice counts once; fewer than the threshold of distinct roles refuses.
+fn verify_roster_bundle(
+    roster_bytes: &[u8],
+    sig_path: &Path,
+    authority: &crate::gov_authority::GovAuthority,
+) -> Result<(), RosterError> {
+    const MAX_SIG_FILE: u64 = 64 * 1024;
+    let meta = std::fs::metadata(sig_path).map_err(|e| {
+        RosterError::SignatureUnverified(format!("{} unreadable: {e}", sig_path.display()))
+    })?;
+    if meta.len() > MAX_SIG_FILE {
+        return Err(RosterError::SignatureInvalid(format!(
+            "{} is larger than {MAX_SIG_FILE} bytes",
+            sig_path.display()
+        )));
+    }
+    let text = std::fs::read_to_string(sig_path).map_err(|e| {
+        RosterError::SignatureUnverified(format!("{} unreadable: {e}", sig_path.display()))
+    })?;
+    let blocks = crate::gov_authority::split_sshsig_blocks(&text)
+        .map_err(|e| RosterError::SignatureInvalid(format!("{}: {e}", sig_path.display())))?;
+    let runtime_dir = private_runtime_dir()?;
+    let mut roles = std::collections::BTreeSet::new();
+    for (i, block) in blocks.iter().enumerate() {
+        let signer = crate::gov_authority::sshsig_signer_ed25519(block).ok_or_else(|| {
+            RosterError::SignatureInvalid(format!(
+                "signature #{} is not an ssh-ed25519 SSHSIG",
+                i + 1
+            ))
+        })?;
+        let role = authority.role_of(&signer).ok_or_else(|| {
+            RosterError::SignatureInvalid(format!(
+                "signature #{} is by a key that is not a governance role",
+                i + 1
+            ))
+        })?;
+        // 0600, in the user-private runtime dir, like the allowed_signers file.
+        let mut f = tempfile::Builder::new()
+            .prefix("perp-roster-sig")
+            .tempfile_in(&runtime_dir)
+            .map_err(|e| {
+                RosterError::SignatureUnverified(format!("cannot materialize a signature: {e}"))
+            })?;
+        f.write_all(block.as_bytes())
+            .and_then(|_| f.flush())
+            .map_err(|e| {
+                RosterError::SignatureUnverified(format!("cannot write a signature: {e}"))
+            })?;
+        verify_roster_signature(
+            roster_bytes,
+            f.path(),
+            &crate::gov_authority::ed25519_ssh_pub_line(&signer),
+        )?;
+        roles.insert(role);
+    }
+    if roles.len() < authority.threshold() {
+        return Err(RosterError::SignatureInvalid(format!(
+            "{} of the required {} distinct governance roles signed the roster",
+            roles.len(),
+            authority.threshold()
+        )));
+    }
+    Ok(())
+}
+
+fn load_bytes_with_authority(
     bytes: &[u8],
     sig_path: &Path,
-    pubkey: &str,
+    authority: &crate::gov_authority::GovAuthority,
     running_escrow: &str,
     version_in_force: Option<u64>,
 ) -> Result<Roster, RosterError> {
     // Signature FIRST, over the RAW bytes: an unverified file's contents are never parsed into
     // authority. (Kept deliberately stronger than sgx-dev's parse-first — auditor RESP.)
-    verify_roster_signature(bytes, sig_path, pubkey)?;
+    verify_roster_bundle(bytes, sig_path, authority)?;
     let text = std::str::from_utf8(bytes)
         .map_err(|e| RosterError::Malformed(format!("roster is not UTF-8: {e}")))?;
     let roster = Roster::parse(text)?;
@@ -923,12 +996,13 @@ ops = ["membership-change"]
         assert!(r.can_op("rBob000000000000000000000000000000", "membership-change"));
     }
 
-    /// The baked line must decode back to exactly the compiled-in governance key.
+    /// The baked role-1 line must decode back to exactly the compiled-in role-1 key.
     #[test]
-    fn baked_operator_pub_line_roundtrips_to_baked_gov_pub() {
+    fn baked_role_pub_line_roundtrips_to_the_baked_role_key() {
+        let role1 = crate::gov_authority::BAKED_GOV_ROLE_PUBS[0];
         assert_eq!(
-            ed25519_raw_from_ssh_pubkey(&baked_operator_pub_line()),
-            Some(crate::sign_descriptor::BAKED_GOV_PUB)
+            ed25519_raw_from_ssh_pubkey(&crate::gov_authority::ed25519_ssh_pub_line(&role1)),
+            Some(role1)
         );
     }
 
@@ -938,16 +1012,14 @@ ops = ["membership-change"]
     #[test]
     fn the_deployed_operator_pub_line_matches_the_baked_key() {
         let deployed = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILSLvDUzjfQaCesyDRjO+P94ieSbLku/ISlVSm2hGV5l perp-cluster-operator\n";
-        assert_eq!(
-            ed25519_raw_from_ssh_pubkey(deployed),
-            Some(crate::sign_descriptor::BAKED_GOV_PUB)
-        );
+        let role1 = crate::gov_authority::BAKED_GOV_ROLE_PUBS[0];
+        assert_eq!(ed25519_raw_from_ssh_pubkey(deployed), Some(role1));
         // also in allowed_signers form (principal first)
-        let principal_first = format!("perp-cluster-operator {}", baked_operator_pub_line());
-        assert_eq!(
-            ed25519_raw_from_ssh_pubkey(&principal_first),
-            Some(crate::sign_descriptor::BAKED_GOV_PUB)
+        let principal_first = format!(
+            "perp-cluster-operator {}",
+            crate::gov_authority::ed25519_ssh_pub_line(&role1)
         );
+        assert_eq!(ed25519_raw_from_ssh_pubkey(&principal_first), Some(role1));
     }
 
     /// The production loader keeps the distinct cause for a missing roster.
@@ -969,7 +1041,7 @@ ops = ["membership-change"]
         let dir = tempfile::tempdir().unwrap();
         let ap = dir.path().join("operator.pub");
         // a valid ssh-ed25519 line for a DIFFERENT key (baked key with its first byte flipped)
-        let mut other = crate::sign_descriptor::BAKED_GOV_PUB;
+        let mut other = crate::gov_authority::BAKED_GOV_ROLE_PUBS[0];
         other[0] ^= 0xff;
         let line = {
             use base64::Engine;
@@ -1325,3 +1397,7 @@ ops = ["membership-change"]
         }
     }
 }
+
+#[cfg(test)]
+#[path = "operator_roster_gov_tests.rs"]
+mod gov_roles_tests;

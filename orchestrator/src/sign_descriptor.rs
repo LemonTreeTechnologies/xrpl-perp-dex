@@ -1,5 +1,10 @@
 //! `sign-descriptor-digest` — the operator-side half of decision (b).
 //!
+//! Governance is a set of ROLES (`gov_authority`): each sign command is run once per role, with
+//! that role's key (`--role-key`), and produces that role's signature; `gov-combine-sigs`
+//! assembles the per-role signatures into the bundle the enclave verifies (>= threshold distinct
+//! roles). One person may run the sign command for several roles, each with its own key file.
+//!
 //! The enclave's `ecall_sign_membership_consent` now refuses to sign a node's consent unless the
 //! transition carries a descriptor AUTHORIZED by the baked governance key. This produces that
 //! authorization: compute the descriptor digest EXACTLY as the enclave does
@@ -7,12 +12,12 @@
 //! sign it RAW with the governance ed25519 key — the F2 shape the auditor ruled (no SSHSIG, the
 //! enclave verifies a raw signature with `crypto_ed25519_check`).
 //!
-//! The governance key lives on the operator's machine as an OpenSSH private key
-//! (`~/.config/perp-roster/operator.key`, ed25519, unencrypted for the testnet bring-up). We read
-//! the 32-byte seed out of the `openssh-key-v1` container and sign with ed25519-dalek. As a
-//! self-check — and so an operator cannot sign with the WRONG key — the derived public key is
-//! compared to the BAKED governance pub (the same bytes the enclave verifies against): a mismatch
-//! REFUSES rather than emitting a signature that would silently fail-close in the enclave.
+//! A role key lives on the signer's machine as an OpenSSH private key in that role's own directory
+//! (ed25519, unencrypted for the testnet practice; see `scripts/gov-roles.sh`). We read the 32-byte
+//! seed out of the `openssh-key-v1` container and sign with ed25519-dalek. As a self-check — and so
+//! nobody signs with the WRONG key — the derived public key must be one of the governance ROLE keys
+//! the target enclave bakes (`gov_authority`): a key that is not a role is REFUSED rather than
+//! emitting a signature the enclave would ignore.
 
 use anyhow::{anyhow, bail, Context, Result};
 use base64::Engine;
@@ -22,13 +27,7 @@ use crate::membership_canonical::{
     compute_membership_descriptor_digest, compute_set_hash, SignerEntry,
 };
 
-/// The baked governance public key — byte-identical to the enclave's `kMembershipGovPubs[0]`
-/// (membership_descriptor.cpp). The operator's key MUST derive to this, or they are holding the
-/// wrong key and we refuse before producing a signature.
-pub const BAKED_GOV_PUB: [u8; 32] = [
-    0xb4, 0x8b, 0xbc, 0x35, 0x33, 0x8d, 0xf4, 0x1a, 0x09, 0xeb, 0x32, 0x0d, 0x18, 0xce, 0xf8, 0xff,
-    0x78, 0x89, 0xe4, 0x9b, 0x2e, 0x4b, 0xbf, 0x21, 0x29, 0x55, 0x4a, 0x6d, 0xa1, 0x19, 0x5e, 0x65,
-];
+use crate::gov_authority::GovAuthority;
 
 /// Read one SSH-wire `string` (uint32-BE length prefix + bytes) at `*pos`, advancing `*pos`.
 /// Bounds-checked: this parses an operator-supplied file, so every read refuses rather than
@@ -130,12 +129,11 @@ pub fn sign_descriptor(
     signers: &[SignerEntry],
     quorum: u32,
     new_member_mrenclave: &[u8; 32],
-    // The gov pub the key must derive to — the enclave verifies against the pub BAKED into its
-    // measurement. Defaults (via the CLI) to the production BAKED_GOV_PUB; set to a test pub ONLY
-    // for a test measurement (M_test) with a throwaway key. Keeps the wrong-key self-check — it is
-    // parameterised, not removed: signing with a key that does not match the TARGET measurement's
-    // baked pub still refuses.
-    expect_gov_pub: &[u8; 32],
+    // The role keys the target enclave bakes. Defaults (via the CLI) to the production baked
+    // authority; a test authority ONLY for a test measurement (M_test) with throwaway keys. Keeps
+    // the wrong-key self-check — it is parameterised, not removed: a key that is not a role of the
+    // TARGET measurement still refuses.
+    authority: &GovAuthority,
 ) -> Result<([u8; 32], [u8; 64])> {
     let set_hash = compute_set_hash(signers, quorum);
     let digest = compute_membership_descriptor_digest(
@@ -147,7 +145,7 @@ pub fn sign_descriptor(
         new_member_mrenclave,
     );
 
-    let sig = sign_raw_digest_with_gov_key(key_pem, &digest, expect_gov_pub)?;
+    let sig = sign_raw_digest_with_gov_key(key_pem, &digest, authority)?;
     Ok((digest, sig))
 }
 
@@ -158,7 +156,7 @@ pub fn sign_mrenclave_govern_descriptor(
     key_pem: &str,
     op: &crate::mrenclave_governance::GovernanceOp,
     gen: &crate::mrenclave_governance::GovContext,
-    expect_gov_pub: &[u8; 32],
+    authority: &GovAuthority,
 ) -> Result<([u8; 32], [u8; 64])> {
     let digest = crate::mrenclave_governance::compute_trusted_mrenclave_descriptor_digest(
         op.op,
@@ -168,7 +166,7 @@ pub fn sign_mrenclave_govern_descriptor(
         &op.prev_allowlist_hash,
         gen,
     );
-    let sig = sign_raw_digest_with_gov_key(key_pem, &digest, expect_gov_pub)?;
+    let sig = sign_raw_digest_with_gov_key(key_pem, &digest, authority)?;
     Ok((digest, sig))
 }
 
@@ -180,7 +178,7 @@ pub fn sign_unl_policy_descriptor(
     escrow: &[u8; 20],
     policy: &crate::unl_policy::UnlPolicyOp,
     gen: &crate::mrenclave_governance::GovContext,
-    expect_gov_pub: &[u8; 32],
+    authority: &GovAuthority,
 ) -> Result<([u8; 32], [u8; 64])> {
     let digest = crate::unl_policy::unl_policy_gov_descriptor_digest(
         escrow,
@@ -190,7 +188,7 @@ pub fn sign_unl_policy_descriptor(
         (policy.quorum_num, policy.quorum_den),
         gen,
     );
-    let sig = sign_raw_digest_with_gov_key(key_pem, &digest, expect_gov_pub)?;
+    let sig = sign_raw_digest_with_gov_key(key_pem, &digest, authority)?;
     Ok((digest, sig))
 }
 
@@ -199,31 +197,44 @@ pub fn sign_log_genesis_descriptor(
     key_pem: &str,
     g: &crate::log_genesis::Genesis,
     gen: &crate::mrenclave_governance::GovContext,
-    expect_gov_pub: &[u8; 32],
+    authority: &GovAuthority,
 ) -> Result<([u8; 32], [u8; 64])> {
     g.check_shape()?;
     let digest = g.digest(gen);
-    let sig = sign_raw_digest_with_gov_key(key_pem, &digest, expect_gov_pub)?;
+    let sig = sign_raw_digest_with_gov_key(key_pem, &digest, authority)?;
     Ok((digest, sig))
 }
 
-/// The one place the governance key signs: derive it, REFUSE unless it is the expected baked
-/// key, then RAW ed25519 over the 32-byte digest (what `crypto_ed25519_check` verifies).
+/// The ed25519 public key an OpenSSH role key file derives to.
+pub fn role_pub_of_key(key_pem: &str) -> Result<[u8; 32]> {
+    let seed = parse_openssh_ed25519_seed(key_pem)?;
+    Ok(SigningKey::from_bytes(&seed).verifying_key().to_bytes())
+}
+
+/// The one place a governance role key signs: derive it, REFUSE unless it is one of the
+/// authority's role keys, then RAW ed25519 over the 32-byte digest (what `crypto_ed25519_check`
+/// verifies). The output is ONE role's signature; a bundle needs `threshold` distinct roles.
 fn sign_raw_digest_with_gov_key(
     key_pem: &str,
     digest: &[u8; 32],
-    expect_gov_pub: &[u8; 32],
+    authority: &GovAuthority,
 ) -> Result<[u8; 64]> {
     let seed = parse_openssh_ed25519_seed(key_pem)?;
     let sk = SigningKey::from_bytes(&seed);
     let derived_pub = sk.verifying_key().to_bytes();
-    if derived_pub != *expect_gov_pub {
+    if authority.role_of(&derived_pub).is_none() {
         bail!(
-            "this key is NOT the expected governance key — its public key {} does not match the one \
-             the target enclave verifies against ({}). Refusing to sign; a signature by the wrong \
-             key would fail-close in every node's enclave.",
+            "this key is NOT the expected governance key — its public key {} is not one of the {} \
+             governance role key(s) the target enclave verifies against ({}). Refusing to sign; \
+             the enclave would not count this signature.",
             hex::encode(derived_pub),
-            hex::encode(expect_gov_pub)
+            authority.roles().len(),
+            authority
+                .roles()
+                .iter()
+                .map(hex::encode)
+                .collect::<Vec<_>>()
+                .join(", ")
         );
     }
     // RAW ed25519 over the 32-byte digest — exactly what crypto_ed25519_check verifies in-enclave.
@@ -242,6 +253,10 @@ mod tests {
             proposed_epoch: 7,
             prev_allowlist_hash: [0x22; 32],
         }
+    }
+
+    fn one(p: [u8; 32]) -> GovAuthority {
+        GovAuthority::new(vec![p], 1).unwrap()
     }
 
     const TEST_GEN: crate::mrenclave_governance::GovContext =
@@ -315,7 +330,7 @@ mod tests {
     /// — signing with the wrong key would fail-close in every enclave and read as "nobody signed".
     #[test]
     fn signing_refuses_a_non_governance_key() {
-        let seed = [0x9u8; 32]; // derives to some pub that is NOT BAKED_GOV_PUB
+        let seed = [0x9u8; 32]; // derives to some pub that is NOT a baked role key
         let pem = synth_openssh_key(&seed);
         let escrow = [0x10u8; 20];
         let prev = [0x20u8; 32];
@@ -339,7 +354,7 @@ mod tests {
             &signers,
             2,
             &member,
-            &BAKED_GOV_PUB,
+            &GovAuthority::baked(),
         )
         .expect_err("a non-governance key must be refused");
         assert!(
@@ -353,7 +368,7 @@ mod tests {
     #[test]
     fn signing_with_the_governance_key_produces_an_enclave_verifiable_sig() {
         use ed25519_dalek::{Signature, Verifier, VerifyingKey};
-        // Find the seed whose pub is BAKED_GOV_PUB? We don't have the private seed here (it is on
+        // Find the seed whose pub is a baked role key? We don't have the private seed here (it is on
         // the operator laptop). Instead, prove the PROPERTY generically: for ANY key, the emitted
         // signature verifies under that key's derived pub over the digest. The baked-pub gate is
         // covered by the refusal test above; here we cover the sign/verify round-trip by
@@ -389,7 +404,7 @@ mod tests {
         let pem = synth_openssh_key(&seed);
         let derived = SigningKey::from_bytes(&seed).verifying_key().to_bytes();
         let (digest, sig) =
-            sign_mrenclave_govern_descriptor(&pem, &test_op(1), &TEST_GEN, &derived)
+            sign_mrenclave_govern_descriptor(&pem, &test_op(1), &TEST_GEN, &one(derived))
                 .expect("the expected key must sign");
         assert_eq!(
             digest,
@@ -455,7 +470,7 @@ mod tests {
             quorum_den: 6,
         };
         let (digest, sig) =
-            sign_unl_policy_descriptor(&pem, &[0x33; 20], &policy, &TEST_GEN, &derived)
+            sign_unl_policy_descriptor(&pem, &[0x33; 20], &policy, &TEST_GEN, &one(derived))
                 .expect("the expected key must sign");
         let vk = VerifyingKey::from_bytes(&derived).unwrap();
         assert!(vk.verify(&digest, &Signature::from_bytes(&sig)).is_ok());
@@ -470,20 +485,64 @@ mod tests {
         );
         assert!(vk.verify(&moved, &Signature::from_bytes(&sig)).is_err());
         // And a non-governance key is refused before signing.
-        assert!(
-            sign_unl_policy_descriptor(&pem, &[0x33; 20], &policy, &TEST_GEN, &BAKED_GOV_PUB)
-                .is_err()
-        );
+        assert!(sign_unl_policy_descriptor(
+            &pem,
+            &[0x33; 20],
+            &policy,
+            &TEST_GEN,
+            &GovAuthority::baked()
+        )
+        .is_err());
     }
 
     #[test]
     fn mrenclave_govern_descriptor_refuses_a_non_governance_key() {
         let pem = synth_openssh_key(&[0x42u8; 32]);
-        let err = sign_mrenclave_govern_descriptor(&pem, &test_op(1), &TEST_GEN, &BAKED_GOV_PUB)
-            .expect_err("a non-governance key must be refused");
+        let err =
+            sign_mrenclave_govern_descriptor(&pem, &test_op(1), &TEST_GEN, &GovAuthority::baked())
+                .expect_err("a non-governance key must be refused");
         assert!(
             err.to_string().contains("NOT the expected governance key"),
             "{err}"
+        );
+    }
+
+    /// Per-role signing for a 2-of-3 authority: each role key signs (the self-check accepts any
+    /// ROLE), a non-role key is refused, and two role outputs combine into a bundle that passes
+    /// the same verify the consumers run; one role's output alone does not.
+    #[test]
+    fn each_role_signs_its_own_share_and_two_combine() {
+        let seeds = [[0x31u8; 32], [0x32u8; 32], [0x33u8; 32]];
+        let pubs: Vec<[u8; 32]> = seeds
+            .iter()
+            .map(|s| SigningKey::from_bytes(s).verifying_key().to_bytes())
+            .collect();
+        let auth = GovAuthority::new(pubs.clone(), 2).unwrap();
+        let mut parts = Vec::new();
+        for (i, s) in seeds.iter().enumerate() {
+            let pem = synth_openssh_key(s);
+            assert_eq!(role_pub_of_key(&pem).unwrap(), pubs[i]);
+            let (d, sig) =
+                sign_mrenclave_govern_descriptor(&pem, &test_op(1), &TEST_GEN, &auth).unwrap();
+            parts.push(crate::gov_authority::RoleSig {
+                role_pub: pubs[i],
+                digest: d,
+                sig,
+            });
+        }
+        let d = parts[0].digest;
+        assert!(
+            auth.verify(&d, &parts[0].sig).is_err(),
+            "one role is not enough"
+        );
+        let (_, bundle, roles) =
+            crate::gov_authority::combine(&auth, Some(&d), &parts[1..]).unwrap();
+        assert_eq!(roles, vec![1, 2]);
+        assert!(auth.verify(&d, &bundle).is_ok());
+        // a key outside the three roles is refused before it signs
+        let stranger = synth_openssh_key(&[0x39u8; 32]);
+        assert!(
+            sign_mrenclave_govern_descriptor(&stranger, &test_op(1), &TEST_GEN, &auth).is_err()
         );
     }
 }
