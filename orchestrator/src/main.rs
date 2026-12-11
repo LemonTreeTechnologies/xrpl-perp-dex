@@ -53,6 +53,7 @@ mod membership_http;
 mod membership_projection;
 mod membership_submit;
 mod membership_sync;
+mod mesh_attest; // peer-mesh attestation freshness: challenge-response bookkeeping
 mod mrenclave_governance;
 mod node_deploy;
 mod operator_roster; // authority model B: per-operator roster gating the admin surface
@@ -111,7 +112,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
 use crate::api::AppState;
 use crate::perp_client::PerpClient;
@@ -2710,47 +2711,239 @@ async fn main() -> Result<()> {
         }
     }
 
-    // Spawn Path A peer-quote verifier — received announcements are
-    // passed to /v1/pool/attest/verify-peer-quote to populate the
-    // enclave's attest cache.
+    // Spawn the Path A peer-attestation task (challenge-response, see
+    // p2p::PeerQuoteMessage). It handles all three message kinds:
+    //   Announce  → ask OUR enclave for a single-use nonce for that peer, publish Challenge
+    //               (legacy fallback when our enclave predates challenges: verify the
+    //               announced quote as before);
+    //   Challenge → if addressed to one of OUR group identities, quote over the nonce,
+    //               publish Response;
+    //   Response  → if it answers a challenge WE issued, verify it with that nonce,
+    //               which populates the enclave's attest cache.
     // REQ-β3.2c-impl (X-β3.2c-7): shared record of each DCAP-verified peer's
-    // advertised current epoch. Written by the peer-quote verifier below (ONLY on
-    // a verified quote), read by the newcomer join-brain as its independent
-    // "current epoch" reference to reject a stale bundle. Held here so the join
-    // task (wired next) shares the same instance the verifier populates.
+    // advertised current epoch. Written by this task (ONLY on a verified quote),
+    // read by the newcomer join-brain as its independent "current epoch"
+    // reference to reject a stale bundle.
     let observed_epochs = Arc::new(bootstrap_join::ObservedPeerEpochs::new());
     let observed_for_verifier = observed_epochs.clone();
     let verifier_client = pool_path_a_client::PoolPathAClient::new(&cli.enclave_url)?;
+    let mesh_pub_tx = peer_quote_pub_tx.clone();
+    // This node's attestable identities, one per configured Path A group: the
+    // enclave that answers challenges for it, and its epoch source (as the announcer).
+    let mut mesh_provers = Vec::new();
+    for group in shard_router.path_a_groups() {
+        let admin_base = group
+            .enclave_url
+            .trim_end_matches('/')
+            .trim_end_matches("/v1")
+            .trim_end_matches('/')
+            .to_string();
+        mesh_provers.push((
+            group.shard_id,
+            mesh_attest::norm(&group.group_id_hex),
+            pool_path_a_client::PoolPathAClient::new(&group.enclave_url)?,
+            membership_http::HttpEpochDigestSource::new(
+                http_helpers::loopback_http_client(Duration::from_secs(30))?,
+                admin_base,
+            ),
+        ));
+    }
     let _peer_quote_verifier = tokio::spawn(async move {
-        while let Some(p2p::PeerQuoteMessage::Announce {
-            peer_pubkey,
-            shard_id,
-            group_id,
-            quote,
-            timestamp: _,
-            authority_epoch,
-        }) = peer_quote_in_rx.recv().await
-        {
+        use membership_coordinator::EpochDigestSource;
+        use p2p::PeerQuoteMessage as M;
+        let mut outstanding = mesh_attest::Outstanding::default();
+        let mut challenge_gate = mesh_attest::RateGate::default();
+        let mut quote_gate = mesh_attest::RateGate::default();
+        while let Some(msg) = peer_quote_in_rx.recv().await {
             let now_ts = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs())
                 .unwrap_or(0);
-            match verifier_client
-                .attest_verify_peer_quote(&quote, &peer_pubkey, shard_id, &group_id, now_ts)
-                .await
-            {
-                Ok(Some(mre)) => {
-                    // X-β3.2c-7: record the epoch ONLY for a peer whose quote
-                    // verified (admit()-passed → in peer_attest_cache), so a
-                    // debug / wrong-MRENCLAVE peer cannot inject an epoch.
-                    observed_for_verifier.record(&peer_pubkey, authority_epoch);
-                    info!(peer_pubkey = %peer_pubkey, mrenclave = %mre, epoch = authority_epoch, "verified peer quote")
+            let now = Instant::now();
+            match msg {
+                M::Announce {
+                    peer_pubkey,
+                    shard_id,
+                    group_id,
+                    quote,
+                    timestamp: _,
+                    authority_epoch,
+                } => {
+                    let key = mesh_attest::PeerKey::new(&peer_pubkey, shard_id, &group_id);
+                    let gate_key = format!("{}/{}/{}", key.peer_pubkey, shard_id, key.group_id);
+                    if !challenge_gate.allow(&gate_key, now) {
+                        continue;
+                    }
+                    match verifier_client
+                        .attest_mesh_challenge(&key.peer_pubkey, shard_id, &key.group_id, now_ts)
+                        .await
+                    {
+                        Ok(Some(nonce)) => {
+                            let my_pk = match verifier_client.ecdh_pubkey().await {
+                                Ok(pk) => mesh_attest::norm(&pk),
+                                Err(e) => {
+                                    warn!("mesh attest: local ecdh_pubkey failed: {:#}", e);
+                                    continue;
+                                }
+                            };
+                            outstanding.record(key.clone(), &nonce, now);
+                            let ch = M::Challenge {
+                                verifier_pubkey: my_pk,
+                                peer_pubkey: key.peer_pubkey.clone(),
+                                shard_id,
+                                group_id: key.group_id.clone(),
+                                nonce,
+                            };
+                            if mesh_pub_tx.send(ch).await.is_err() {
+                                warn!("mesh attest: publish channel closed");
+                                break;
+                            }
+                            debug!(peer_pubkey = %key.peer_pubkey, "issued attestation challenge");
+                        }
+                        Ok(None) => {
+                            // Our enclave predates challenge-response: the legacy flow.
+                            if quote.is_empty() {
+                                debug!(peer_pubkey = %peer_pubkey, "announce without a legacy quote; nothing to verify");
+                                continue;
+                            }
+                            match verifier_client
+                                .attest_verify_peer_quote(
+                                    &quote,
+                                    &peer_pubkey,
+                                    shard_id,
+                                    &group_id,
+                                    now_ts,
+                                    None,
+                                )
+                                .await
+                            {
+                                Ok(Some(mre)) => {
+                                    observed_for_verifier.record(&peer_pubkey, authority_epoch);
+                                    info!(peer_pubkey = %peer_pubkey, mrenclave = %mre, epoch = authority_epoch, "verified peer quote (legacy)")
+                                }
+                                Ok(None) => {
+                                    warn!(peer_pubkey = %peer_pubkey, "peer quote verification refused (403)")
+                                }
+                                Err(e) => {
+                                    warn!(peer_pubkey = %peer_pubkey, "peer quote verify error: {:#}", e)
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            warn!(peer_pubkey = %peer_pubkey, "mesh attest: challenge issue failed: {:#}", e)
+                        }
+                    }
                 }
-                Ok(None) => {
-                    warn!(peer_pubkey = %peer_pubkey, "peer quote verification refused (403)")
+                M::Challenge {
+                    verifier_pubkey,
+                    peer_pubkey,
+                    shard_id,
+                    group_id,
+                    nonce,
+                } => {
+                    let group_id = mesh_attest::norm(&group_id);
+                    let Some((_, _, client, epoch_src)) = mesh_provers
+                        .iter()
+                        .find(|(s, g, _, _)| *s == shard_id && *g == group_id)
+                    else {
+                        continue;
+                    };
+                    let my_pk = match client.ecdh_pubkey().await {
+                        Ok(pk) => mesh_attest::norm(&pk),
+                        Err(e) => {
+                            warn!(shard_id, "mesh attest: local ecdh_pubkey failed: {:#}", e);
+                            continue;
+                        }
+                    };
+                    if mesh_attest::norm(&peer_pubkey) != my_pk {
+                        continue; // addressed to another node
+                    }
+                    let nonce = mesh_attest::norm(&nonce);
+                    if nonce.len() != 64 || !nonce.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        warn!("mesh attest: malformed challenge nonce dropped");
+                        continue;
+                    }
+                    let verifier_pubkey = mesh_attest::norm(&verifier_pubkey);
+                    if !quote_gate.allow(&verifier_pubkey, now) {
+                        debug!(verifier = %verifier_pubkey, "mesh attest: challenge rate-limited");
+                        continue;
+                    }
+                    let quote = match client
+                        .attestation_quote_mesh_nonce(shard_id, &group_id, &nonce)
+                        .await
+                    {
+                        Ok(q) => q,
+                        Err(e) => {
+                            warn!(shard_id, "mesh attest: challenged quote failed: {:#}", e);
+                            continue;
+                        }
+                    };
+                    let authority_epoch =
+                        epoch_src.current_epoch().await.map(|(e, _)| e).unwrap_or(0);
+                    let resp = M::Response {
+                        peer_pubkey: my_pk,
+                        verifier_pubkey,
+                        shard_id,
+                        group_id,
+                        nonce,
+                        quote,
+                        authority_epoch,
+                    };
+                    if mesh_pub_tx.send(resp).await.is_err() {
+                        warn!("mesh attest: publish channel closed");
+                        break;
+                    }
                 }
-                Err(e) => {
-                    warn!(peer_pubkey = %peer_pubkey, "peer quote verify error: {:#}", e)
+                M::Response {
+                    peer_pubkey,
+                    verifier_pubkey,
+                    shard_id,
+                    group_id,
+                    nonce,
+                    quote,
+                    authority_epoch,
+                } => {
+                    let key = mesh_attest::PeerKey::new(&peer_pubkey, shard_id, &group_id);
+                    if !outstanding.answers(&key, &nonce, now) {
+                        continue; // not an answer to a challenge of ours
+                    }
+                    let addressed_to_us = match verifier_client.ecdh_pubkey().await {
+                        Ok(pk) => mesh_attest::norm(&pk) == mesh_attest::norm(&verifier_pubkey),
+                        Err(e) => {
+                            warn!("mesh attest: local ecdh_pubkey failed: {:#}", e);
+                            false
+                        }
+                    };
+                    if !addressed_to_us {
+                        continue;
+                    }
+                    let nonce = mesh_attest::norm(&nonce);
+                    match verifier_client
+                        .attest_verify_peer_quote(
+                            &quote,
+                            &key.peer_pubkey,
+                            shard_id,
+                            &key.group_id,
+                            now_ts,
+                            Some(&nonce),
+                        )
+                        .await
+                    {
+                        Ok(Some(mre)) => {
+                            outstanding.complete(&key, &nonce);
+                            // X-β3.2c-7: record the epoch ONLY for a peer whose quote
+                            // verified (admit()-passed → in peer_attest_cache), so a
+                            // debug / wrong-MRENCLAVE peer cannot inject an epoch.
+                            observed_for_verifier.record(&key.peer_pubkey, authority_epoch);
+                            info!(peer_pubkey = %key.peer_pubkey, mrenclave = %mre, epoch = authority_epoch, "verified peer quote (challenged)")
+                        }
+                        Ok(None) => {
+                            warn!(peer_pubkey = %key.peer_pubkey, "peer quote verification refused (403)")
+                        }
+                        Err(e) => {
+                            warn!(peer_pubkey = %key.peer_pubkey, "peer quote verify error: {:#}", e)
+                        }
+                    }
                 }
             }
         }
@@ -2821,11 +3014,14 @@ async fn main() -> Result<()> {
                         continue;
                     }
                 };
+                // The legacy nonce-less quote, made only by an enclave that predates
+                // challenge-response; a current enclave answers "retired" and the
+                // announce carries just the pubkey (peers then challenge us).
                 let quote = match announcer_client
                     .attestation_quote_ecdh_identity(shard_id, &group_id)
                     .await
                 {
-                    Ok(v) => v,
+                    Ok(v) => v.unwrap_or_default(),
                     Err(e) => {
                         warn!(shard_id, "announcer attestation_quote failed: {:#}", e);
                         continue;

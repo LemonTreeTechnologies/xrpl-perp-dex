@@ -948,12 +948,24 @@ impl LocalSigner {
 
 // ── Path A: peer DCAP quote exchange ────────────────────────────
 
-/// Path A peer-quote announcement. Published by each operator on ECDH
-/// identity load/rotation and re-broadcast periodically (attest cache TTL
-/// is 5 min → re-announce every ~4 min). Receivers pass `quote_hex` +
-/// `peer_pubkey_hex` to `/v1/pool/attest/verify-peer-quote`; success
-/// populates the local enclave's attest cache so subsequent v2 share
-/// export/import requests for this peer succeed.
+/// Path A peer attestation over the mesh (topic `peer_quote`).
+///
+/// Challenge-response (attestation freshness): a peer advertises its ECDH
+/// pubkey with `Announce` every ~4 min (attest cache TTL is 5 min). Each
+/// receiver asks its OWN enclave for a single-use nonce for that peer and
+/// publishes `Challenge`; the challenged peer's enclave quotes over
+/// (pubkey, shard, group, nonce) and the peer publishes `Response`; the
+/// challenger passes it with the nonce to `/v1/pool/attest/verify-peer-quote`.
+/// Success populates the local enclave's attest cache so v2 share
+/// export/import for this peer succeeds. A quote is therefore only ever
+/// accepted against a nonce the verifier chose after asking.
+///
+/// Compatibility: an enclave that predates challenge-response has no
+/// challenge route; against it the receiver falls back to verifying the
+/// quote carried in `Announce` (the legacy flow). A current enclave no
+/// longer produces that quote, so its `Announce.quote` is empty. Nodes on
+/// an older orchestrator ignore the `Challenge`/`Response` variants
+/// (unknown `type`, dropped with a warning).
 ///
 /// All hex is lowercase with no `0x` prefix.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -966,7 +978,9 @@ pub enum PeerQuoteMessage {
         shard_id: u32,
         /// 32-byte FROST group_id this quote binds to.
         group_id: String,
-        /// Raw DCAP quote bytes.
+        /// Raw DCAP quote bytes of the legacy (nonce-less) identity quote, or
+        /// empty when the sender's enclave makes only challenged quotes.
+        #[serde(default)]
         quote: String,
         /// Announcement wall-clock (sender side). Used only for staleness
         /// log filtering; the enclave uses its own `now_ts` on verify.
@@ -981,6 +995,42 @@ pub enum PeerQuoteMessage {
         #[serde(default)]
         authority_epoch: u64,
     },
+    /// A verifier asks `peer_pubkey` to quote over `nonce` (issued by the
+    /// verifier's enclave for exactly that peer, single use).
+    Challenge {
+        /// The challenger's ECDH identity pubkey (the response is addressed to it).
+        verifier_pubkey: String,
+        /// The challenged peer's ECDH identity pubkey.
+        peer_pubkey: String,
+        shard_id: u32,
+        group_id: String,
+        /// 32-byte nonce.
+        nonce: String,
+    },
+    /// The challenged peer's quote over (its pubkey, shard, group, nonce).
+    Response {
+        peer_pubkey: String,
+        verifier_pubkey: String,
+        shard_id: u32,
+        group_id: String,
+        nonce: String,
+        /// Raw DCAP quote bytes.
+        quote: String,
+        /// As in `Announce`: recorded only once this quote verifies.
+        #[serde(default)]
+        authority_epoch: u64,
+    },
+}
+
+impl PeerQuoteMessage {
+    /// Short label for logs.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            PeerQuoteMessage::Announce { .. } => "announce",
+            PeerQuoteMessage::Challenge { .. } => "challenge",
+            PeerQuoteMessage::Response { .. } => "response",
+        }
+    }
 }
 
 // ── Path A: v2 FROST share transport ────────────────────────────
@@ -4895,12 +4945,7 @@ impl P2PNode {
                         match self.swarm.behaviour_mut().gossipsub
                             .publish(self.peer_quote_topic.clone(), data) {
                             Ok(_) => {
-                                let PeerQuoteMessage::Announce { ref peer_pubkey, shard_id, .. } = msg;
-                                info!(
-                                    peer_pubkey = %peer_pubkey,
-                                    shard_id = shard_id,
-                                    "published peer-quote announcement"
-                                );
+                                debug!(kind = msg.kind(), "published peer-quote message");
                             }
                             Err(e) => warn!("peer-quote publish failed: {:#}", e),
                         }
