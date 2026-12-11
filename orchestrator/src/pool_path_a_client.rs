@@ -104,21 +104,51 @@ impl PoolPathAClient {
     // ── DCAP quote of this enclave's ECDH identity ──────────────
 
     /// `POST /v1/pool/attestation-quote` with `{purpose: "ecdh_identity", shard_id, group_id}` —
-    /// returns the full DCAP quote bytes (lowercase hex, no `0x`). The enclave fills `report_data` itself
-    /// with its ECDH identity bound to `(shard_id, group_id)` (the value `ecdh_report_data` reports);
-    /// the receiver's `verify_peer_quote` recomputes that formula from the announced pubkey and binds.
+    /// the legacy identity quote WITHOUT a verifier nonce (lowercase hex, no `0x`). Only an enclave
+    /// that predates the challenge-response mesh attestation makes it; a current enclave answers 410,
+    /// returned here as `Ok(None)` so the announcer can still advertise its pubkey.
     pub async fn attestation_quote_ecdh_identity(
         &self,
         shard_id: u32,
         group_id_hex: &str,
+    ) -> Result<Option<String>> {
+        let body = serde_json::json!({
+            "purpose": "ecdh_identity",
+            "shard_id": shard_id,
+            "group_id": group_id_hex,
+        });
+        let url = format!("{}{}", self.base_url, "/pool/attestation-quote");
+        let resp = self.client.post(&url).json(&body).send().await?;
+        if resp.status().as_u16() == 410 {
+            return Ok(None);
+        }
+        let v: Value = resp.error_for_status()?.json().await?;
+        Ok(Some(
+            v["quote_hex"]
+                .as_str()
+                .context("pool/attestation-quote: missing quote_hex field")?
+                .trim_start_matches("0x")
+                .to_lowercase(),
+        ))
+    }
+
+    /// `POST /v1/pool/attestation-quote` with `{purpose: "ecdh_identity_nonce", shard_id, group_id,
+    /// nonce}` — this enclave's ECDH identity bound to `(shard_id, group_id)` AND to a verifier's
+    /// 32-byte challenge `nonce` (hex). The enclave computes `report_data` itself.
+    pub async fn attestation_quote_mesh_nonce(
+        &self,
+        shard_id: u32,
+        group_id_hex: &str,
+        nonce_hex: &str,
     ) -> Result<String> {
         let v = self
             .post(
                 "/pool/attestation-quote",
                 serde_json::json!({
-                    "purpose": "ecdh_identity",
+                    "purpose": "ecdh_identity_nonce",
                     "shard_id": shard_id,
                     "group_id": group_id_hex,
+                    "nonce": nonce_hex,
                 }),
             )
             .await?;
@@ -129,6 +159,37 @@ impl PoolPathAClient {
             .to_lowercase())
     }
 
+    /// `POST /v1/pool/attest/mesh-challenge` — the local enclave opens a single-use challenge for
+    /// `(shard_id, group_id, peer_pubkey)` and returns its 32-byte nonce (hex, no `0x`).
+    /// `Ok(None)` on 404: the enclave predates challenge-response attestation.
+    pub async fn attest_mesh_challenge(
+        &self,
+        peer_pubkey_hex: &str,
+        shard_id: u32,
+        group_id_hex: &str,
+        now_ts: u64,
+    ) -> Result<Option<String>> {
+        let body = serde_json::json!({
+            "peer_pubkey": peer_pubkey_hex,
+            "shard_id": shard_id,
+            "group_id": group_id_hex,
+            "now_ts": now_ts,
+        });
+        let url = format!("{}{}", self.base_url, "/pool/attest/mesh-challenge");
+        let resp = self.client.post(&url).json(&body).send().await?;
+        if resp.status().as_u16() == 404 {
+            return Ok(None);
+        }
+        let v: Value = resp.error_for_status()?.json().await?;
+        Ok(Some(
+            v["nonce"]
+                .as_str()
+                .context("pool/attest/mesh-challenge: missing nonce field")?
+                .trim_start_matches("0x")
+                .to_lowercase(),
+        ))
+    }
+
     // ── Peer attestation ────────────────────────────────────────
 
     /// `POST /v1/pool/attest/verify-peer-quote` — verifies `quote` binds to
@@ -137,6 +198,9 @@ impl PoolPathAClient {
     /// Returns `Ok(None)` on 403 refusal.
     /// `expiration_check_date` defaults to `now_ts`, `qve_isvsvn_threshold` to
     /// `0` server-side — not exposed here to keep the call site readable.
+    /// `challenge_nonce_hex`: the nonce this node's enclave issued for the peer
+    /// (`attest_mesh_challenge`); a current enclave requires it, `None` is only for
+    /// an enclave that predates challenge-response attestation.
     pub async fn attest_verify_peer_quote(
         &self,
         quote_hex: &str,
@@ -144,14 +208,18 @@ impl PoolPathAClient {
         shard_id: u32,
         group_id_hex: &str,
         now_ts: u64,
+        challenge_nonce_hex: Option<&str>,
     ) -> Result<Option<String>> {
-        let body = serde_json::json!({
+        let mut body = serde_json::json!({
             "quote": quote_hex,
             "peer_pubkey": peer_pubkey_hex,
             "shard_id": shard_id,
             "group_id": group_id_hex,
             "now_ts": now_ts,
         });
+        if let Some(n) = challenge_nonce_hex {
+            body["challenge_nonce"] = serde_json::Value::String(n.to_string());
+        }
         let url = format!("{}{}", self.base_url, "/pool/attest/verify-peer-quote");
         let resp = self.client.post(&url).json(&body).send().await?;
         if resp.status().as_u16() == 403 {
@@ -438,6 +506,10 @@ mod tests {
             )
             .route("/v1/pool/attest/peer-lookup", post(mock_attest_peer_lookup))
             .route(
+                "/v1/pool/attest/mesh-challenge",
+                post(mock_attest_mesh_challenge),
+            )
+            .route(
                 "/v1/pool/frost/share-export-v2",
                 post(mock_frost_share_export_v2),
             )
@@ -474,22 +546,47 @@ mod tests {
 
     async fn mock_attestation_quote(AxumJson(body): AxumJson<Value>) -> AxumJson<Value> {
         // Wire contract: an identity quote names its purpose and binding, and carries no report bytes.
-        assert_eq!(
-            body.get("purpose").and_then(|v| v.as_str()),
-            Some("ecdh_identity")
-        );
+        let purpose = body.get("purpose").and_then(|v| v.as_str());
+        assert!(matches!(
+            purpose,
+            Some("ecdh_identity") | Some("ecdh_identity_nonce")
+        ));
         assert!(body.get("shard_id").and_then(|v| v.as_u64()).is_some());
         assert!(body.get("group_id").and_then(|v| v.as_str()).is_some());
         assert!(body.get("user_data").is_none());
+        let fill = if purpose == Some("ecdh_identity_nonce") {
+            assert_eq!(
+                body.get("nonce").and_then(|v| v.as_str()).map(str::len),
+                Some(64)
+            );
+            "23"
+        } else {
+            assert!(body.get("nonce").is_none());
+            "22"
+        };
         AxumJson(json!({
             "status": "success",
-            "quote_hex": "0x".to_string() + &"22".repeat(64),
+            "quote_hex": "0x".to_string() + &fill.repeat(64),
         }))
+    }
+
+    async fn mock_attest_mesh_challenge(AxumJson(body): AxumJson<Value>) -> AxumJson<Value> {
+        for f in ["peer_pubkey", "shard_id", "group_id", "now_ts"] {
+            assert!(body.get(f).is_some(), "missing required field: {f}");
+        }
+        AxumJson(json!({ "status": "success", "nonce": "0x".to_string() + &"6e".repeat(32) }))
     }
 
     async fn mock_attest_verify_peer_quote(AxumJson(body): AxumJson<Value>) -> AxumJson<Value> {
         // Wire contract: every required field present.
-        for f in ["quote", "peer_pubkey", "shard_id", "group_id", "now_ts"] {
+        for f in [
+            "quote",
+            "peer_pubkey",
+            "shard_id",
+            "group_id",
+            "now_ts",
+            "challenge_nonce",
+        ] {
             assert!(body.get(f).is_some(), "missing required field: {f}");
         }
         AxumJson(json!({
@@ -587,7 +684,64 @@ mod tests {
             .attestation_quote_ecdh_identity(0, &"a".repeat(64))
             .await
             .unwrap();
-        assert_eq!(q, "22".repeat(64), "lowercase hex, no 0x");
+        assert_eq!(
+            q.as_deref(),
+            Some("22".repeat(64).as_str()),
+            "lowercase hex, no 0x"
+        );
+    }
+
+    #[tokio::test]
+    async fn attestation_quote_mesh_nonce_round_trip() {
+        let (addr, _h) = spawn_mock().await;
+        let c = PoolPathAClient::new(&format!("http://{addr}/v1")).unwrap();
+        let q = c
+            .attestation_quote_mesh_nonce(3, &"a".repeat(64), &"5e".repeat(32))
+            .await
+            .unwrap();
+        assert_eq!(q, "23".repeat(64));
+    }
+
+    #[tokio::test]
+    async fn retired_identity_quote_is_none_not_error() {
+        // A current enclave answers 410 for the nonce-less identity quote.
+        let app = Router::new().route(
+            "/v1/pool/attestation-quote",
+            post(|| async { (axum::http::StatusCode::GONE, "retired") }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _h = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let c = PoolPathAClient::new(&format!("http://{addr}/v1")).unwrap();
+        assert_eq!(
+            c.attestation_quote_ecdh_identity(0, &"a".repeat(64))
+                .await
+                .unwrap(),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn mesh_challenge_round_trip_and_absent_route() {
+        let (addr, _h) = spawn_mock().await;
+        let c = PoolPathAClient::new(&format!("http://{addr}/v1")).unwrap();
+        let n = c
+            .attest_mesh_challenge("02aa", 0, &"b".repeat(64), 1234567890)
+            .await
+            .unwrap();
+        assert_eq!(n.as_deref(), Some("6e".repeat(32).as_str()));
+        // An enclave that predates the route answers 404 → None (legacy path), not an error.
+        let app = Router::new();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = listener.local_addr().unwrap();
+        let _h2 = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let c2 = PoolPathAClient::new(&format!("http://{addr2}/v1")).unwrap();
+        assert_eq!(
+            c2.attest_mesh_challenge("02aa", 0, &"b".repeat(64), 1)
+                .await
+                .unwrap(),
+            None
+        );
     }
 
     #[tokio::test]
@@ -595,7 +749,14 @@ mod tests {
         let (addr, _h) = spawn_mock().await;
         let c = PoolPathAClient::new(&format!("http://{addr}/v1")).unwrap();
         let mre = c
-            .attest_verify_peer_quote("0xdeadbeef", "0x02aa", 0, &"b".repeat(64), 1234567890)
+            .attest_verify_peer_quote(
+                "0xdeadbeef",
+                "0x02aa",
+                0,
+                &"b".repeat(64),
+                1234567890,
+                Some(&"6e".repeat(32)),
+            )
             .await
             .unwrap();
         assert!(mre.is_some());
