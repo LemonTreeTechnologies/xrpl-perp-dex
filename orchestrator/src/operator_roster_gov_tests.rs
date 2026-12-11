@@ -202,3 +202,181 @@ fn load_baked_refuses_a_bundle_of_test_roles() {
     std::fs::write(&sp, all).unwrap();
     assert!(load_baked(&rp, &sp, None, ESCROW, None).is_err());
 }
+
+/// The SIM harness test roles (`gov_authority_sim_test.h`: three PUBLIC keys at threshold 2) through the
+/// operator wrapper: `gov-roles.sh sign-roster` per role, `combine-roster`, then the loader under that
+/// authority. Full-capture break-test: one role (k - 1), the same role twice, one role + a foreign key and
+/// one role twice + a foreign key are refused; two distinct roles load.
+#[test]
+fn sim_test_roles_through_gov_roles_sh() {
+    use base64::Engine;
+    use ed25519_dalek::SigningKey;
+    use sha2::{Digest, Sha256};
+    use std::os::unix::fs::PermissionsExt;
+    if unavailable() {
+        return;
+    }
+    fn ssh_str(out: &mut Vec<u8>, b: &[u8]) {
+        out.extend_from_slice(&(b.len() as u32).to_be_bytes());
+        out.extend_from_slice(b);
+    }
+    // A role dir as `gov-roles.sh init` lays it out, for a key derived from a PUBLIC string.
+    let make = |base: &std::path::Path, name: &str, label: &str| -> (std::path::PathBuf, Role) {
+        let seed: [u8; 32] = Sha256::digest(label.as_bytes()).into();
+        let pk = SigningKey::from_bytes(&seed).verifying_key().to_bytes();
+        let mut pubblob = Vec::new();
+        ssh_str(&mut pubblob, b"ssh-ed25519");
+        ssh_str(&mut pubblob, &pk);
+        let mut sec = vec![9u8; 8];
+        ssh_str(&mut sec, b"ssh-ed25519");
+        ssh_str(&mut sec, &pk);
+        ssh_str(&mut sec, &[seed.as_slice(), pk.as_slice()].concat());
+        ssh_str(&mut sec, name.as_bytes());
+        let mut pad = 1u8;
+        while sec.len() % 8 != 0 {
+            sec.push(pad);
+            pad += 1;
+        }
+        let mut blob = b"openssh-key-v1\0".to_vec();
+        ssh_str(&mut blob, b"none");
+        ssh_str(&mut blob, b"none");
+        ssh_str(&mut blob, b"");
+        blob.extend_from_slice(&1u32.to_be_bytes());
+        ssh_str(&mut blob, &pubblob);
+        ssh_str(&mut blob, &sec);
+        let b64 = base64::engine::general_purpose::STANDARD;
+        let d = base.join(name);
+        std::fs::create_dir_all(&d).unwrap();
+        let key = d.join("gov-role.key");
+        let body: Vec<String> = b64
+            .encode(&blob)
+            .as_bytes()
+            .chunks(70)
+            .map(|c| String::from_utf8(c.to_vec()).unwrap())
+            .collect();
+        std::fs::write(
+            &key,
+            format!(
+                "-----BEGIN OPENSSH PRIVATE KEY-----\n{}\n-----END OPENSSH PRIVATE KEY-----\n",
+                body.join("\n")
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::write(
+            d.join("gov-role.key.pub"),
+            format!("ssh-ed25519 {} {name}\n", b64.encode(&pubblob)),
+        )
+        .unwrap();
+        (d, Role { key, raw: pk })
+    };
+    let d = tempfile::tempdir().unwrap();
+    let roles: Vec<(std::path::PathBuf, Role)> = (1..=3)
+        .map(|i| {
+            make(
+                d.path(),
+                &format!("gov-role-{i}"),
+                &format!("PERP SIM HARNESS GOVERNANCE ROLE {i} - PUBLIC, NOT A REAL KEY"),
+            )
+        })
+        .collect();
+    let (_, foreign) = make(
+        d.path(),
+        "not-a-role",
+        "PERP SIM HARNESS - NOT A GOVERNANCE ROLE - PUBLIC, NOT A REAL KEY",
+    );
+    // The keys the enclave SIM build bakes (gov_authority_sim_test.h), at its threshold.
+    let pinned = [
+        "07c243cb861ec5a736182cfa811390feb5a93e77d387f793c50a98e587c07554",
+        "9f76eb05d1390d94fae4d580e5376be34db4d42935b25c8469921466f3df9ba5",
+        "7d5ca002c2301c72286be8e5ff4cf5277f7662d48e60a252fa5eb6486736c6b7",
+    ];
+    for (i, (_, r)) in roles.iter().enumerate() {
+        assert_eq!(hex::encode(r.raw), pinned[i], "SIM role {}", i + 1);
+    }
+    let auth = GovAuthority::new(roles.iter().map(|(_, r)| r.raw).collect(), 2).unwrap();
+
+    let bytes = roster(7);
+    let rp = d.path().join("cluster_roster.v7.toml");
+    std::fs::write(&rp, &bytes).unwrap();
+    let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../scripts/gov-roles.sh");
+    let wrap = |args: &[&std::ffi::OsStr]| {
+        let o = Command::new("bash")
+            .arg(&script)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            o.status.success(),
+            "gov-roles.sh {args:?}: {}{}",
+            String::from_utf8_lossy(&o.stdout),
+            String::from_utf8_lossy(&o.stderr)
+        );
+    };
+    let sign_role = |i: usize| {
+        wrap(&[
+            "sign-roster".as_ref(),
+            "--role-dir".as_ref(),
+            roles[i].0.as_os_str(),
+            "--roster".as_ref(),
+            rp.as_os_str(),
+        ])
+    };
+    let combined = || {
+        wrap(&[
+            "combine-roster".as_ref(),
+            "--roster".as_ref(),
+            rp.as_os_str(),
+        ]);
+        load_bytes_with_authority(
+            &bytes,
+            &d.path().join("cluster_roster.v7.toml.sig"),
+            &auth,
+            ESCROW,
+            None,
+        )
+    };
+    let block = |i: usize| {
+        std::fs::read_to_string(
+            d.path()
+                .join(format!("cluster_roster.v7.toml.gov-role-{}.rolesig", i + 1)),
+        )
+        .unwrap()
+    };
+
+    // Role 1 only, through the wrapper: k - 1.
+    sign_role(0);
+    assert!(combined().is_err(), "role 1 alone (k-1) must not load");
+    let s1 = block(0);
+    let sf = sign(&foreign, &bytes, ROSTER_NAMESPACE, d.path());
+    assert!(
+        load_with(d.path(), &bytes, &[s1.as_str(), s1.as_str()], &auth).is_err(),
+        "the same role twice"
+    );
+    // Roles 1 + 2 through the wrapper: loads.
+    sign_role(1);
+    let r = combined().unwrap_or_else(|e| panic!("roles 1 + 2 must load: {e:?}"));
+    assert_eq!(r.version, 7);
+    let s2 = block(1);
+    assert!(
+        load_with(d.path(), &bytes, &[s2.as_str(), sf.as_str()], &auth).is_err(),
+        "role 2 + a foreign key"
+    );
+    sign_role(2);
+    let s3 = block(2);
+    assert!(
+        load_with(
+            d.path(),
+            &bytes,
+            &[s3.as_str(), s3.as_str(), sf.as_str()],
+            &auth
+        )
+        .is_err(),
+        "role 3 twice + a foreign key"
+    );
+    assert!(combined().is_ok(), "all three roles load");
+    assert!(
+        load_with(d.path(), &bytes, &[s3.as_str(), s2.as_str()], &auth).is_ok(),
+        "roles 3 + 2 load in any order"
+    );
+}
