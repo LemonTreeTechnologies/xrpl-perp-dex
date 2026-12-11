@@ -179,6 +179,127 @@ pub fn anchor_only_entry(
     Ok((crate::log_entry::encode_unl_policy(p, &blob), blob))
 }
 
+/// Domain of chain L's OWNER descriptor: `PERP_LOG_UNL_GOV_DOMAIN` (perp_log_trust.h), hashed without
+/// its NUL. Distinct from the node chain's `PERP_UNL_POLICY_GOV_DESCRIPTOR_v1` (`unl_policy`), so an
+/// owner signature for one chain never authorizes the other.
+const LOG_UNL_GOV_DOMAIN: &[u8; 37] = b"PERP_UNL_LOG_POLICY_GOV_DESCRIPTOR_v1";
+
+/// `perp_log_trust_gov_digest` (perp_log_trust.cpp): what each governance role signs for a dial-changing
+/// E2, SHA-256(domain || escrow 20 || epoch u64 LE || prev 32 || pinned u64 LE || num u32 LE || den u32 LE
+/// || governing_mrenclave 32 || membership_epoch_digest 32). Bound to the generation that verifies it.
+pub fn log_gov_digest(
+    escrow: &[u8; 20],
+    p: &crate::log_entry::UnlPolicy,
+    gen: &crate::mrenclave_governance::GovContext,
+) -> [u8; 32] {
+    use sha2::Digest;
+    let mut h = sha2::Sha256::new();
+    h.update(LOG_UNL_GOV_DOMAIN);
+    h.update(escrow);
+    h.update(p.epoch.to_le_bytes());
+    h.update(p.prev_hash);
+    h.update(p.pinned_ledger_seq.to_le_bytes());
+    h.update(p.quorum_num.to_le_bytes());
+    h.update(p.quorum_den.to_le_bytes());
+    h.update(gen.governing_mrenclave);
+    h.update(gen.membership_epoch_digest);
+    h.finalize().into()
+}
+
+/// An owner-signed dial change held for the leader's producer: the step and the combined governance
+/// bundle (`gov-combine-sigs` over [`log_gov_digest`]). One at a time per node.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnerDial {
+    pub policy: crate::log_entry::UnlPolicy,
+    pub owner_sigs: Vec<u8>,
+}
+
+/// Where the operator's route leaves an [`OwnerDial`] and the producer takes it.
+pub type OwnerDialSlot = std::sync::Arc<std::sync::Mutex<Option<OwnerDial>>>;
+
+/// Empty the slot if it still holds `d` (a newer submission is left alone).
+pub fn clear_owner_dial(slot: &OwnerDialSlot, d: &OwnerDial) {
+    if let Ok(mut g) = slot.lock() {
+        if g.as_ref() == Some(d) {
+            *g = None;
+        }
+    }
+}
+
+/// The shape `perp_log_trust_policy_extends` requires, mirrored so an owner-signed step that cannot
+/// apply is refused before anyone frames it: the floor (num <= den, >= 80%), epoch = section + 1, prev =
+/// the section's digest, no anchor regress.
+pub fn extends_section(sec: &Section, p: &crate::log_entry::UnlPolicy) -> Result<()> {
+    ensure!(
+        p.quorum_num <= p.quorum_den
+            && crate::unl_policy::quorum_floor_ok(p.quorum_num, p.quorum_den),
+        "quorum {}/{} is below the 80% floor or above 1",
+        p.quorum_num,
+        p.quorum_den
+    );
+    let next = sec
+        .unl_epoch
+        .checked_add(1)
+        .context("the section's epoch cannot advance")?;
+    ensure!(
+        p.epoch == next,
+        "epoch {} is not the section's next ({next})",
+        p.epoch
+    );
+    ensure!(
+        p.prev_hash == sec.digest,
+        "prev_hash is not the section's digest"
+    );
+    ensure!(
+        p.pinned_ledger_seq >= sec.pinned_ledger_seq,
+        "the anchor {} would regress below the section's {}",
+        p.pinned_ledger_seq,
+        sec.pinned_ledger_seq
+    );
+    Ok(())
+}
+
+/// The owner-signed E2 (a change of the trust dials): the member quorum `bundle` over `p`, the XCLK
+/// `proof` of S, and `owner_sigs` — the governance bundle `gov-combine-sigs` assembled from
+/// `sign-log-unl-policy-descriptor` role signatures. Fail closed, before anything is framed: the step must
+/// change the dials (an anchor-only step carries no owner signature, `anchor_only_entry`), must extend the
+/// section, and `owner_sigs` must carry at least the authority's threshold of DISTINCT roles over
+/// [`log_gov_digest`] in the generation `gen` — the same `GovAuthority::verify` `gov-combine-sigs` runs on
+/// its output. The enclave re-checks all of it against its baked authority.
+#[allow(clippy::too_many_arguments)]
+pub fn owner_signed_entry(
+    sec: &Section,
+    p: &crate::log_entry::UnlPolicy,
+    bundle: &[u8],
+    proof: &[u8],
+    owner_sigs: &[u8],
+    escrow: &[u8; 20],
+    gen: &crate::mrenclave_governance::GovContext,
+    authority: &crate::gov_authority::GovAuthority,
+) -> Result<(Vec<u8>, Vec<u8>)> {
+    let dials = (sec.quorum_num, sec.quorum_den);
+    let new = (p.quorum_num, p.quorum_den);
+    ensure!(
+        owner_required(dials, new),
+        "the dials do not change: an anchor-only E2 carries no owner signature"
+    );
+    extends_section(sec, p)?;
+    authority
+        .verify(&log_gov_digest(escrow, p, gen), owner_sigs)
+        .context("the owner's descriptor signatures do not authorize this log-UNL policy step")?;
+    let blob = frame_auth(
+        bundle,
+        proof,
+        owner_sigs,
+        sec.pinned_ledger_seq,
+        sec.proven_ledger,
+        p.pinned_ledger_seq,
+        dials,
+        new,
+    )?;
+    Ok((crate::log_entry::encode_unl_policy(p, &blob), blob))
+}
+
 /// Mirrors the enclave's `perp_log_trust_owner_required`: the owner signs a change of the dials, compared
 /// as an exact pair (5/6 -> 10/12 is a change), and nothing else.
 pub fn owner_required(section: Dials, new: Dials) -> bool {
@@ -318,6 +439,255 @@ mod tests {
             hex::encode_upper(log_policy_hash(&p)),
             "94DE7A18C8063C7C9BCA005DEC5171E07F515AC6AA45A8132E3F8ED59E300824"
         );
+    }
+
+    /// The public, NOT-real governance role seeds of the enclave's SIM harness (log-harness.py
+    /// `GOV_ROLE_SEEDS`, baked as `gov_authority_sim_test.h`, k = 2 of 3), and its non-role key.
+    fn harness_seed(label: &[u8]) -> [u8; 32] {
+        use sha2::Digest;
+        sha2::Sha256::digest(label).into()
+    }
+    fn harness_role(i: u8) -> ed25519_dalek::SigningKey {
+        let label = format!("PERP SIM HARNESS GOVERNANCE ROLE {i} - PUBLIC, NOT A REAL KEY");
+        ed25519_dalek::SigningKey::from_bytes(&harness_seed(label.as_bytes()))
+    }
+    fn harness_not_a_role() -> ed25519_dalek::SigningKey {
+        ed25519_dalek::SigningKey::from_bytes(&harness_seed(
+            b"PERP SIM HARNESS - NOT A GOVERNANCE ROLE - PUBLIC, NOT A REAL KEY",
+        ))
+    }
+    fn harness_authority() -> crate::gov_authority::GovAuthority {
+        crate::gov_authority::GovAuthority::new(
+            (1..=3)
+                .map(|i| harness_role(i).verifying_key().to_bytes())
+                .collect(),
+            2,
+        )
+        .unwrap()
+    }
+
+    /// The golden inputs of the enclave's node-chain owner vector (test_pinned_unl_canonical.cpp).
+    const V_ESCROW: [u8; 20] = [0x33; 20];
+    const V_GEN: crate::mrenclave_governance::GovContext =
+        crate::mrenclave_governance::GovContext {
+            governing_mrenclave: [0x44; 32],
+            membership_epoch_digest: [0x55; 32],
+        };
+    fn v_policy() -> crate::log_entry::UnlPolicy {
+        crate::log_entry::UnlPolicy {
+            epoch: 7,
+            prev_hash: [0x22; 32],
+            pinned_ledger_seq: 12_345_678,
+            quorum_num: 5,
+            quorum_den: 6,
+        }
+    }
+    /// SHA-256("PERP_UNL_LOG_POLICY_GOV_DESCRIPTOR_v1" || 0x33*20 || le64(7) || 0x22*32 || le64(12345678)
+    /// || le32(5) || le32(6) || 0x44*32 || 0x55*32), computed by the enclave SIM harness's own
+    /// `log_gov_digest` (EthSignerEnclave/scripts/log-harness.py, feat/sim-gov-k2) under Python hashlib —
+    /// the layout of `perp_log_trust_gov_digest` (perp_log_trust.cpp:81) — not by this file.
+    const V_LOG_GOV: &str = "A62227C11FFD5BFCC392F51088C58E0EBA738DB4D1A1BF6597FB3C4C91DCB4EA";
+    /// The enclave's frozen node-chain owner vector over the same inputs (test_pinned_unl_canonical.cpp).
+    const V_NODE_GOV: &str = "221396A65EF4AA6B86A9E7992635CED50EF8CC6E6FACE60032BDB8BEFB084EEB";
+
+    #[test]
+    fn the_log_owner_descriptor_matches_the_enclave_layout() {
+        let p = v_policy();
+        let d = log_gov_digest(&V_ESCROW, &p, &V_GEN);
+        assert_eq!(hex::encode_upper(d), V_LOG_GOV);
+        // the node chain's owner descriptor over the same fields is the enclave's frozen vector, and is
+        // a DIFFERENT message: an owner signature for one chain never authorizes the other
+        let node = crate::unl_policy::unl_policy_gov_descriptor_digest(
+            &V_ESCROW,
+            p.epoch,
+            &p.prev_hash,
+            p.pinned_ledger_seq,
+            (p.quorum_num, p.quorum_den),
+            &V_GEN,
+        );
+        assert_eq!(hex::encode_upper(node), V_NODE_GOV);
+        assert_ne!(d, node);
+        assert_ne!(d, log_policy_hash(&p), "nor the members' policy message");
+        // every field binds
+        let mut esc = V_ESCROW;
+        esc[0] ^= 1;
+        let mut variants = vec![log_gov_digest(&esc, &p, &V_GEN)];
+        for f in 0..5 {
+            let mut q = p.clone();
+            match f {
+                0 => q.epoch += 1,
+                1 => q.prev_hash[31] ^= 1,
+                2 => q.pinned_ledger_seq += 1,
+                3 => q.quorum_num -= 1,
+                _ => q.quorum_den += 1,
+            }
+            variants.push(log_gov_digest(&V_ESCROW, &q, &V_GEN));
+        }
+        for g in [
+            crate::mrenclave_governance::GovContext {
+                governing_mrenclave: [0x45; 32],
+                ..V_GEN
+            },
+            crate::mrenclave_governance::GovContext {
+                membership_epoch_digest: [0x56; 32],
+                ..V_GEN
+            },
+        ] {
+            variants.push(log_gov_digest(&V_ESCROW, &p, &g));
+        }
+        for (i, v) in variants.iter().enumerate() {
+            assert_ne!(*v, d, "field {i} does not bind");
+        }
+    }
+
+    /// A dial change 5/6 -> 4/5 on the section `sec()` (epoch 3, digest 0xDD, pin 1000, proven 1050).
+    fn dial_change() -> crate::log_entry::UnlPolicy {
+        crate::log_entry::UnlPolicy {
+            epoch: 4,
+            prev_hash: [0xDD; 32],
+            pinned_ledger_seq: 1_092,
+            quorum_num: 4,
+            quorum_den: 5,
+        }
+    }
+    fn owner_sigs(p: &crate::log_entry::UnlPolicy, keys: &[ed25519_dalek::SigningKey]) -> Vec<u8> {
+        use ed25519_dalek::Signer;
+        let d = log_gov_digest(&V_ESCROW, p, &V_GEN);
+        keys.iter().flat_map(|k| k.sign(&d).to_bytes()).collect()
+    }
+
+    /// Harness [11] on the host: a dial-changing E2 under a 2-of-3 authority is framed only with two
+    /// DISTINCT roles over the log-domain descriptor; k-1 in every form is refused before framing.
+    #[test]
+    fn an_owner_signed_dial_change_needs_k_distinct_roles() {
+        let a = harness_authority();
+        let p = dial_change();
+        let proof = proof_of(1_100);
+        let entry = |sigs: &[u8]| {
+            owner_signed_entry(&sec(), &p, &[7; 3], &proof, sigs, &V_ESCROW, &V_GEN, &a)
+        };
+        let (r1, r2, r3) = (harness_role(1), harness_role(2), harness_role(3));
+        for (label, sigs) in [
+            ("no owner signature", vec![]),
+            ("role 1 alone", owner_sigs(&p, &[r1.clone()])),
+            ("role 2 alone", owner_sigs(&p, &[r2.clone()])),
+            (
+                "the same role twice",
+                owner_sigs(&p, &[r1.clone(), r1.clone()]),
+            ),
+            (
+                "one role + a foreign key",
+                owner_sigs(&p, &[r2.clone(), harness_not_a_role()]),
+            ),
+        ] {
+            assert!(entry(&sigs).is_err(), "{label} must be refused");
+        }
+        // two roles over the NODE-chain descriptor of the same step (domain isolation)
+        let node_d = crate::unl_policy::unl_policy_gov_descriptor_digest(
+            &V_ESCROW,
+            p.epoch,
+            &p.prev_hash,
+            p.pinned_ledger_seq,
+            (p.quorum_num, p.quorum_den),
+            &V_GEN,
+        );
+        let node: Vec<u8> = [&r1, &r3]
+            .iter()
+            .flat_map(|k| ed25519_dalek::Signer::sign(*k, &node_d).to_bytes())
+            .collect();
+        assert!(entry(&node).is_err(), "node-chain descriptor");
+        // two roles in another generation
+        let other_gen = crate::mrenclave_governance::GovContext {
+            membership_epoch_digest: [0x56; 32],
+            ..V_GEN
+        };
+        let og: Vec<u8> = [&r1, &r3]
+            .iter()
+            .flat_map(|k| {
+                ed25519_dalek::Signer::sign(*k, &log_gov_digest(&V_ESCROW, &p, &other_gen))
+                    .to_bytes()
+            })
+            .collect();
+        assert!(entry(&og).is_err(), "another generation");
+        // two distinct roles (1 + 3, as the harness): framed, the owner bundle last, as the enclave parses it
+        let good = owner_sigs(&p, &[r1.clone(), r3.clone()]);
+        let (e, blob) = entry(&good).unwrap();
+        assert_eq!(
+            blob,
+            frame_auth(&[7; 3], &proof, &good, 1_000, 1_050, 1_092, D, (4, 5)).unwrap()
+        );
+        assert_eq!(&blob[blob.len() - 128..], &good[..]);
+        assert_eq!(e, crate::log_entry::encode_unl_policy(&p, &blob));
+        // a foreign signature beside two roles is ignored, as in the enclave
+        let mut extra = owner_sigs(&p, &[harness_not_a_role()]);
+        extra.extend(&good);
+        assert!(entry(&extra).is_ok());
+    }
+
+    #[test]
+    fn an_owner_signed_entry_refuses_what_the_enclave_would_refuse() {
+        let a = harness_authority();
+        let proof = proof_of(1_100);
+        let keys = [harness_role(1), harness_role(3)];
+        let try_p = |p: &crate::log_entry::UnlPolicy| {
+            owner_signed_entry(
+                &sec(),
+                p,
+                &[7; 3],
+                &proof,
+                &owner_sigs(p, &keys),
+                &V_ESCROW,
+                &V_GEN,
+                &a,
+            )
+        };
+        assert!(try_p(&dial_change()).is_ok());
+        // anchor-only (dials unchanged): the owner's signature would be -117
+        let mut ao = dial_change();
+        (ao.quorum_num, ao.quorum_den) = (5, 6);
+        assert!(try_p(&ao).is_err(), "anchor-only");
+        let mut q = dial_change();
+        q.epoch = 5;
+        assert!(try_p(&q).is_err(), "an epoch that skips one");
+        let mut q = dial_change();
+        q.prev_hash = [0x11; 32];
+        assert!(try_p(&q).is_err(), "another section's digest");
+        let mut q = dial_change();
+        q.pinned_ledger_seq = 999;
+        assert!(try_p(&q).is_err(), "an anchor below the section's");
+        let mut q = dial_change();
+        (q.quorum_num, q.quorum_den) = (3, 6);
+        assert!(try_p(&q).is_err(), "below the floor");
+        let mut q = dial_change();
+        (q.quorum_num, q.quorum_den) = (7, 6);
+        assert!(try_p(&q).is_err(), "above 1");
+        // the window pre-checks still run: S below the watermark
+        let mut stale = sec();
+        stale.proven_ledger = 1_101;
+        let p = dial_change();
+        assert!(owner_signed_entry(
+            &stale,
+            &p,
+            &[7; 3],
+            &proof,
+            &owner_sigs(&p, &keys),
+            &V_ESCROW,
+            &V_GEN,
+            &a
+        )
+        .is_err());
+        // an escrow the owner did not sign for
+        assert!(owner_signed_entry(
+            &sec(),
+            &p,
+            &[7; 3],
+            &proof,
+            &owner_sigs(&p, &keys),
+            &[0x34; 20],
+            &V_GEN,
+            &a
+        )
+        .is_err());
     }
 
     #[test]

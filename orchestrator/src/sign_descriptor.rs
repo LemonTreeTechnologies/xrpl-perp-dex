@@ -192,6 +192,23 @@ pub fn sign_unl_policy_descriptor(
     Ok((digest, sig))
 }
 
+/// #225 E2: one role's signature over the replicated log's OWN UNL policy descriptor
+/// (`unl_e2::log_gov_digest`, domain `PERP_UNL_LOG_POLICY_GOV_DESCRIPTOR_v1`): the dial change a
+/// UNL_POLICY log entry makes, in the generation that verifies it. Not interchangeable with
+/// [`sign_unl_policy_descriptor`] (the node chain's domain). Same key and same refusal as every other
+/// governance signature.
+pub fn sign_log_unl_policy_descriptor(
+    key_pem: &str,
+    escrow: &[u8; 20],
+    policy: &crate::log_entry::UnlPolicy,
+    gen: &crate::mrenclave_governance::GovContext,
+    authority: &GovAuthority,
+) -> Result<([u8; 32], [u8; 64])> {
+    let digest = crate::unl_e2::log_gov_digest(escrow, policy, gen);
+    let sig = sign_raw_digest_with_gov_key(key_pem, &digest, authority)?;
+    Ok((digest, sig))
+}
+
 /// Inc 11: the owner's signature over a log genesis descriptor (`log_genesis::Genesis::digest`).
 pub fn sign_log_genesis_descriptor(
     key_pem: &str,
@@ -489,6 +506,84 @@ mod tests {
             &pem,
             &[0x33; 20],
             &policy,
+            &TEST_GEN,
+            &GovAuthority::baked()
+        )
+        .is_err());
+    }
+
+    /// The log-domain owner signature, byte-exact against the enclave SIM harness: with the harness's
+    /// public test role seeds (log-harness.py `GOV_ROLE_SEEDS`, k = 2 of 3), over the harness's own
+    /// `log_gov_digest` of the golden inputs, the harness's `ed25519_sign` produced these signatures for
+    /// roles 1 and 3 (its [11] bundle). The CLI path (OpenSSH key file -> role check -> raw ed25519) must
+    /// emit the same bytes, and `gov-combine-sigs` must assemble them into the bundle the enclave reads.
+    #[test]
+    fn log_unl_policy_descriptor_signs_byte_exact_with_the_harness() {
+        use sha2::Digest;
+        let seed = |i: u8| -> [u8; 32] {
+            sha2::Sha256::digest(
+                format!("PERP SIM HARNESS GOVERNANCE ROLE {i} - PUBLIC, NOT A REAL KEY").as_bytes(),
+            )
+            .into()
+        };
+        let pubs: Vec<[u8; 32]> = (1..=3)
+            .map(|i| SigningKey::from_bytes(&seed(i)).verifying_key().to_bytes())
+            .collect();
+        assert_eq!(
+            hex::encode(pubs[0]),
+            "07c243cb861ec5a736182cfa811390feb5a93e77d387f793c50a98e587c07554"
+        );
+        let auth = GovAuthority::new(pubs.clone(), 2).unwrap();
+        let p = crate::log_entry::UnlPolicy {
+            epoch: 7,
+            prev_hash: [0x22; 32],
+            pinned_ledger_seq: 12_345_678,
+            quorum_num: 5,
+            quorum_den: 6,
+        };
+        let want = [
+            (1u8, "c5bd2bc5772506fbb2d00bd69fec1c2c889d2f680a9e0c2bf1d29ee71c1576af71e2bb88dabce414a70d8a37e018083fce7668262c21f323f79c58cbb8733003"),
+            (3u8, "f0b39dc28a6aa595a5fb55fe35f8866c39c26ea0230c85e5c43fdcf72461e0b6d988f35c81dd385f0093fe7d47f043b924c90fc4fcb043de41c37a1038ce6607"),
+        ];
+        let mut parts = Vec::new();
+        for (role, sig_hex) in want {
+            let pem = synth_openssh_key(&seed(role));
+            let (d, sig) =
+                sign_log_unl_policy_descriptor(&pem, &[0x33; 20], &p, &TEST_GEN, &auth).unwrap();
+            assert_eq!(
+                hex::encode_upper(d),
+                "A62227C11FFD5BFCC392F51088C58E0EBA738DB4D1A1BF6597FB3C4C91DCB4EA"
+            );
+            assert_eq!(hex::encode(sig), sig_hex, "role {role}");
+            parts.push(crate::gov_authority::RoleSig {
+                role_pub: pubs[usize::from(role - 1)],
+                digest: d,
+                sig,
+            });
+        }
+        // one role is not enough; the same role twice is one role; two distinct roles combine
+        assert!(crate::gov_authority::combine(&auth, None, &parts[..1]).is_err());
+        assert!(
+            crate::gov_authority::combine(&auth, None, &[parts[0].clone(), parts[0].clone()])
+                .is_err()
+        );
+        let (d, bundle, roles) = crate::gov_authority::combine(&auth, None, &parts).unwrap();
+        assert_eq!(roles, vec![0, 2]);
+        assert_eq!(
+            hex::encode(&bundle),
+            format!("{}{}", want[0].1, want[1].1),
+            "the bundle the harness's gov_sigs(.., (1, 3)) builds"
+        );
+        assert!(auth.verify(&d, &bundle).is_ok());
+        // a key that is not a role is refused before it signs; the baked authority refuses a test role
+        let stranger = synth_openssh_key(&[0x39u8; 32]);
+        assert!(
+            sign_log_unl_policy_descriptor(&stranger, &[0x33; 20], &p, &TEST_GEN, &auth).is_err()
+        );
+        assert!(sign_log_unl_policy_descriptor(
+            &synth_openssh_key(&seed(1)),
+            &[0x33; 20],
+            &p,
             &TEST_GEN,
             &GovAuthority::baked()
         )

@@ -40,6 +40,7 @@ mod log_rejoin; // 10d-1 S0/S1: the start decision and the D11.3 rejoin after ev
 mod log_store; // durable per-node store of replicated-log records
 mod log_sync; // the XRPL sync gate: server_state, peers, validated-ledger age vs the measured close rate
 mod log_transport; // replicated-log fetch protocol (bounded) and log channel types
+mod log_unl_dials; // #225 E2: the owner-signed change of the log's UNL trust dials (operator route)
 mod log_view; // C1: member view reports compared after each seq; odd member, split, leader hold
 mod log_wire; // replicated-log transport framing, fetch checks, certificate assembly
 mod log_withdraw; // E5/E6: withdrawals in replicated-log mode (reserve, payout, settle pool)
@@ -633,6 +634,61 @@ enum Command {
         sig_out: Option<PathBuf>,
     },
 
+    /// #225 E2: sign a change of the replicated log's OWN UNL trust dials (a UNL_POLICY log entry that
+    /// changes quorum_num/quorum_den) with ONE governance role key. The enclave re-derives
+    /// SHA-256("PERP_UNL_LOG_POLICY_GOV_DESCRIPTOR_v1" || escrow || le64(epoch) || prev_hash ||
+    /// le64(pinned_ledger_seq) || le32(quorum_num) || le32(quorum_den) || governing_mrenclave ||
+    /// membership_epoch_digest) (perp_log_trust_gov_digest) and requires the baked threshold of
+    /// distinct roles over it. This is the LOG chain's domain: a `sign-unl-policy-descriptor`
+    /// signature (the node chain's) is refused there, and vice versa. Read, on a member, right before
+    /// signing, from its enclave's GET /v1/perp/log/trust: `--proposed-epoch` (= unl_epoch + 1) and
+    /// `--prev-hash` (= digest); `--governing-mrenclave` from GET /version;
+    /// `--membership-epoch-digest` from GET /v1/admin/signerlist/epoch-digest. An anchor-only step
+    /// (dials unchanged) carries NO owner signature: do not sign one.
+    SignLogUnlPolicyDescriptor {
+        /// ONE governance role's OpenSSH private key (ed25519), e.g. `<role-dir>/gov-role.key`.
+        /// Run once per role; combine the outputs with `gov-combine-sigs`. A FILE, never argv.
+        #[arg(long, alias = "role-key")]
+        key_file: PathBuf,
+        /// The cluster escrow r-address.
+        #[arg(long)]
+        escrow: String,
+        /// The log trust section's unl_epoch + 1.
+        #[arg(long)]
+        proposed_epoch: u64,
+        /// The log trust section's digest, 32-byte hex.
+        #[arg(long)]
+        prev_hash: String,
+        /// The freshness anchor of the step (not below the section's; within 256 ledgers below the
+        /// ledger the entry proves).
+        #[arg(long)]
+        pinned_ledger_seq: u64,
+        /// The new SPV quorum numerator (>= 80% with the denominator).
+        #[arg(long)]
+        quorum_num: u32,
+        /// The new SPV quorum denominator.
+        #[arg(long)]
+        quorum_den: u32,
+        /// MRENCLAVE of the members' enclaves (their /version), 32-byte hex.
+        #[arg(long)]
+        governing_mrenclave: String,
+        /// Their signer-list epoch digest, 32-byte hex.
+        #[arg(long)]
+        membership_epoch_digest: String,
+        /// TEST-ONLY override of the governance ROLE keys (hex; repeat once per role), for a test
+        /// measurement founded with throwaway keys. Defaults to the authority baked into this binary.
+        #[arg(long)]
+        expect_gov_pub: Vec<String>,
+        /// TEST-ONLY, with `--expect-gov-pub`: the threshold of distinct roles (default: the
+        /// smallest strict majority of the roles given).
+        #[arg(long)]
+        expect_gov_threshold: Option<usize>,
+        /// Also write this role's signature to a file (`perp-gov-role-sig v1`), the input of
+        /// `gov-combine-sigs`. Nothing in it is secret.
+        #[arg(long)]
+        sig_out: Option<PathBuf>,
+    },
+
     /// Inc 11 (owner, offline): sign the replicated log's GENESIS descriptor with the governance key.
     /// Prints the 52-byte descriptor and the signature that every member's operator passes to
     /// `log-genesis`. The signature binds the escrow, the enclave build (MRENCLAVE) and the roster
@@ -710,7 +766,7 @@ enum Command {
     },
 
     /// Assemble per-role governance signatures into ONE bundle for any governance descriptor
-    /// (membership, allowlist, UNL policy, log genesis). Each `--sig-file` is the `--sig-out` of
+    /// (membership, allowlist, UNL policy, log UNL policy, log genesis). Each `--sig-file` is the `--sig-out` of
     /// one role's sign command over the SAME descriptor. Refuses unless every file verifies, is by
     /// a governance role key, and at least the threshold of DISTINCT roles signed (the same role
     /// twice counts once). Prints `descriptor_sigs_hex`: the value the request carries.
@@ -1811,6 +1867,65 @@ async fn main() -> Result<()> {
                 "prev unl hash:           {}",
                 hex::encode(policy.prev_unl_hash)
             );
+            println!("freshness anchor:        {pinned_ledger_seq}");
+            println!("spv quorum:              {quorum_num}/{quorum_den}");
+            println!(
+                "governing mrenclave:     {}",
+                hex::encode(gen.governing_mrenclave)
+            );
+            println!(
+                "membership epoch digest: {}",
+                hex::encode(gen.membership_epoch_digest)
+            );
+            println!("descriptor_digest:   {}", hex::encode(digest));
+            println!("descriptor_sigs_hex: {}", hex::encode(sig));
+            report_role_sig(&key_pem, &authority, digest, sig, sig_out.as_deref())?;
+            return Ok(());
+        }
+        Some(Command::SignLogUnlPolicyDescriptor {
+            key_file,
+            escrow,
+            proposed_epoch,
+            prev_hash,
+            pinned_ledger_seq,
+            quorum_num,
+            quorum_den,
+            governing_mrenclave,
+            membership_epoch_digest,
+            expect_gov_pub,
+            expect_gov_threshold,
+            sig_out,
+        }) => {
+            anyhow::ensure!(
+                quorum_num <= quorum_den && unl_policy::quorum_floor_ok(quorum_num, quorum_den),
+                "refusing to sign {quorum_num}/{quorum_den}: below the 80% floor or above 1"
+            );
+            let escrow_id = xrpl_signer::decode_xrpl_address(&escrow)
+                .context("--escrow must be a valid XRPL r-address")?;
+            let policy = log_entry::UnlPolicy {
+                epoch: proposed_epoch,
+                prev_hash: hex32_arg("--prev-hash", &prev_hash)?,
+                pinned_ledger_seq,
+                quorum_num,
+                quorum_den,
+            };
+            let gen = mrenclave_governance::GovContext {
+                governing_mrenclave: hex32_arg("--governing-mrenclave", &governing_mrenclave)?,
+                membership_epoch_digest: hex32_arg(
+                    "--membership-epoch-digest",
+                    &membership_epoch_digest,
+                )?,
+            };
+            let authority = gov_authority_arg(&expect_gov_pub, expect_gov_threshold)?;
+            let key_pem = std::fs::read_to_string(&key_file)
+                .with_context(|| format!("cannot read governance key {}", key_file.display()))?;
+            let (digest, sig) = sign_descriptor::sign_log_unl_policy_descriptor(
+                &key_pem, &escrow_id, &policy, &gen, &authority,
+            )?;
+            println!("escrow:                  {escrow}");
+            println!("domain:                  log (PERP_UNL_LOG_POLICY_GOV_DESCRIPTOR_v1)");
+            println!("proposed epoch:          {proposed_epoch}");
+            println!("prev hash:               {}", hex::encode(policy.prev_hash));
             println!("freshness anchor:        {pinned_ledger_seq}");
             println!("spv quorum:              {quorum_num}/{quorum_den}");
             println!(
@@ -3600,6 +3715,10 @@ async fn main() -> Result<()> {
                 // proposal (build, then propose with the offline governance signature)
                 let (drop_tx, drop_rx) = tokio::sync::mpsc::channel(4);
                 let mut drop_rx = Some(drop_rx);
+                // #225 E2: an owner-signed dial change held for this node's producer (route below)
+                let owner_dial_slot = unl_e2::OwnerDialSlot::default();
+                let escrow_id = crate::xrpl_signer::decode_xrpl_address(&escrow_address)
+                    .context("the escrow address must decode")?;
                 let propose_rx = match cli.log_propose_listen.clone() {
                     Some(addr) => {
                         let (tx, rx) = tokio::sync::mpsc::channel(16);
@@ -3617,10 +3736,19 @@ async fn main() -> Result<()> {
                             }),
                             propose: tx.clone(),
                         });
+                        let dials = Arc::new(log_unl_dials::DialAdmin {
+                            escrow: escrow_id,
+                            escrow_r: escrow_address.clone(),
+                            trust: Arc::new(log_client::LogClient::new(&cli.enclave_url)?),
+                            context: Arc::new(log_client::LogClient::new(&cli.enclave_url)?),
+                            authority: gov_authority::GovAuthority::baked(),
+                            slot: owner_dial_slot.clone(),
+                        });
                         let router = log_propose::router(tx)
                             .merge(log_quiesce::router(quiesce.clone()))
                             .merge(log_propose::drop_router(drop_tx))
-                            .merge(log_allowlist::router(allow));
+                            .merge(log_allowlist::router(allow))
+                            .merge(log_unl_dials::router(dials));
                         tokio::spawn(async move {
                             if let Err(e) = admin_listen::serve_admin(
                                 "log-propose-listen",
@@ -3677,6 +3805,7 @@ async fn main() -> Result<()> {
                         .unwrap_or_else(|_| "https://vl.altnet.rippletest.net".to_string()),
                 };
                 let allowlist_reader = log_client::LogClient::new(&cli.enclave_url)?;
+                let owner_context = log_client::LogClient::new(&cli.enclave_url)?;
                 tokio::spawn(async move {
                     let enclave = log_node::EnclaveAdapter {
                         client: log_client,
@@ -3716,6 +3845,12 @@ async fn main() -> Result<()> {
                                 quorum: q,
                                 min_signers: e2_min_signers,
                                 every: Duration::from_secs(600),
+                                owner: Some(log_node::OwnerParts {
+                                    slot: owner_dial_slot.clone(),
+                                    escrow: escrow_id,
+                                    context: &owner_context,
+                                    authority: gov_authority::GovAuthority::baked(),
+                                }),
                             }),
                         }),
                         xfer: Some(log_node::XferParts {
