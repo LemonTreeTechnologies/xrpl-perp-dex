@@ -954,6 +954,13 @@ pub struct SweepSummary {
     pub pending: usize,
     pub deferred: usize,
     pub anomaly: usize,
+    /// Log mode: rows whose Payment landed (the escrow Sequence slot is consumed), not settled yet.
+    pub landed: usize,
+    /// Log mode: rows the enclave listed in this pass.
+    pub rows: usize,
+    /// Log mode: the pass read the listing and the ledger and classified every row (what the cut
+    /// preflight may rely on); false when it stopped early on a read failure.
+    pub complete: bool,
 }
 
 /// One full pass over the journal — also the BOOT sweep (the loop runs it immediately on
@@ -1487,7 +1494,9 @@ pub async fn reconcile_sweep_log(
     pool.lock()
         .unwrap_or_else(|e| e.into_inner())
         .retain_rows(&seqs);
+    summary.rows = rows.len();
     if rows.is_empty() && high_water == 0 {
+        summary.complete = true;
         return summary;
     }
     let escrow = cfg.rb_fetch.escrow_account.clone();
@@ -1519,6 +1528,7 @@ pub async fn reconcile_sweep_log(
                 continue;
             }
             LogVerdict::Consumed => {
+                summary.landed += 1;
                 let (historical, kind5) = {
                     let p = pool.lock().unwrap_or_else(|e| e.into_inner());
                     (p.wants_historical(s), p.kind5())
@@ -1568,6 +1578,7 @@ pub async fn reconcile_sweep_log(
             }
         }
     }
+    summary.complete = true;
     let t = hw_trigger(
         pool,
         high_water,
@@ -1603,6 +1614,7 @@ pub async fn run_withdrawal_reconcile_log(
     pool: crate::log_withdraw::SharedSettlePool,
     buffer: Arc<Mutex<ValidationBuffer>>,
     watermark: crate::log_client::LogClient,
+    health: Arc<crate::log_node::LogHealth>,
 ) {
     let http = reqwest::Client::new();
     let period = std::time::Duration::from_secs(cfg.interval_secs.max(1));
@@ -1612,7 +1624,10 @@ pub async fn run_withdrawal_reconcile_log(
     );
     loop {
         let s = reconcile_sweep_log(&cfg, &perp, &http, &pool, &buffer, &watermark).await;
-        if s != SweepSummary::default() {
+        if s.complete {
+            health.record_withdrawal_sweep(s.rows as u64, s.landed as u64, s.anomaly as u64);
+        }
+        if s.pending + s.deferred + s.anomaly > 0 {
             info!(
                 pending = s.pending,
                 deferred = s.deferred,

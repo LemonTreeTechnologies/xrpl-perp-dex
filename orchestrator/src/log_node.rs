@@ -607,6 +607,10 @@ pub struct LogStatus {
     pub cut: Option<CutRead>,
     /// The enclave's MRENCLAVE allowlist head (in log mode: the log's replicated allowlist).
     pub allowlist: Option<AllowlistRead>,
+    /// Upgrade tooling: the last complete log withdrawal sweep (None before the first one). The cut
+    /// preflight refuses while any reserved withdrawal's Payment has landed on the ledger but is not
+    /// settled yet: its settle proof needs that ledger's validations, which do not cross the cut.
+    pub withdrawals: Option<WithdrawalSweepRead>,
     /// D11.3, as this orchestrator knows it: true until a rejoin probe of its own enclave answered
     /// "not amnesic" (`rejoin` with no reports succeeded; a rejoin round's or a follow round's), and
     /// true again whenever a later probe did not (the enclave restarted under this host, a round is
@@ -671,6 +675,21 @@ pub struct CutRead {
 pub struct AllowlistRead {
     pub epoch: u64,
     pub digest: String,
+    pub age_ms: u64,
+    #[serde(skip)]
+    at: Option<Instant>,
+}
+
+/// One complete log withdrawal sweep, as the cut preflight reads it.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct WithdrawalSweepRead {
+    /// Every reserved withdrawal the enclave listed in this pass (any verdict).
+    pub rows: u64,
+    /// Of those, rows whose escrow Sequence slot is consumed: the Payment landed (tesSUCCESS or a tec
+    /// result) and the row waits for its settle (E6) to be carried.
+    pub landed_unsettled: u64,
+    /// Rows whose Payment can no longer land while the slot below them is unconsumed (an operator case).
+    pub stranded: u64,
     pub age_ms: u64,
     #[serde(skip)]
     at: Option<Instant>,
@@ -763,6 +782,9 @@ impl LogHealth {
         if let Some(a) = s.allowlist.as_mut() {
             a.age_ms = age_ms(a.at);
         }
+        if let Some(w) = s.withdrawals.as_mut() {
+            w.age_ms = age_ms(w.at);
+        }
         s.amnesic_age_ms = age_ms(s.amnesic_at);
         if let Some(t) = s.trust_anchor.as_mut() {
             t.age_ms = age_ms(t.at);
@@ -828,6 +850,19 @@ impl LogHealth {
             n = *c;
         });
         n
+    }
+
+    /// Record a complete log withdrawal sweep (for the cut preflight).
+    pub fn record_withdrawal_sweep(&self, rows: u64, landed_unsettled: u64, stranded: u64) {
+        self.update(|s| {
+            s.withdrawals = Some(WithdrawalSweepRead {
+                rows,
+                landed_unsettled,
+                stranded,
+                age_ms: 0,
+                at: Some(Instant::now()),
+            })
+        });
     }
 
     pub(crate) fn update(&self, f: impl FnOnce(&mut LogStatus)) {

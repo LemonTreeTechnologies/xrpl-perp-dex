@@ -9,6 +9,9 @@
 //! - no batch builder is open;
 //! - the head batch is stored AND certified on that node (stored seq == final seq == enclave seq);
 //! - it holds no E8/E9 proposal (nothing would be carried into the first batch after the upgrade);
+//! - its withdrawal sweep ran recently and found no reserved withdrawal whose Payment landed on the
+//!   ledger but is not settled yet, and none stranded: a landed row's settle proof needs that
+//!   ledger's validations, which the upgrade does not carry, so such a row would stay pending after it;
 //! - it is not amnesic: its orchestrator's own probe saw the enclave answer "not amnesic" (rejoined
 //!   since it started), recently. A missing, unreadable or stale amnesia state fails;
 //! - and across the members: the same seq, the same chain hash and the same view digest.
@@ -37,6 +40,15 @@ pub struct CutJson {
 
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
+pub struct WithdrawalsJson {
+    pub rows: u64,
+    pub landed_unsettled: u64,
+    pub stranded: u64,
+    pub age_ms: u64,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
 pub struct AllowJson {
     pub epoch: u64,
     pub digest: String,
@@ -59,6 +71,9 @@ pub struct MemberLog {
     pub proposals_held: usize,
     pub cut: Option<CutJson>,
     pub allowlist: Option<AllowJson>,
+    /// The last complete withdrawal sweep. Absent (an orchestrator without it, or before its first
+    /// sweep) fails the preflight.
+    pub withdrawals: Option<WithdrawalsJson>,
     /// Read as raw JSON so that a missing or garbage value is a named failure of this member (it
     /// counts as amnesic), never a parse error of the whole section and never a default `false`.
     pub amnesic: Option<serde_json::Value>,
@@ -105,6 +120,33 @@ pub fn amnesia_failure(n: &str, m: &MemberLog, max_age_ms: u64) -> Option<String
 
 /// A cut read older than this is not trusted (it refreshes every few seconds while quiesced).
 pub const MAX_CUT_AGE_MS: u64 = 15_000;
+
+/// How old the last complete withdrawal sweep may be (the sweep runs every 10 s by default, and each
+/// pass reads the ledger).
+pub const MAX_WITHDRAWAL_SWEEP_AGE_MS: u64 = 60_000;
+
+/// The withdrawal condition on one member: `None` when its last complete sweep is fresh and found no
+/// landed-but-unsettled and no stranded row, else why not. Fail-closed on an absent sweep.
+pub fn withdrawals_failure(n: &str, m: &MemberLog) -> Option<String> {
+    let Some(w) = m.withdrawals.as_ref() else {
+        return Some(format!(
+            "{n}: reports no withdrawal sweep (an orchestrator without it, or its first sweep has not completed)"
+        ));
+    };
+    if w.age_ms > MAX_WITHDRAWAL_SWEEP_AGE_MS {
+        return Some(format!(
+            "{n}: its last complete withdrawal sweep is {} ms old (max {MAX_WITHDRAWAL_SWEEP_AGE_MS}): the ledger may be unreadable",
+            w.age_ms
+        ));
+    }
+    if w.landed_unsettled > 0 || w.stranded > 0 {
+        return Some(format!(
+            "{n}: {} withdrawal(s) landed on the ledger but not settled, {} stranded: resume, let them settle (a tec result settles by kind 5), then quiesce again",
+            w.landed_unsettled, w.stranded
+        ));
+    }
+    None
+}
 
 /// The allowlist head is read every 30 s while the node is not quiesced.
 pub const MAX_ALLOWLIST_AGE_MS: u64 = 60_000;
@@ -156,6 +198,7 @@ pub fn cut_verdict(
             ));
         }
         f.extend(amnesia_failure(n, m, max_age_ms));
+        f.extend(withdrawals_failure(n, m));
         if m.proposals_held > 0 {
             f.push(format!(
                 "{n}: holds {} E8/E9 proposal(s); let the leader carry them (or let them expire) first",
@@ -407,6 +450,11 @@ mod tests {
             }),
             amnesic: Some(serde_json::json!(false)),
             amnesic_age_ms: Some(serde_json::json!(1_000)),
+            withdrawals: Some(WithdrawalsJson {
+                rows: 1,
+                age_ms: 5_000,
+                ..Default::default()
+            }),
             ..Default::default()
         }
     }
@@ -433,6 +481,34 @@ mod tests {
     fn three_quiesced_equal_certified_members_pass() {
         let c = cut_verdict(&three(), MAX_CUT_AGE_MS).unwrap();
         assert_eq!(c.seq, 40);
+    }
+
+    /// A withdrawal whose Payment landed but is not settled must not cross the cut: its settle proof
+    /// needs that ledger's validations, which the upgrade does not carry (the rehearsal's pre-upgrade tec
+    /// rows stayed pending after it). The gate fails closed when the sweep is absent or stale.
+    #[test]
+    fn landed_unsettled_withdrawals_refuse_the_cut() {
+        fails_with(
+            |m| m[1].1.withdrawals.as_mut().unwrap().landed_unsettled = 2,
+            "n2: 2 withdrawal(s) landed on the ledger but not settled",
+        );
+        fails_with(
+            |m| m[2].1.withdrawals.as_mut().unwrap().stranded = 1,
+            "n3: 0 withdrawal(s) landed on the ledger but not settled, 1 stranded",
+        );
+        fails_with(
+            |m| m[0].1.withdrawals = None,
+            "n1: reports no withdrawal sweep",
+        );
+        fails_with(
+            |m| m[0].1.withdrawals.as_mut().unwrap().age_ms = MAX_WITHDRAWAL_SWEEP_AGE_MS + 1,
+            "n1: its last complete withdrawal sweep is",
+        );
+        // in-flight rows whose slot is not consumed yet are carried (the rehearsal resolves them on NEW)
+        let mut m = three();
+        m[0].1.withdrawals.as_mut().unwrap().rows = 5;
+        m[0].1.withdrawals.as_mut().unwrap().age_ms = MAX_WITHDRAWAL_SWEEP_AGE_MS;
+        assert!(cut_verdict(&m, MAX_CUT_AGE_MS).is_ok());
     }
 
     #[test]
@@ -580,8 +656,35 @@ mod tests {
             "cut": {"seq": seq, "chain_hash": "c".repeat(64), "view_digest": "d".repeat(64),
                     "builder_open": false, "fenced": false, "read_while_quiesced": true, "age_ms": 1000},
             "allowlist": {"epoch": 2, "digest": "a".repeat(64), "age_ms": 1000},
-            "amnesic": false, "amnesic_age_ms": 1000
+            "amnesic": false, "amnesic_age_ms": 1000,
+            "withdrawals": {"rows": 0, "landed_unsettled": 0, "stranded": 0, "age_ms": 1000}
         })
+    }
+
+    /// The producer's own serialization (LogHealth, what /v1/system/status serves) is what the gate
+    /// reads: a recorded sweep parses into the fields the verdict checks, a landed row refuses the cut.
+    #[test]
+    fn the_sweep_the_status_serves_is_the_one_the_gate_reads() {
+        let h = crate::log_node::LogHealth::new("follow");
+        let read = |h: &crate::log_node::LogHealth| -> WithdrawalsJson {
+            let v = serde_json::to_value(h.snapshot()).unwrap();
+            serde_json::from_value(v["withdrawals"].clone()).unwrap()
+        };
+        assert!(serde_json::to_value(h.snapshot()).unwrap()["withdrawals"].is_null());
+        h.record_withdrawal_sweep(3, 1, 0);
+        let w = read(&h);
+        assert_eq!((w.rows, w.landed_unsettled, w.stranded), (3, 1, 0));
+        assert!(w.age_ms < 5_000, "{w:?}");
+        let mut m = three();
+        m[0].1.withdrawals = Some(w);
+        let e = cut_verdict(&m, MAX_CUT_AGE_MS).unwrap_err();
+        assert!(
+            e.iter().any(|x| x.contains("n1: 1 withdrawal(s) landed")),
+            "{e:?}"
+        );
+        h.record_withdrawal_sweep(3, 0, 0);
+        m[0].1.withdrawals = Some(read(&h));
+        assert!(cut_verdict(&m, MAX_CUT_AGE_MS).is_ok());
     }
 
     #[test]
