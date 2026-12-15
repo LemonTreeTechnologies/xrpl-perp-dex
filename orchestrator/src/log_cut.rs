@@ -13,14 +13,14 @@
 //!   but not settled yet, or stranded, is one the NEW side can settle after the cut. The upgrade does
 //!   not carry the host's buffered validations, so a row may cross only when both hold:
 //!   (a) it is provable HISTORICALLY from on-chain data: the tx at its Sequence is in a validated
-//!       ledger, it is the row's own Payment, and this node built the historical (XHWF) proof for it
-//!       during the last sweep while quiesced (the ledger and its links were fetched, the proof node
-//!       answered, a recent ledger with a full quorum anchors it); a tes row crosses as kind 2, a tec
-//!       row as kind 6. A stranded row (no Payment landed) or a different tx at S never crosses;
+//!   ledger, it is the row's own Payment, and this node built the historical (XHWF) proof for it
+//!   during the last sweep while quiesced (the ledger and its links were fetched, the proof node
+//!   answered, a recent ledger with a full quorum anchors it); a tes row crosses as kind 2, a tec
+//!   row as kind 6. A stranded row (no Payment landed) or a different tx at S never crosses;
 //!   (b) the enclave staged in this node's free slot (the NEW that will be promoted) was read
-//!       recently, is not this node's own enclave, and, for a kind-6 row, advertises
-//!       `capabilities.wd_settle_kind6` (kind 2 needs no capability bit: every enclave since the
-//!       first replicated-log withdrawal settle has it). An unreadable NEW blocks.
+//!   recently, is not this node's own enclave, and, for a kind-6 row, advertises
+//!   `capabilities.wd_settle_kind6` (kind 2 needs no capability bit: every enclave since the
+//!   first replicated-log withdrawal settle has it). An unreadable NEW blocks.
 //!   Each member reports this split itself (`withdrawals.crossable` / `withdrawals.blocked` /
 //!   `staged`); the preflight re-checks the staged read, and passes only when EVERY member reports
 //!   the same crossable rows and the same staged MRENCLAVE. Any blocked row, any disagreement, or a
@@ -1003,11 +1003,13 @@ mod tests {
 
     /// What one member's orchestrator serves after a sweep and a staged read, parsed as the
     /// preflight parses it (status JSON, `log` section fields).
+    type StagedRead = std::result::Result<([u8; 32], [u8; 32], bool), String>;
+
     fn served(
         landed: u64,
         stranded: u64,
         crossing: crate::log_node::SweepCrossing,
-        staged: Option<std::result::Result<([u8; 32], [u8; 32], bool), String>>,
+        staged: Option<StagedRead>,
     ) -> MemberLog {
         let h = crate::log_node::LogHealth::new("follow");
         h.record_withdrawal_sweep(4, landed, stranded, crossing);

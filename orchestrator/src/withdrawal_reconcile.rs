@@ -1461,7 +1461,7 @@ async fn consumed_slot_proof(
                 validations.is_some(),
                 wants_historical,
                 kind6_blocker.as_deref(),
-                &ledger_hash,
+                ledger_hash,
             ) {
                 FailedLandingProof::Direct => {
                     let validations = validations.unwrap_or_default();
