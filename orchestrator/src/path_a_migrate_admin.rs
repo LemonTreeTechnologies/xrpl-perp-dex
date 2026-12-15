@@ -256,7 +256,7 @@ async fn handle_migrate_state(
                     old_port,
                     params.expected_log_cut.as_ref(),
                 )
-                    .await
+                .await
                 {
                     Ok(proof) => {
                         let verdict = crate::node_deploy::judge_boot_proof(&proof);

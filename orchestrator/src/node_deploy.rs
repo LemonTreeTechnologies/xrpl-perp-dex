@@ -649,10 +649,12 @@ pub struct LogCarry {
 /// this cannot pass for one. Fail-closed: a side that cannot be read fails.
 fn judge_log_carry(c: &LogCarry) -> Result<(), String> {
     let Some(new) = &c.new else {
-        return Err("NEW serves no replicated-log state after booting on the migrated set \
+        return Err(
+            "NEW serves no replicated-log state after booting on the migrated set \
                     (log head off or unreadable). A NEW that adopted the migrated state serves \
                     the cut's head; one that did not has no log."
-            .to_string());
+                .to_string(),
+        );
     };
     let Some(old) = &c.old else {
         return Err(
@@ -1413,13 +1415,19 @@ mod tests {
             ..good_proof()
         };
         let e = judge_boot_proof(&p).unwrap_err();
-        assert!(e.contains("OLD's replicated-log state could not be read"), "{e}");
+        assert!(
+            e.contains("OLD's replicated-log state could not be read"),
+            "{e}"
+        );
     }
 
     #[test]
     fn log_mode_new_off_the_cut_is_not_a_pass() {
         for new in [
-            LogSnapshot { seq: 48804, ..snap() },
+            LogSnapshot {
+                seq: 48804,
+                ..snap()
+            },
             LogSnapshot {
                 chain_hash: "00".repeat(32),
                 ..snap()
@@ -1485,7 +1493,10 @@ mod tests {
         std::fs::write(&f, b"x").unwrap();
         assert!(written_after(&f, before));
         let later = SystemTime::now() + Duration::from_secs(5);
-        assert!(!written_after(&f, later), "a write before the stop does not count");
+        assert!(
+            !written_after(&f, later),
+            "a write before the stop does not count"
+        );
     }
 
     #[test]
