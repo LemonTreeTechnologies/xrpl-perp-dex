@@ -592,10 +592,24 @@ pub struct BootProof {
     /// Did NEW answer /version again within the budget.
     pub came_back: bool,
     pub mrenclave_after: Option<String>,
-    /// Did the enclave say, on THIS boot, that it verified the migration manifest. This is what
-    /// separates "it booted" from "it booted ON THE MIGRATED STATE": an empty NEW boots
-    /// perfectly happily and says `sealed SignerList absent` instead.
+    /// Did the enclave PRINT, on this boot, that it verified the migration manifest. Reported, not
+    /// judged: the line is an INFO line, and a production enclave (SGX_DEBUG=0) compiles every
+    /// INFO line out, so it is false on every production boot whatever happened. The verdict
+    /// reads `manifest_rewritten_on_boot` and `log_carry` instead, which a production enclave
+    /// does produce.
     pub post_migration_marker: bool,
+    /// Was `migration_manifest.sealed` written AFTER NEW was stopped for this boot. The enclave
+    /// writes that file in exactly two places: the import (which finished before the stop), and
+    /// the startup load, which rewrites it consumed (file_count = 0) only after it unsealed it,
+    /// checked its schema, integrity hash and target MRENCLAVE, and verified the size and
+    /// SHA-256 of every file it lists. A manifest the startup load did not find is not written,
+    /// and a bad one refuses the boot. So a write after the restart is the startup load's own
+    /// proof that it verified the migration, on any build. This is what separates "it booted"
+    /// from "it booted ON THE MIGRATED STATE".
+    pub manifest_rewritten_on_boot: bool,
+    /// Log mode only (the dry run carried a cut): the replicated-log state NEW serves after the
+    /// boot, next to OLD's and the cut's. `None` in legacy mode.
+    pub log_carry: Option<LogCarry>,
     /// The enclave's own refusal sentence, if it printed one on this boot.
     pub load_refusal: Option<String>,
     /// LOGICAL sealed file names (store slots and the store manifest mapped to the names the
@@ -608,6 +622,60 @@ pub struct BootProof {
     /// And the reverse: names NEW has that OLD does not. Expected to contain the fresh
     /// migration manifest; anything else is worth a look.
     pub extra_in_new: Vec<String>,
+}
+
+/// One enclave's replicated-log state as its public routes serve it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct LogSnapshot {
+    pub seq: u64,
+    pub chain_hash: String,
+    pub view_digest: String,
+    pub allowlist_epoch: u64,
+    pub allowlist_digest: String,
+}
+
+/// What step 5a read in log mode: the cut the export was bound to, OLD (quiesced, still at the
+/// cut) and NEW booted on the migrated set. `None` for a side that could not be read.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct LogCarry {
+    pub cut_seq: u64,
+    pub cut_chain_hash: String,
+    pub old: Option<LogSnapshot>,
+    pub new: Option<LogSnapshot>,
+}
+
+/// Log mode: NEW must serve exactly the cut (head seq + chain hash), and the same view digest
+/// and allowlist head as OLD. A NEW that did not adopt the migrated state has no log at all, so
+/// this cannot pass for one. Fail-closed: a side that cannot be read fails.
+fn judge_log_carry(c: &LogCarry) -> Result<(), String> {
+    let Some(new) = &c.new else {
+        return Err(
+            "NEW serves no replicated-log state after booting on the migrated set \
+                    (log head off or unreadable). A NEW that adopted the migrated state serves \
+                    the cut's head; one that did not has no log."
+                .to_string(),
+        );
+    };
+    let Some(old) = &c.old else {
+        return Err(
+            "OLD's replicated-log state could not be read, so NEW cannot be compared to it."
+                .to_string(),
+        );
+    };
+    if new.seq != c.cut_seq || new.chain_hash != c.cut_chain_hash {
+        return Err(format!(
+            "NEW's log head after the boot is seq {} chain {}, the cut is seq {} chain {}: NEW \
+             is not on the migrated state.",
+            new.seq, new.chain_hash, c.cut_seq, c.cut_chain_hash
+        ));
+    }
+    if new != old {
+        return Err(format!(
+            "NEW's log state after the boot differs from OLD's at the cut: NEW {new:?}, OLD \
+             {old:?}. The view digest and the allowlist head must be carried unchanged."
+        ));
+    }
+    Ok(())
 }
 
 /// Names that may legitimately be absent from NEW, with the reason each one is here.
@@ -736,13 +804,17 @@ pub fn judge_boot_proof(p: &BootProof) -> Result<(), String> {
             unexplained
         ));
     }
-    if !p.post_migration_marker {
+    if !p.manifest_rewritten_on_boot {
         return Err(
-            "NEW came back and printed no refusal, but never said it verified the migration \
-             manifest — so it may have booted WITHOUT adopting the migrated state. That reads \
-             identically to success from the outside, which is why this check exists."
+            "NEW came back and printed no refusal, but its startup load did not rewrite \
+             migration_manifest.sealed on this boot — so it may have booted WITHOUT verifying \
+             and adopting the migrated state. That reads identically to success from the \
+             outside, which is why this check exists."
                 .to_string(),
         );
+    }
+    if let Some(c) = &p.log_carry {
+        judge_log_carry(c)?;
     }
     Ok(())
 }
@@ -819,6 +891,8 @@ pub async fn boot_new_on_migrated_state(
     new: EnclaveSlot,
     new_port: u16,
     old: EnclaveSlot,
+    old_port: u16,
+    cut: Option<&crate::path_a_ceremony::LogCut>,
 ) -> Result<BootProof> {
     let accounts_dir = format!("{}/accounts", new.deploy_dir);
     let log_path = format!("{}/enclave.log", new.deploy_dir);
@@ -833,7 +907,11 @@ pub async fn boot_new_on_migrated_state(
         unit = new.unit,
         "step 5a: restarting NEW to BOOT it on the migrated state"
     );
+    let manifest_path = format!("{accounts_dir}/{MIGRATION_MANIFEST_FILE}");
     sudo_systemctl(&["stop", new.unit]).await?;
+    // The import's process is gone (systemctl stop returns once it has exited), so any write
+    // to the manifest from here on is the restarted enclave's.
+    let stopped_at = SystemTime::now();
     sudo_systemctl(&["start", new.unit]).await?;
 
     // A refusal to boot is an EXPECTED outcome here, not an error: it is what a β18 stamp
@@ -849,6 +927,32 @@ pub async fn boot_new_on_migrated_state(
         .map(|b| String::from_utf8_lossy(&b[(log_offset as usize).min(b.len())..]).to_string())
         .unwrap_or_default();
     let post_migration_marker = fresh.contains("migration manifest verified");
+    // The startup load runs before the server answers, so by the time /version did the rewrite
+    // is on disk; a short wait only absorbs a slow filesystem, it cannot make a missing write
+    // appear.
+    let mut manifest_rewritten_on_boot = false;
+    if came_back {
+        for _ in 0..10 {
+            if written_after(&manifest_path, stopped_at) {
+                manifest_rewritten_on_boot = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    }
+    let log_carry = match cut {
+        None => None,
+        Some(c) => Some(LogCarry {
+            cut_seq: c.seq,
+            cut_chain_hash: c.chain_hash.iter().map(|b| format!("{b:02x}")).collect(),
+            old: read_log_snapshot(old_port, Duration::from_secs(5)).await,
+            new: if came_back {
+                read_log_snapshot(new_port, Duration::from_secs(30)).await
+            } else {
+                None
+            },
+        }),
+    };
     let load_refusal = fresh
         .lines()
         .find(|l| l.contains("FATAL") || l.contains("perpLoadState failed"))
@@ -866,6 +970,8 @@ pub async fn boot_new_on_migrated_state(
         came_back,
         mrenclave_after,
         post_migration_marker,
+        manifest_rewritten_on_boot,
+        log_carry,
         load_refusal,
         missing_from_new,
         extra_in_new,
@@ -1053,6 +1159,64 @@ fn chown_to_parent(target: &str) {
 /// curl /version on the given port; retry until either MRENCLAVE
 /// returns or budget elapses. NEW enclave's first start can take a
 /// few seconds (libsgx + DCAP init).
+/// The migration manifest's file name in an accounts dir (path_a.cpp MIGRATION_MANIFEST_FILENAME).
+const MIGRATION_MANIFEST_FILE: &str = "migration_manifest.sealed";
+
+/// True when `path` exists and was last modified strictly after `t`.
+fn written_after(path: &str, t: SystemTime) -> bool {
+    std::fs::metadata(path)
+        .and_then(|m| m.modified())
+        .map(|m| m > t)
+        .unwrap_or(false)
+}
+
+/// GET a JSON route of the local enclave; `None` on any failure.
+async fn curl_json(port: u16, path: &str) -> Option<serde_json::Value> {
+    let url = format!("https://localhost:{port}{path}");
+    let o = Command::new("curl")
+        .args(["-k", "-s", "--max-time", "5", &url])
+        .output()
+        .await
+        .ok()?;
+    if !o.status.success() {
+        return None;
+    }
+    serde_json::from_slice(&o.stdout).ok()
+}
+
+/// One read of an enclave's log head, view digest and allowlist head. `None` when the log is
+/// off or any field is missing.
+async fn read_log_snapshot_once(port: u16) -> Option<LogSnapshot> {
+    let h = curl_json(port, "/v1/perp/log/head").await?;
+    if h["on"].as_bool() != Some(true) {
+        return None;
+    }
+    let v = curl_json(port, "/v1/perp/log/view").await?;
+    let a = curl_json(port, "/v1/admin/mrenclaves/status").await?;
+    Some(LogSnapshot {
+        seq: h["seq"].as_u64()?,
+        chain_hash: h["chain_hash"].as_str()?.to_string(),
+        view_digest: v["digest"].as_str()?.to_string(),
+        allowlist_epoch: a["allowlist_epoch"].as_u64()?,
+        allowlist_digest: a["allowlist_digest"].as_str()?.to_string(),
+    })
+}
+
+/// Retried until one complete read or the budget runs out. It retries READING, never comparing:
+/// the first complete snapshot is the one judged.
+async fn read_log_snapshot(port: u16, budget: Duration) -> Option<LogSnapshot> {
+    let start = SystemTime::now();
+    loop {
+        if let Some(s) = read_log_snapshot_once(port).await {
+            return Some(s);
+        }
+        if SystemTime::now().duration_since(start).unwrap_or_default() >= budget {
+            return None;
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+}
+
 async fn curl_version_with_retry(port: u16, budget: Duration) -> Result<String> {
     let url = format!("https://localhost:{port}/version");
     let start = SystemTime::now();
@@ -1103,10 +1267,31 @@ mod tests {
             sealed_files_after: 182,
             came_back: true,
             mrenclave_after: Some("367cabb2".repeat(8)),
-            post_migration_marker: true,
+            post_migration_marker: false,
+            manifest_rewritten_on_boot: true,
+            log_carry: Some(good_carry()),
             load_refusal: None,
             missing_from_new: vec![],
             extra_in_new: vec!["migration_manifest.sealed".into()],
+        }
+    }
+
+    fn snap() -> LogSnapshot {
+        LogSnapshot {
+            seq: 48805,
+            chain_hash: "cb".repeat(32),
+            view_digest: "9a".repeat(32),
+            allowlist_epoch: 1,
+            allowlist_digest: "af".repeat(32),
+        }
+    }
+
+    fn good_carry() -> LogCarry {
+        LogCarry {
+            cut_seq: 48805,
+            cut_chain_hash: "cb".repeat(32),
+            old: Some(snap()),
+            new: Some(snap()),
         }
     }
 
@@ -1181,17 +1366,136 @@ mod tests {
     }
 
     #[test]
-    fn coming_back_without_the_manifest_marker_is_not_a_pass() {
-        // The discriminating assertion: an enclave that ignored the set boots happily and says
-        // `sealed SignerList absent`. From outside, identical to success.
+    fn coming_back_without_the_boot_time_manifest_rewrite_is_not_a_pass() {
+        // The discriminating assertion: an enclave that ignored the set boots happily. From
+        // outside, identical to success. Its startup load did not rewrite the manifest.
         let p = BootProof {
-            post_migration_marker: false,
+            manifest_rewritten_on_boot: false,
+            post_migration_marker: true, // the printed line alone does not pass it either
             ..good_proof()
         };
         let e = judge_boot_proof(&p).unwrap_err();
         assert!(
-            e.contains("never said it verified the migration manifest"),
+            e.contains("did not rewrite migration_manifest.sealed"),
             "{e}"
+        );
+    }
+
+    #[test]
+    fn a_production_boot_without_the_info_line_passes_on_its_own_evidence() {
+        // 2026-12-15, the first Path-A dry run of a DEBUG=0 enclave: the INFO line is compiled
+        // out, so a check keyed on it refused every sound production migration.
+        let p = BootProof {
+            post_migration_marker: false,
+            ..good_proof()
+        };
+        assert!(judge_boot_proof(&p).is_ok());
+    }
+
+    #[test]
+    fn log_mode_new_with_no_log_is_not_a_pass() {
+        let p = BootProof {
+            log_carry: Some(LogCarry {
+                new: None,
+                ..good_carry()
+            }),
+            ..good_proof()
+        };
+        let e = judge_boot_proof(&p).unwrap_err();
+        assert!(e.contains("NEW serves no replicated-log state"), "{e}");
+    }
+
+    #[test]
+    fn log_mode_unreadable_old_is_not_a_pass() {
+        let p = BootProof {
+            log_carry: Some(LogCarry {
+                old: None,
+                ..good_carry()
+            }),
+            ..good_proof()
+        };
+        let e = judge_boot_proof(&p).unwrap_err();
+        assert!(
+            e.contains("OLD's replicated-log state could not be read"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn log_mode_new_off_the_cut_is_not_a_pass() {
+        for new in [
+            LogSnapshot {
+                seq: 48804,
+                ..snap()
+            },
+            LogSnapshot {
+                chain_hash: "00".repeat(32),
+                ..snap()
+            },
+        ] {
+            let p = BootProof {
+                log_carry: Some(LogCarry {
+                    new: Some(new.clone()),
+                    old: Some(new),
+                    ..good_carry()
+                }),
+                ..good_proof()
+            };
+            let e = judge_boot_proof(&p).unwrap_err();
+            assert!(e.contains("not on the migrated state"), "{e}");
+        }
+    }
+
+    #[test]
+    fn log_mode_view_or_allowlist_differing_from_old_is_not_a_pass() {
+        for new in [
+            LogSnapshot {
+                view_digest: "00".repeat(32),
+                ..snap()
+            },
+            LogSnapshot {
+                allowlist_epoch: 0,
+                ..snap()
+            },
+            LogSnapshot {
+                allowlist_digest: "00".repeat(32),
+                ..snap()
+            },
+        ] {
+            let p = BootProof {
+                log_carry: Some(LogCarry {
+                    new: Some(new),
+                    ..good_carry()
+                }),
+                ..good_proof()
+            };
+            let e = judge_boot_proof(&p).unwrap_err();
+            assert!(e.contains("differs from OLD's at the cut"), "{e}");
+        }
+    }
+
+    #[test]
+    fn legacy_mode_needs_no_log_carry() {
+        let p = BootProof {
+            log_carry: None,
+            ..good_proof()
+        };
+        assert!(judge_boot_proof(&p).is_ok());
+    }
+
+    #[test]
+    fn written_after_reads_the_file_mtime() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join(MIGRATION_MANIFEST_FILE);
+        let f = f.to_str().unwrap().to_string();
+        let before = SystemTime::now() - Duration::from_secs(5);
+        assert!(!written_after(&f, before), "an absent file was not written");
+        std::fs::write(&f, b"x").unwrap();
+        assert!(written_after(&f, before));
+        let later = SystemTime::now() + Duration::from_secs(5);
+        assert!(
+            !written_after(&f, later),
+            "a write before the stop does not count"
         );
     }
 

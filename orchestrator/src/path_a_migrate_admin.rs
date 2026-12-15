@@ -249,8 +249,14 @@ async fn handle_migrate_state(
                 // A dry run is only a PASS if this passes too. On failure the migrated set is
                 // deliberately LEFT in place for diagnosis; the next rehearsal's reset clears it.
                 let (old_slot, new_slot) = slots.expect("resolved above for every dry run");
-                match crate::node_deploy::boot_new_on_migrated_state(new_slot, new_port, old_slot)
-                    .await
+                match crate::node_deploy::boot_new_on_migrated_state(
+                    new_slot,
+                    new_port,
+                    old_slot,
+                    old_port,
+                    params.expected_log_cut.as_ref(),
+                )
+                .await
                 {
                     Ok(proof) => {
                         let verdict = crate::node_deploy::judge_boot_proof(&proof);
