@@ -83,6 +83,14 @@ mutation rather than assumed.
 The `real` mode states the consequences in plain terms and requires the operator to type a
 sentence; it is not a `-y` flag.
 
+> **Log-mode clusters (#225) do not use this launcher.** `ceremony-parallel.sh` drives the legacy
+> admin port 7095 with an unsigned body and no log cut. A log-mode cluster takes the §5.5 sequence:
+> the migrate admin listener (`--migrate-admin-listen`, e.g. `127.0.0.1:7295`) needs an
+> operator-signed request (`X-XRPL-*` headers from `sign-request` with the roster operator key),
+> and every `migrate-state` body carries the cut (`expected_log_seq`,
+> `expected_log_chain_hash_hex`). The 2026-12-15 bump (4baea042 → 6dfd17c5) ran this way, all 3
+> nodes in parallel; §5.6 records what it checked.
+
 The equivalent by hand, for reference — each operator, on their own node, at the same time:
 ```
 curl -sS -X POST http://127.0.0.1:7095/admin/migrate-state \
@@ -104,7 +112,7 @@ Each node returns `200 OK {"status":"ok", "ceremony_nonce_hex":…, "mrenclave_n
 Run on every node before promotion. Do not promote on a partial result.
 
 1. **NEW MRENCLAVE** — `curl -k https://localhost:9089/version` → expected NEW MRENCLAVE, all nodes.
-2. **First-boot autoload** — restart NEW once; `enclave.log` shows `migration manifest verified — post-migration boot`, `sealed SignerList loaded`, `Auto-loaded ... account(s)`, `Auto-loaded perp state (chunked)`. The migration manifest is **consumed** on this first verify (rewritten `file_count=0`) so later boots after operational state changes do not trip the file-hash check.
+2. **First-boot autoload** — restart NEW once. The startup load verifies the migration manifest and **consumes** it (rewrites `migration_manifest.sealed` with `file_count=0`) so later boots after operational state changes do not trip the file-hash check; a bad manifest refuses the boot. The evidence is that rewrite: `migration_manifest.sealed` has an mtime later than the moment NEW was stopped. **Do not look for the `migration manifest verified — post-migration boot` line:** it is an INFO line, and INFO lines are compiled out of production (`SGX_DEBUG=0`) builds, so a production enclave never prints it. The orchestrator's dry run (§3 step 5a) checks the rewrite itself and reports it as `boot_proof.manifest_rewritten_on_boot`; in log mode it also reports `boot_proof.log_carry` (NEW's and OLD's log head, view digest and allowlist next to the cut). Accept a dry run only when `status` is `dry-run-ok`, `manifest_rewritten_on_boot` is `true`, and `log_carry.new` == `log_carry.old` == the cut. `post_migration_marker` (the INFO line) is informational and is `false` on production builds.
 3. **State survival** — probe a known user balance and a vault: `curl -k --get --data-urlencode "user_id=<r…>" https://localhost:9089/v1/perp/balance` and `…/v1/perp/vault/status?type=1`. Compare against pre-migration values.
 4. **Sealed-file completeness + policy** — every sealed file in NEW's `accounts/` must be present (the expected per-shard set) and MRENCLAVE-policy. The `key_policy` is a uint16 LE at byte offset 2 of every `sgx_sealed_data_t` — `0x0001` = MRENCLAVE, `0x0002` = MRSIGNER. Audit every file, not a sample.
 5. **OLD retired** — OLD returns `PATH_A_ERR_ECALL_RETIRED` (-150) for signing/state-mutating ecalls; `path_a_retired.sealed` present in OLD's `accounts/`; read-only routes (`/version`) still respond.
@@ -255,6 +263,13 @@ value of `--log-propose-listen`, a unix socket at mode 0600 or a loopback port: 
    - resume (`log-resume` on all 3), then run step 2.
 3. **Stage NEW** into the free slot (`perp-next`, port 9089) on all 3, as in §2 and §3; run
    `migrate-preflight`.
+3a. **Record the identity baseline** on all 3, from OLD (`:9088`), before anything is exported:
+   `GET /v1/pool/ecdh/pubkey`, `GET /v1/pool/status` (the signing accounts), and
+   `GET /v1/admin/signerlist/members`; also the escrow's on-chain SignerList
+   (`account_objects … type signer_list`). After the promotion read the same routes from NEW and
+   compare: the ECDH key, the signing accounts and the signer set must be unchanged. Without this
+   baseline the before/after comparison cannot be made once OLD is stopped (on 2026-12-15 it was
+   not recorded; the custody keys were then confirmed only by the signer set matching the chain).
 4. **Quiesce every member:** `perp-dex-orchestrator log-quiesce --admin <SOCK>` on each node.
    The producer begins no new batch; a batch already begun is committed first; followers keep
    applying; `log.quiesced` turns true in the status. Requests sent to a quiesced leader are
@@ -293,9 +308,12 @@ value of `--log-propose-listen`, a unix socket at mode 0600 or a loopback port: 
    the import, -236 means NEW's accounts dir already holds a store manifest: the import refused
    and deleted nothing; reset the NEW dir (as the dry-run reset does) and run the ceremony again.
 7. **Boot and promote** each node (§3 step 5a dry run, then §5). The promotion restarts the
-   orchestrator, which comes up NOT quiesced (the quiesce is never persisted). To hold a node
-   until every member is promoted, start its orchestrator with `--log-start-quiesced` and resume it
-   in step 10.
+   orchestrator, which comes up NOT quiesced (the quiesce is never persisted). **Start every
+   promoted orchestrator with `--log-start-quiesced`** and resume only in step 10, after step 8 is
+   checked on all 3 (and, where an auditor gates the bump, after the auditor has read step 8).
+   Without the flag the cluster resumes trading by itself as soon as two members are back: on
+   2026-12-15 the flag was omitted and the log moved past the cut on its own (safe that time: no
+   withdrawal was pending and all 3 rejoined at the cut, but nobody had checked it first).
 8. **Rejoin, the next certified batch, C1 agreement.** Each NEW starts amnesic and rejoins from
    the other members' head reports. Check on all 3: the head, chain hash and view digest equal the
    preflight's cut; the node is not amnesic; the leader produces the next batch and it is certified
@@ -337,6 +355,38 @@ certified by anyone, the leader waits for N's certificate, and the restarted mem
 (their rejoin target is N); the cluster does not recover by itself. Stop and escalate; do not run `log-genesis`.
 
 ---
+
+### 5.6 Record: the 2026-12-15 bump (4baea042 → 6dfd17c5, production build, log mode)
+
+The first Path-A bump of a production (`SGX_DEBUG=0`) enclave; every earlier live run used debug
+builds. What happened, in order, and what each step checked:
+
+1. **First attempt stopped at the dry run.** All 3 dry runs returned `dry-run-boot-failed`: the
+   orchestrator of the day judged the boot on the `migration manifest verified` INFO line, which a
+   production build never prints (§4 item 2). NEW had in fact verified and rewritten the manifest
+   (node-1: NEW started 15:45:30.117, manifest rewritten 15:45:30.840). Nothing was exported for
+   real; trading resumed. The fix (#209) judges the boot on the manifest rewrite and on the log
+   carry instead.
+2. **Rolling orchestrator deploy** (node-2, node-3, node-1) with the fix; the leader change on
+   node-1 went through a normal election.
+3. **Quiesce, preflight, dry run ×3:** one cut (seq, chain hash, view digest) on all 3; each dry run
+   `dry-run-ok`, `manifest_rewritten_on_boot: true`, `log_carry.new == log_carry.old == cut`,
+   OLD not frozen afterwards, NEW slot reset to empty.
+4. **Auditor gate:** the auditor read the three dry-run responses and verified a fresh DCAP quote
+   from each NEW enclave over its own nonce (MRENCLAVE, DEBUG bit clear, report_data). MRSIGNER
+   differs from build to build (each build signs with a fresh key; CI generates one per job) and
+   carries no trust here, because sealing is MRENCLAVE-policy.
+5. **Real run, parallel:** all 3 `status: ok` in about 2 minutes; OLD frozen with
+   `path_a_retired.sealed` on each.
+6. **Promotion (§5)** on each node; OLD's accounts kept in `~/perp/retired-<old>-<date>/`. NEW's
+   live slot holds fewer files than OLD's: OLD's stale A/B `.b` copies and its retired marker are
+   not carried, and the migration manifest is added. Compare file NAMES, not counts.
+7. **Resume happened by itself** (see §5.5 step 7: the flag was not set). Afterwards all 3 were
+   at `final == stored == enclave` past the cut, allowlist epoch unchanged.
+8. **After the flip:** a quote over the auditor's nonce from each live enclave bound to its
+   ECDH identity key; the enclave-held signer set equals the escrow's on-chain SignerList. The
+   first withdrawal co-signed by two NEW enclaves is the end-to-end proof that the custody keys
+   moved.
 
 ## 6. OLD decommission — MANDATORY
 
