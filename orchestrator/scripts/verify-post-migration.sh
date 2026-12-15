@@ -72,18 +72,23 @@ for ip in "${NODES[@]}"; do
   if [ "$mre" = "$MRENCLAVE_NEW" ]; then echo "  [1] MRENCLAVE: ok"
   else echo "  [1] MRENCLAVE: FAILED — reports ${mre:-nothing}"; fails=$((fails+1)); fi
 
-  # ── §4.2 first-boot autoload: restart ONCE and read what it says ───────────
-  # The restart is the check. §4 asks for it explicitly, and the four markers below are the
-  # enclave telling you it adopted the migrated state rather than starting fresh.
+  # ── §4.2 first-boot autoload: restart ONCE and read what it did ────────────
+  # The restart is the check. The enclave's own "migration manifest verified" / "sealed
+  # SignerList loaded" lines are INFO lines, compiled out of production (SGX_DEBUG=0) builds,
+  # so they are NOT looked for. The evidence is the startup load's consume rewrite of
+  # migration_manifest.sealed (it happens only after the manifest verified; a bad one refuses
+  # the boot): its mtime must be later than the moment the service was stopped. "Auto-loaded"
+  # is printed by the host server on every build.
   off="$(on "$ip" 'stat -c %s /home/azureuser/perp-next/enclave.log 2>/dev/null || echo 0')"
-  on "$ip" 'sudo systemctl restart perp-dex-enclave-next' >/dev/null 2>&1
+  t_stop="$(on "$ip" 'sudo systemctl stop perp-dex-enclave-next >/dev/null 2>&1; date +%s.%N')"
+  on "$ip" 'sudo systemctl start perp-dex-enclave-next' >/dev/null 2>&1
   sleep 8
   fresh="$(on "$ip" "tail -c +$((off + 1)) /home/azureuser/perp-next/enclave.log 2>/dev/null")"
+  m_mtime="$(on "$ip" 'stat -c %.9Y /home/azureuser/perp-next/accounts/migration_manifest.sealed 2>/dev/null || echo 0')"
   miss=""
-  for m in "migration manifest verified" "sealed SignerList loaded" "Auto-loaded"; do
-    printf '%s' "$fresh" | grep -qF "$m" || miss="$miss [$m]"
-  done
-  if [ -z "$miss" ]; then echo "  [2] first-boot autoload: ok (manifest verified, SignerList loaded, auto-load ran)"
+  awk -v m="$m_mtime" -v t="$t_stop" 'BEGIN{exit !(m > t)}' || miss="$miss [migration_manifest.sealed not rewritten after the restart]"
+  printf '%s' "$fresh" | grep -qF "Auto-loaded" || miss="$miss [Auto-loaded]"
+  if [ -z "$miss" ]; then echo "  [2] first-boot autoload: ok (manifest consumed on this boot, auto-load ran)"
   else echo "  [2] first-boot autoload: FAILED — missing:$miss"; fails=$((fails+1)); fi
   if printf '%s' "$fresh" | grep -qiE "FATAL|perpLoadState failed"; then
     echo "      and it printed a refusal: $(printf '%s' "$fresh" | grep -iE 'FATAL|perpLoadState failed' | head -1)"
