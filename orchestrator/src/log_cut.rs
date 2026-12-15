@@ -9,9 +9,22 @@
 //! - no batch builder is open;
 //! - the head batch is stored AND certified on that node (stored seq == final seq == enclave seq);
 //! - it holds no E8/E9 proposal (nothing would be carried into the first batch after the upgrade);
-//! - its withdrawal sweep ran recently and found no reserved withdrawal whose Payment landed on the
-//!   ledger but is not settled yet, and none stranded: a landed row's settle proof needs that
-//!   ledger's validations, which the upgrade does not carry, so such a row would stay pending after it;
+//! - its withdrawal sweep ran recently, and every reserved withdrawal it found landed on the ledger
+//!   but not settled yet, or stranded, is one the NEW side can settle after the cut. The upgrade does
+//!   not carry the host's buffered validations, so a row may cross only when both hold:
+//!   (a) it is provable HISTORICALLY from on-chain data: the tx at its Sequence is in a validated
+//!   ledger, it is the row's own Payment, and this node built the historical (XHWF) proof for it
+//!   during the last sweep while quiesced (the ledger and its links were fetched, the proof node
+//!   answered, a recent ledger with a full quorum anchors it); a tes row crosses as kind 2, a tec
+//!   row as kind 6. A stranded row (no Payment landed) or a different tx at S never crosses;
+//!   (b) the enclave staged in this node's free slot (the NEW that will be promoted) was read
+//!   recently, is not this node's own enclave, and, for a kind-6 row, advertises
+//!   `capabilities.wd_settle_kind6` (kind 2 needs no capability bit: every enclave since the
+//!   first replicated-log withdrawal settle has it). An unreadable NEW blocks.
+//!   Each member reports this split itself (`withdrawals.crossable` / `withdrawals.blocked` /
+//!   `staged`); the preflight re-checks the staged read, and passes only when EVERY member reports
+//!   the same crossable rows and the same staged MRENCLAVE. Any blocked row, any disagreement, or a
+//!   member that does not report the split (an older orchestrator) refuses, as before;
 //! - it is not amnesic: its orchestrator's own probe saw the enclave answer "not amnesic" (rejoined
 //!   since it started), recently. A missing, unreadable or stale amnesia state fails;
 //! - and across the members: the same seq, the same chain hash and the same view digest.
@@ -24,7 +37,7 @@
 //! the authority (the view digest is the enclave's, recomputed at load after the import).
 
 use anyhow::{Context, Result};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
@@ -45,6 +58,136 @@ pub struct WithdrawalsJson {
     pub landed_unsettled: u64,
     pub stranded: u64,
     pub age_ms: u64,
+    /// The landed rows the NEW side can settle after the cut (see the module doc). Absent: an
+    /// orchestrator that does not report the split; its landed/stranded rows refuse the cut.
+    pub crossable: Option<Vec<CrossRow>>,
+    /// The landed/stranded rows that may not cross, each with why.
+    pub blocked: Option<Vec<BlockedRow>>,
+    /// `crossable`'s length, for an operator reading the status.
+    pub crossable_historical: Option<u64>,
+}
+
+/// A landed withdrawal row the NEW side settles after the cut from on-chain data: `kind` is the
+/// historical settle kind it takes (2 for tes, 6 for tec).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct CrossRow {
+    pub sequence: u32,
+    pub kind: u8,
+}
+
+/// A landed or stranded withdrawal row that may not cross the cut, and why.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlockedRow {
+    pub sequence: u32,
+    pub reason: String,
+}
+
+/// This node's read of the enclave staged in its free slot (the NEW of the upgrade) and of its own.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StagedJson {
+    /// The free slot's API base this node reads.
+    pub base: String,
+    /// The staged enclave's MRENCLAVE (hex), when its `/version` was read.
+    pub mrenclave: Option<String>,
+    /// This node's own enclave's MRENCLAVE (hex), read with it.
+    pub own_mrenclave: Option<String>,
+    pub wd_settle_kind6: bool,
+    /// The last read failed (the slot is empty or not answering).
+    pub error: Option<String>,
+    pub age_ms: u64,
+    #[serde(skip)]
+    pub at: Option<std::time::Instant>,
+}
+
+/// The two enclave slots of a node (`perp/` and `perp-next/`, crate::node_deploy): the live one
+/// and the free one, where an upgrade stages NEW. Which port is live depends on the layout.
+pub const SLOT_PORTS: [u16; 2] = [9088, 9089];
+
+/// The free slot's API base, derived from this node's own enclave base: the same scheme, host and
+/// path on the OTHER slot port. `None` when the own port is not one of [`SLOT_PORTS`] (no free slot
+/// is known: crossing rows then block). An explicit `--log-staged-enclave-url` takes precedence.
+pub fn staged_base(own: &str) -> Option<String> {
+    let mut u = reqwest::Url::parse(own).ok()?;
+    let other = match u.port()? {
+        p if p == SLOT_PORTS[0] => SLOT_PORTS[1],
+        p if p == SLOT_PORTS[1] => SLOT_PORTS[0],
+        _ => return None,
+    };
+    u.set_port(Some(other)).ok()?;
+    Some(u.as_str().trim_end_matches('/').to_string())
+}
+
+/// How old the staged-enclave read may be (it repeats every 10 s).
+pub const MAX_STAGED_AGE_MS: u64 = 60_000;
+
+/// Why the staged NEW cannot settle a crossing row (`need_kind6` for a kind-6 row), or `None`.
+/// Fail-closed: no read, a failed read, a stale read, a missing MRENCLAVE, or the free slot
+/// answering with this node's own enclave each block.
+pub fn staged_failure(st: Option<&StagedJson>, need_kind6: bool) -> Option<String> {
+    let Some(st) = st else {
+        return Some("no staged-enclave read (this node knows no free slot)".into());
+    };
+    if let Some(e) = &st.error {
+        return Some(format!(
+            "the staged enclave at {} is unreadable: {e}",
+            st.base
+        ));
+    }
+    if st.age_ms > MAX_STAGED_AGE_MS {
+        return Some(format!(
+            "the staged-enclave read is {} ms old (max {MAX_STAGED_AGE_MS})",
+            st.age_ms
+        ));
+    }
+    let (Some(new), Some(own)) = (st.mrenclave.as_deref(), st.own_mrenclave.as_deref()) else {
+        return Some("the staged or own MRENCLAVE is unknown".into());
+    };
+    if new.is_empty() || new.eq_ignore_ascii_case(own) {
+        return Some(format!(
+            "the free slot {} answers with this node's own enclave: no NEW is staged there",
+            st.base
+        ));
+    }
+    if need_kind6 && !st.wd_settle_kind6 {
+        return Some(format!(
+            "the staged NEW {new} does not advertise capabilities.wd_settle_kind6"
+        ));
+    }
+    None
+}
+
+/// Member side: split the sweep's historically provable rows by what the staged NEW can settle.
+/// `kind6_flag` is this orchestrator's `--log-wd-kind5` (kind 6 is proposed only with it on).
+/// Rows the sweep could not prove come in `not_provable` and stay blocked.
+pub fn member_split(
+    provable: &[CrossRow],
+    not_provable: &[BlockedRow],
+    staged: Option<&StagedJson>,
+    kind6_flag: bool,
+) -> (Vec<CrossRow>, Vec<BlockedRow>) {
+    let mut cross = Vec::new();
+    let mut blocked = not_provable.to_vec();
+    for r in provable {
+        let why = match r.kind {
+            crate::log_entry::WD_FINALIZE_HISTORICAL => staged_failure(staged, false),
+            crate::log_entry::WD_ROLLBACK_FAILED_HISTORICAL if !kind6_flag => {
+                Some("kind 6 needs --log-wd-kind5 on this orchestrator, which is off".into())
+            }
+            crate::log_entry::WD_ROLLBACK_FAILED_HISTORICAL => staged_failure(staged, true),
+            k => Some(format!("kind {k} has no historical form")),
+        };
+        match why {
+            None => cross.push(r.clone()),
+            Some(reason) => blocked.push(BlockedRow {
+                sequence: r.sequence,
+                reason,
+            }),
+        }
+    }
+    cross.sort();
+    blocked.sort_by_key(|b| b.sequence);
+    (cross, blocked)
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -78,6 +221,8 @@ pub struct MemberLog {
     /// counts as amnesic), never a parse error of the whole section and never a default `false`.
     pub amnesic: Option<serde_json::Value>,
     pub amnesic_age_ms: Option<serde_json::Value>,
+    /// This node's read of the enclave staged in its free slot (see [`StagedJson`]).
+    pub staged: Option<StagedJson>,
 }
 
 /// The amnesia condition on one member: `None` when it reports `amnesic: false` from a probe no
@@ -125,8 +270,10 @@ pub const MAX_CUT_AGE_MS: u64 = 15_000;
 /// pass reads the ledger).
 pub const MAX_WITHDRAWAL_SWEEP_AGE_MS: u64 = 60_000;
 
-/// The withdrawal condition on one member: `None` when its last complete sweep is fresh and found no
-/// landed-but-unsettled and no stranded row, else why not. Fail-closed on an absent sweep.
+/// The withdrawal condition on one member: `None` when its last complete sweep is fresh and every
+/// landed-but-unsettled or stranded row it found is crossable (module doc), else why not.
+/// Fail-closed on an absent sweep, on a member that does not report the split, and on any blocked row.
+/// The cross-member agreement is [`crossing_disagreement`].
 pub fn withdrawals_failure(n: &str, m: &MemberLog) -> Option<String> {
     let Some(w) = m.withdrawals.as_ref() else {
         return Some(format!(
@@ -139,13 +286,104 @@ pub fn withdrawals_failure(n: &str, m: &MemberLog) -> Option<String> {
             w.age_ms
         ));
     }
-    if w.landed_unsettled > 0 || w.stranded > 0 {
+    let stuck = w.landed_unsettled.saturating_add(w.stranded);
+    if stuck == 0 {
+        return None;
+    }
+    let head = format!(
+        "{n}: {} withdrawal(s) landed on the ledger but not settled, {} stranded",
+        w.landed_unsettled, w.stranded
+    );
+    let Some(cross) = w.crossable.as_ref() else {
         return Some(format!(
-            "{n}: {} withdrawal(s) landed on the ledger but not settled, {} stranded: resume, let them settle (a tec result settles by kind 5), then quiesce again",
-            w.landed_unsettled, w.stranded
+            "{head}, and it reports no crossing split (an orchestrator without it): resume, let them settle (a tec result settles by kind 5), then quiesce again"
+        ));
+    };
+    let blocked = w.blocked.as_deref().unwrap_or_default();
+    if !blocked.is_empty() {
+        let why: Vec<String> = blocked
+            .iter()
+            .map(|b| format!("seq {}: {}", b.sequence, b.reason))
+            .collect();
+        return Some(format!(
+            "{head}; {} crossable historically, {} not: {}. Resume and let them settle, or make them crossable, then quiesce again",
+            cross.len(),
+            blocked.len(),
+            why.join("; ")
         ));
     }
+    let mut seqs: Vec<u32> = cross.iter().map(|c| c.sequence).collect();
+    seqs.sort_unstable();
+    seqs.dedup();
+    if seqs.len() != cross.len() || u64::try_from(cross.len()).ok() != Some(stuck) {
+        return Some(format!(
+            "{head}, but it reports {} crossable row(s) (distinct {}): the split does not cover them",
+            cross.len(),
+            seqs.len()
+        ));
+    }
+    if let Some(c) = cross.iter().find(|c| {
+        c.kind != crate::log_entry::WD_FINALIZE_HISTORICAL
+            && c.kind != crate::log_entry::WD_ROLLBACK_FAILED_HISTORICAL
+    }) {
+        return Some(format!(
+            "{head}: seq {} is reported crossable as kind {}, which has no historical form",
+            c.sequence, c.kind
+        ));
+    }
+    let need6 = cross
+        .iter()
+        .any(|c| c.kind == crate::log_entry::WD_ROLLBACK_FAILED_HISTORICAL);
+    if let Some(why) = staged_failure(m.staged.as_ref(), need6) {
+        return Some(format!("{head}, crossable historically, but {why}"));
+    }
     None
+}
+
+/// Across the members: when any member has a landed or stranded row, every member must report the
+/// same crossable rows and the same staged NEW MRENCLAVE. Any difference or missing field blocks
+/// (the stricter reading wins).
+pub fn crossing_disagreement(members: &[(String, MemberLog)]) -> Option<String> {
+    let stuck = |m: &MemberLog| {
+        m.withdrawals
+            .as_ref()
+            .is_some_and(|w| w.landed_unsettled > 0 || w.stranded > 0)
+    };
+    if !members.iter().any(|(_, m)| stuck(m)) {
+        return None;
+    }
+    let view = |m: &MemberLog| {
+        let rows = m.withdrawals.as_ref().and_then(|w| {
+            w.crossable.as_ref().map(|c| {
+                let mut c = c.clone();
+                c.sort();
+                c
+            })
+        });
+        let new = m.staged.as_ref().and_then(|s| s.mrenclave.clone());
+        (rows, new)
+    };
+    let v0 = view(&members[0].1);
+    if v0.0.is_some() && v0.1.is_some() && members.iter().all(|(_, m)| view(m) == v0) {
+        return None;
+    }
+    let all: Vec<String> = members
+        .iter()
+        .map(|(n, m)| {
+            let (rows, new) = view(m);
+            let rows = rows.map_or("none reported".to_string(), |r| {
+                r.iter()
+                    .map(|c| format!("{}:kind {}", c.sequence, c.kind))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            });
+            format!("{n}=[{rows}] NEW {}", new.as_deref().unwrap_or("unknown"))
+        })
+        .collect();
+    Some(format!(
+        "the members disagree on the withdrawals crossing the cut or on the staged NEW: {}",
+        all.join("; ")
+    ))
 }
 
 /// The allowlist head is read every 30 s while the node is not quiesced.
@@ -247,6 +485,7 @@ pub fn cut_verdict(
             ));
         }
     }
+    f.extend(crossing_disagreement(members));
     let cuts: Vec<(&str, &CutJson)> = members
         .iter()
         .filter_map(|(n, m)| m.cut.as_ref().map(|c| (n.as_str(), c)))
@@ -671,7 +910,7 @@ mod tests {
             serde_json::from_value(v["withdrawals"].clone()).unwrap()
         };
         assert!(serde_json::to_value(h.snapshot()).unwrap()["withdrawals"].is_null());
-        h.record_withdrawal_sweep(3, 1, 0);
+        h.record_withdrawal_sweep(3, 1, 0, Default::default());
         let w = read(&h);
         assert_eq!((w.rows, w.landed_unsettled, w.stranded), (3, 1, 0));
         assert!(w.age_ms < 5_000, "{w:?}");
@@ -682,7 +921,7 @@ mod tests {
             e.iter().any(|x| x.contains("n1: 1 withdrawal(s) landed")),
             "{e:?}"
         );
-        h.record_withdrawal_sweep(3, 0, 0);
+        h.record_withdrawal_sweep(3, 0, 0, Default::default());
         m[0].1.withdrawals = Some(read(&h));
         assert!(cut_verdict(&m, MAX_CUT_AGE_MS).is_ok());
     }
@@ -749,5 +988,300 @@ mod tests {
             allowlist_verdict(&d, None, MAX_CUT_AGE_MS).is_err(),
             "stale"
         );
+    }
+
+    // ── the crossing rule: a landed row may cross when the staged NEW settles it historically ──
+
+    const NEW: [u8; 32] = [0x6e; 32];
+    const OWN: [u8; 32] = [0x0d; 32];
+    const K2: u8 = crate::log_entry::WD_FINALIZE_HISTORICAL;
+    const K6: u8 = crate::log_entry::WD_ROLLBACK_FAILED_HISTORICAL;
+
+    fn row(sequence: u32, kind: u8) -> CrossRow {
+        CrossRow { sequence, kind }
+    }
+
+    /// What one member's orchestrator serves after a sweep and a staged read, parsed as the
+    /// preflight parses it (status JSON, `log` section fields).
+    type StagedRead = std::result::Result<([u8; 32], [u8; 32], bool), String>;
+
+    fn served(
+        landed: u64,
+        stranded: u64,
+        crossing: crate::log_node::SweepCrossing,
+        staged: Option<StagedRead>,
+    ) -> MemberLog {
+        let h = crate::log_node::LogHealth::new("follow");
+        h.record_withdrawal_sweep(4, landed, stranded, crossing);
+        if let Some(r) = staged {
+            h.record_staged("https://localhost:9089/v1", r);
+        }
+        let v = serde_json::to_value(h.snapshot()).unwrap();
+        let mut m = good(40);
+        m.withdrawals = Some(serde_json::from_value(v["withdrawals"].clone()).unwrap());
+        m.staged = serde_json::from_value(v["staged"].clone()).unwrap();
+        m
+    }
+
+    fn tec_row_provable(flag: bool) -> crate::log_node::SweepCrossing {
+        crate::log_node::SweepCrossing {
+            provable: vec![row(7, K6)],
+            not_provable: vec![],
+            kind6_flag: flag,
+        }
+    }
+
+    fn all(m: MemberLog) -> Vec<(String, MemberLog)> {
+        ["n1", "n2", "n3"]
+            .iter()
+            .map(|n| (n.to_string(), m.clone()))
+            .collect()
+    }
+
+    fn refused(members: &[(String, MemberLog)], needle: &str) {
+        let e = cut_verdict(members, MAX_CUT_AGE_MS).expect_err(needle);
+        assert!(
+            e.iter().any(|x| x.contains(needle)),
+            "want a failure naming {needle:?}, got {e:?}"
+        );
+    }
+
+    /// The deadlock case: a tec row whose ledger's validations are gone blocked the cut whatever
+    /// NEW could do. Proven historically and with a staged NEW that advertises kind 6 on every
+    /// member, it crosses; the served counts say why.
+    #[test]
+    fn a_landed_tec_row_crosses_once_the_staged_new_advertises_kind6() {
+        let m = served(1, 0, tec_row_provable(true), Some(Ok((NEW, OWN, true))));
+        let w = m.withdrawals.as_ref().unwrap();
+        assert_eq!(w.crossable.as_deref(), Some(&[row(7, K6)][..]));
+        assert_eq!(w.crossable_historical, Some(1));
+        assert_eq!(w.blocked.as_deref(), Some(&[][..]));
+        assert_eq!(cut_verdict(&all(m), MAX_CUT_AGE_MS).unwrap().seq, 40);
+        // the same row from an orchestrator that does not report the split: blocks, as before
+        let mut old = good(40);
+        old.withdrawals.as_mut().unwrap().landed_unsettled = 1;
+        refused(&all(old), "reports no crossing split");
+    }
+
+    #[test]
+    fn a_landed_row_not_provable_historically_blocks() {
+        let c = crate::log_node::SweepCrossing {
+            provable: vec![],
+            not_provable: vec![BlockedRow {
+                sequence: 7,
+                reason: "not provable historically: no recent ledger with a full quorum".into(),
+            }],
+            kind6_flag: true,
+        };
+        let m = served(1, 0, c, Some(Ok((NEW, OWN, true))));
+        refused(
+            &all(m),
+            "seq 7: not provable historically: no recent ledger",
+        );
+    }
+
+    #[test]
+    fn a_tec_row_blocks_while_the_staged_new_lacks_kind6() {
+        let m = served(1, 0, tec_row_provable(true), Some(Ok((NEW, OWN, false))));
+        assert_eq!(
+            m.withdrawals.as_ref().unwrap().crossable_historical,
+            Some(0)
+        );
+        refused(&all(m), "does not advertise capabilities.wd_settle_kind6");
+    }
+
+    #[test]
+    fn an_unreadable_absent_stale_or_own_staged_enclave_blocks() {
+        let m = served(
+            1,
+            0,
+            tec_row_provable(true),
+            Some(Err("connection refused".into())),
+        );
+        refused(&all(m), "is unreadable: connection refused");
+        let m = served(1, 0, tec_row_provable(true), None);
+        refused(&all(m), "no staged-enclave read");
+        let m = served(1, 0, tec_row_provable(true), Some(Ok((OWN, OWN, true))));
+        refused(&all(m), "answers with this node's own enclave");
+        // a stale read, as the preflight sees it (the member's own split was taken while fresh)
+        let mut m = served(1, 0, tec_row_provable(true), Some(Ok((NEW, OWN, true))));
+        m.staged.as_mut().unwrap().age_ms = MAX_STAGED_AGE_MS + 1;
+        refused(&all(m), "staged-enclave read is");
+    }
+
+    #[test]
+    fn a_tec_row_blocks_with_the_kind6_flag_off() {
+        let m = served(1, 0, tec_row_provable(false), Some(Ok((NEW, OWN, true))));
+        refused(&all(m), "needs --log-wd-kind5");
+    }
+
+    /// The preflight does not take a member's split on trust: its own staged read must support the
+    /// rows it calls crossable, they must cover every landed/stranded row, and be historical kinds.
+    #[test]
+    fn the_preflight_rechecks_each_members_split() {
+        let base = served(1, 0, tec_row_provable(true), Some(Ok((NEW, OWN, true))));
+        let mut m = base.clone();
+        m.staged.as_mut().unwrap().wd_settle_kind6 = false;
+        refused(&all(m), "does not advertise capabilities.wd_settle_kind6");
+        let mut m = base.clone();
+        m.withdrawals.as_mut().unwrap().landed_unsettled = 2;
+        refused(&all(m), "the split does not cover them");
+        let mut m = base.clone();
+        m.withdrawals.as_mut().unwrap().crossable = Some(vec![row(7, K6), row(7, K6)]);
+        m.withdrawals.as_mut().unwrap().landed_unsettled = 2;
+        refused(&all(m), "distinct 1");
+        let mut m = base.clone();
+        m.withdrawals.as_mut().unwrap().crossable = Some(vec![row(7, 1)]);
+        refused(&all(m), "has no historical form");
+        let mut m = base;
+        m.withdrawals.as_mut().unwrap().stranded = 1;
+        refused(&all(m), "the split does not cover them");
+    }
+
+    /// A stranded row never crosses: the sweep reports it blocked with why.
+    #[test]
+    fn a_stranded_row_blocks() {
+        let c = crate::log_node::SweepCrossing {
+            provable: vec![],
+            not_provable: vec![BlockedRow {
+                sequence: 9,
+                reason: "stranded: no Payment landed at S".into(),
+            }],
+            kind6_flag: true,
+        };
+        let m = served(0, 1, c, Some(Ok((NEW, OWN, true))));
+        refused(&all(m), "seq 9: stranded");
+    }
+
+    /// Consensus: every member must report the same crossable rows and the same staged NEW; one
+    /// that sees nothing landed, sees it differently, stages another NEW, or is an older orchestrator
+    /// blocks (the stricter reading wins).
+    #[test]
+    fn one_member_disagreeing_blocks() {
+        let ok = served(1, 0, tec_row_provable(true), Some(Ok((NEW, OWN, true))));
+        let with = |n2: MemberLog| {
+            vec![
+                ("n1".to_string(), ok.clone()),
+                ("n2".to_string(), n2),
+                ("n3".to_string(), ok.clone()),
+            ]
+        };
+        refused(
+            &with(good(40)),
+            "the members disagree on the withdrawals crossing the cut",
+        );
+        let as_tes = served(
+            1,
+            0,
+            crate::log_node::SweepCrossing {
+                provable: vec![row(7, K2)],
+                not_provable: vec![],
+                kind6_flag: true,
+            },
+            Some(Ok((NEW, OWN, true))),
+        );
+        refused(&with(as_tes), "n2=[7:kind 2]");
+        let other_new = served(
+            1,
+            0,
+            tec_row_provable(true),
+            Some(Ok(([0x77; 32], OWN, true))),
+        );
+        refused(&with(other_new), "the members disagree");
+        let mut old = good(40);
+        old.withdrawals.as_mut().unwrap().landed_unsettled = 1;
+        refused(&with(old), "n2=[none reported]");
+        // and all three alike passes
+        assert!(cut_verdict(&with(ok.clone()), MAX_CUT_AGE_MS).is_ok());
+    }
+
+    /// A tes row without its ledger's buffered validations crosses only by the kind-2 rule: a
+    /// historical proof built, and a readable staged NEW that is not this node's own enclave (no
+    /// capability bit: kind 2 predates the capability map).
+    #[test]
+    fn a_tes_row_crosses_only_by_the_kind2_rule() {
+        let tes = |provable: bool| crate::log_node::SweepCrossing {
+            provable: if provable { vec![row(3, K2)] } else { vec![] },
+            not_provable: if provable {
+                vec![]
+            } else {
+                vec![BlockedRow {
+                    sequence: 3,
+                    reason: "not provable historically: XHWF proof build failed".into(),
+                }]
+            },
+            kind6_flag: false,
+        };
+        // NEW without kind 6, flag off: a kind-2 row still crosses
+        let m = served(1, 0, tes(true), Some(Ok((NEW, OWN, false))));
+        assert!(cut_verdict(&all(m), MAX_CUT_AGE_MS).is_ok());
+        refused(
+            &all(served(1, 0, tes(false), Some(Ok((NEW, OWN, false))))),
+            "seq 3: not provable historically",
+        );
+        refused(
+            &all(served(1, 0, tes(true), Some(Err("refused".into())))),
+            "is unreadable",
+        );
+        refused(
+            &all(served(1, 0, tes(true), Some(Ok((OWN, OWN, true))))),
+            "answers with this node's own enclave",
+        );
+    }
+
+    #[test]
+    fn member_split_routes_each_row() {
+        let st = StagedJson {
+            base: "b".into(),
+            mrenclave: Some("6e".repeat(32)),
+            own_mrenclave: Some("0d".repeat(32)),
+            wd_settle_kind6: false,
+            ..Default::default()
+        };
+        let np = [BlockedRow {
+            sequence: 1,
+            reason: "x".into(),
+        }];
+        let (c, b) = member_split(&[row(4, K6), row(3, K2), row(5, 1)], &np, Some(&st), true);
+        assert_eq!(c, vec![row(3, K2)]);
+        let seqs: Vec<u32> = b.iter().map(|x| x.sequence).collect();
+        assert_eq!(seqs, vec![1, 4, 5]);
+        assert!(b[1].reason.contains("wd_settle_kind6"));
+        assert!(b[2].reason.contains("no historical form"));
+        // the member's own split already blocks a kind-2 row without a usable staged NEW, and a
+        // kind-6 row with the flag off (the preflight's re-check is a second line, not the only one)
+        let (c, b) = member_split(&[row(3, K2)], &[], None, true);
+        assert!(c.is_empty() && b[0].reason.contains("no staged-enclave read"));
+        let own = StagedJson {
+            mrenclave: Some("0d".repeat(32)),
+            ..st.clone()
+        };
+        let (c, b) = member_split(&[row(3, K2)], &[], Some(&own), true);
+        assert!(c.is_empty() && b[0].reason.contains("own enclave"));
+        let k6 = StagedJson {
+            wd_settle_kind6: true,
+            ..st
+        };
+        assert_eq!(
+            member_split(&[row(4, K6)], &[], Some(&k6), true).0,
+            vec![row(4, K6)]
+        );
+        let (c, b) = member_split(&[row(4, K6)], &[], Some(&k6), false);
+        assert!(c.is_empty() && b[0].reason.contains("--log-wd-kind5"));
+    }
+
+    #[test]
+    fn the_free_slot_is_the_other_slot_port() {
+        assert_eq!(
+            staged_base("https://localhost:9088/v1").as_deref(),
+            Some("https://localhost:9089/v1")
+        );
+        assert_eq!(
+            staged_base("https://127.0.0.1:9089/v1").as_deref(),
+            Some("https://127.0.0.1:9088/v1")
+        );
+        assert_eq!(staged_base("https://localhost:9443/v1"), None);
+        assert_eq!(staged_base("https://localhost/v1"), None);
+        assert_eq!(staged_base("not a url"), None);
     }
 }

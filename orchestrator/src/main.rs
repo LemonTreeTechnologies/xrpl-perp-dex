@@ -1102,8 +1102,19 @@ struct RunArgs {
     /// enclave that predates R-f refuses kind 5 at add, and a member that predates it cannot apply a
     /// batch carrying one. Off, a tec-failed row is proposed as a finalize, as before R-f (the enclave
     /// refuses it; the row backs off and needs an operator).
+    /// The same flag also enables kind 6 (R-f proven historically, for a tec row whose own ledger has
+    /// no buffered validations or is below the pin), which is used only while kind 5 is on, this
+    /// node's enclave reports `wd_settle_kind6`, and every other member reports it too; otherwise
+    /// such a row stays pending.
     #[arg(long)]
     log_wd_kind5: bool,
+
+    /// Upgrade tooling: the API base of the enclave staged in this node's FREE slot (the NEW of a
+    /// Path-A upgrade), e.g. `https://localhost:9089/v1`. The cut preflight lets a landed withdrawal
+    /// cross the cut only when this staged NEW can settle it. Default: the other slot port
+    /// (9088 <-> 9089) of --enclave-url. Loopback only.
+    #[arg(long)]
+    log_staged_enclave_url: Option<String>,
 
     /// Persistent libp2p identity key path. Auto-generated on first run so
     /// the operator's peer_id is stable across restarts (required for any
@@ -3832,13 +3843,25 @@ async fn main() -> Result<()> {
                     let flag = cli.log_wd_kind5;
                     tokio::spawn(async move {
                         let mut first = true;
+                        let mut last6: Option<bool> = None;
                         loop {
-                            match client.wd_settle_kind5().await {
-                                Ok(cap) => {
+                            match client.wd_settle_caps().await {
+                                Ok((cap, cap6)) => {
                                     let changed = pool
                                         .lock()
-                                        .map(|mut p| p.set_enclave_kind5(cap))
+                                        .map(|mut p| {
+                                            p.set_enclave_kind6(cap6);
+                                            p.set_enclave_kind5(cap)
+                                        })
                                         .unwrap_or(false);
+                                    // kind 6 rides the kind-5 flag; its own line when the reading changes
+                                    if flag && cap && last6.replace(cap6) != Some(cap6) {
+                                        if cap6 {
+                                            info!("replicated log: this enclave reports wd_settle_kind6; kind 6 (R-f proven historically) is offered once kind 5 is on and every member reports kind 6 too");
+                                        } else {
+                                            warn!("replicated log: this enclave does not report capabilities.wd_settle_kind6; kind 6 (R-f proven historically) stays off and an R-f that needs the historical form stays pending");
+                                        }
+                                    }
                                     if changed || std::mem::take(&mut first) {
                                         let on = log_withdraw::kind5_enabled(flag, cap);
                                         if on {
@@ -3851,13 +3874,50 @@ async fn main() -> Result<()> {
                                     }
                                 }
                                 Err(e) => warn!(
-                                    "replicated log: cannot read the enclave's kind-5 capability (its last read ages out after {}s, then kind 5 is off): {e}",
+                                    "replicated log: cannot read the enclave's kind-5/6 capabilities (the last read ages out after {}s, then kinds 5 and 6 are off): {e}",
                                     log_withdraw::CAPS_MAX_AGE.as_secs()
                                 ),
                             }
                             tokio::time::sleep(log_withdraw::CAPS_EVERY).await;
                         }
                     });
+                }
+                {
+                    // upgrade tooling: read the enclave staged in the free slot (and this node's own
+                    // MRENCLAVE with it) for the cut preflight's crossing rule; a failed read is
+                    // recorded as such (fail-closed: crossing rows block)
+                    let staged = cli
+                        .log_staged_enclave_url
+                        .clone()
+                        .or_else(|| log_cut::staged_base(&cli.enclave_url));
+                    match staged {
+                        None => warn!(
+                            "replicated log: no free enclave slot known (--enclave-url is not on 9088/9089 and no --log-staged-enclave-url): a landed withdrawal never crosses an upgrade cut"
+                        ),
+                        Some(base) => {
+                            let own = log_client.clone();
+                            let health = log_health.clone();
+                            match log_client::LogClient::new(&base) {
+                                Err(e) => warn!(
+                                    "replicated log: the staged enclave base {base} is not usable ({e:#}); a landed withdrawal never crosses an upgrade cut"
+                                ),
+                                Ok(new) => {
+                                    info!("replicated log: the free slot for an upgrade's NEW enclave is {base}");
+                                    tokio::spawn(async move {
+                                        loop {
+                                            let read = match (new.version_kind6().await, own.mrenclave().await) {
+                                                (Ok((m, k6)), Ok(o)) => Ok((m, o, k6)),
+                                                (Err(e), _) => Err(format!("{e}")),
+                                                (_, Err(e)) => Err(format!("own enclave: {e}")),
+                                            };
+                                            health.record_staged(&base, read);
+                                            tokio::time::sleep(log_withdraw::CAPS_EVERY).await;
+                                        }
+                                    });
+                                }
+                            }
+                        }
+                    }
                 }
                 let same_platform = cli.log_xfer_same_platform;
                 let peers = log_node::other_members(&members, &p2p_node.peer_id);

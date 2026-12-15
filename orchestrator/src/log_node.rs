@@ -609,8 +609,12 @@ pub struct LogStatus {
     pub allowlist: Option<AllowlistRead>,
     /// Upgrade tooling: the last complete log withdrawal sweep (None before the first one). The cut
     /// preflight refuses while any reserved withdrawal's Payment has landed on the ledger but is not
-    /// settled yet: its settle proof needs that ledger's validations, which do not cross the cut.
+    /// settled yet, unless the NEW side can settle it from on-chain data after the cut (see
+    /// crate::log_cut): `crossable` / `blocked` split those rows, with the reason for each blocked one.
     pub withdrawals: Option<WithdrawalSweepRead>,
+    /// Upgrade tooling: the last read of the enclave staged in this node's free slot (the NEW of an
+    /// upgrade) and of this node's own, for the crossing rule above. None without a free slot known.
+    pub staged: Option<crate::log_cut::StagedJson>,
     /// D11.3, as this orchestrator knows it: true until a rejoin probe of its own enclave answered
     /// "not amnesic" (`rejoin` with no reports succeeded; a rejoin round's or a follow round's), and
     /// true again whenever a later probe did not (the enclave restarted under this host, a round is
@@ -691,8 +695,31 @@ pub struct WithdrawalSweepRead {
     /// Rows whose Payment can no longer land while the slot below them is unconsumed (an operator case).
     pub stranded: u64,
     pub age_ms: u64,
+    /// Of the landed rows: those the staged NEW can settle after the cut from on-chain data (filled in
+    /// when the status is served, from the sweep's proofs and the latest staged read).
+    pub crossable: Vec<crate::log_cut::CrossRow>,
+    /// The landed and stranded rows that may not cross the cut, each with why.
+    pub blocked: Vec<crate::log_cut::BlockedRow>,
+    /// `crossable`'s length.
+    pub crossable_historical: u64,
+    /// The sweep's historically provable rows and the rows it could not prove.
+    #[serde(skip)]
+    provable: Vec<crate::log_cut::CrossRow>,
+    #[serde(skip)]
+    not_provable: Vec<crate::log_cut::BlockedRow>,
+    /// This orchestrator's --log-wd-kind5 (kind 6 rides it).
+    #[serde(skip)]
+    kind6_flag: bool,
     #[serde(skip)]
     at: Option<Instant>,
+}
+
+/// One sweep's crossing evidence, for [`LogHealth::record_withdrawal_sweep`].
+#[derive(Debug, Clone, Default)]
+pub struct SweepCrossing {
+    pub provable: Vec<crate::log_cut::CrossRow>,
+    pub not_provable: Vec<crate::log_cut::BlockedRow>,
+    pub kind6_flag: bool,
 }
 
 fn age_ms(at: Option<Instant>) -> u64 {
@@ -782,8 +809,20 @@ impl LogHealth {
         if let Some(a) = s.allowlist.as_mut() {
             a.age_ms = age_ms(a.at);
         }
+        if let Some(st) = s.staged.as_mut() {
+            st.age_ms = age_ms(st.at);
+        }
         if let Some(w) = s.withdrawals.as_mut() {
             w.age_ms = age_ms(w.at);
+            let (c, b) = crate::log_cut::member_split(
+                &w.provable,
+                &w.not_provable,
+                s.staged.as_ref(),
+                w.kind6_flag,
+            );
+            w.crossable_historical = u64::try_from(c.len()).unwrap_or(u64::MAX);
+            w.crossable = c;
+            w.blocked = b;
         }
         s.amnesic_age_ms = age_ms(s.amnesic_at);
         if let Some(t) = s.trust_anchor.as_mut() {
@@ -853,16 +892,58 @@ impl LogHealth {
     }
 
     /// Record a complete log withdrawal sweep (for the cut preflight).
-    pub fn record_withdrawal_sweep(&self, rows: u64, landed_unsettled: u64, stranded: u64) {
+    pub fn record_withdrawal_sweep(
+        &self,
+        rows: u64,
+        landed_unsettled: u64,
+        stranded: u64,
+        crossing: SweepCrossing,
+    ) {
         self.update(|s| {
             s.withdrawals = Some(WithdrawalSweepRead {
                 rows,
                 landed_unsettled,
                 stranded,
                 age_ms: 0,
+                provable: crossing.provable,
+                not_provable: crossing.not_provable,
+                kind6_flag: crossing.kind6_flag,
                 at: Some(Instant::now()),
+                ..Default::default()
             })
         });
+    }
+
+    /// Record a read of the staged enclave at `base` (its MRENCLAVE and kind-6 capability) and of this
+    /// node's own MRENCLAVE; `Err` when either read failed.
+    pub fn record_staged(
+        &self,
+        base: &str,
+        read: std::result::Result<([u8; 32], [u8; 32], bool), String>,
+    ) {
+        let st = match read {
+            Ok((new, own, k6)) => crate::log_cut::StagedJson {
+                base: base.to_string(),
+                mrenclave: Some(hex::encode(new)),
+                own_mrenclave: Some(hex::encode(own)),
+                wd_settle_kind6: k6,
+                error: None,
+                age_ms: 0,
+                at: Some(Instant::now()),
+            },
+            Err(e) => crate::log_cut::StagedJson {
+                base: base.to_string(),
+                error: Some(e),
+                at: Some(Instant::now()),
+                ..Default::default()
+            },
+        };
+        self.update(|s| s.staged = Some(st));
+    }
+
+    /// This node's producer is quiesced (the sweep checks the crossing rule only then).
+    pub fn is_quiesced(&self) -> bool {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).quiesced
     }
 
     pub(crate) fn update(&self, f: impl FnOnce(&mut LogStatus)) {
@@ -1902,6 +1983,14 @@ pub async fn run_follower(
                         }
                     }
                 }
+                // upgrade tooling: a member's kind-6 claim (its own message: see LogGossip::CapsKind6)
+                Some(LogInbound { author, msg: Parsed::CapsKind6 { wd_settle_kind6 } }) => {
+                    if let Some(w) = prod.as_ref().and_then(|x| x.withdrawals.as_ref()) {
+                        if let Ok(mut pool) = w.lock() {
+                            pool.record_member_caps_kind6(author, wd_settle_kind6, Instant::now());
+                        }
+                    }
+                }
                 Some(LogInbound { author, msg: Parsed::View(r) }) => {
                     let anchor = f.store().last_seq().unwrap_or(0);
                     let ev = views.add(author, r, anchor);
@@ -2032,13 +2121,20 @@ pub async fn run_follower(
                         }
                     }
                 }
-                // upgrade tooling: tell the members what this node's enclave can settle (kind 5), so
-                // each leader can check that EVERY member is capable before it offers kind 5
+                // upgrade tooling: tell the members what this node's enclave can settle (kinds 5 and
+                // 6), so each leader can check that EVERY member is capable before it offers either
                 if Instant::now() >= caps_next {
                     if let Some(w) = prod.as_ref().and_then(|x| x.withdrawals.as_ref()) {
-                        let claim = w.lock().map(|pool| pool.own_claim(Instant::now())).unwrap_or(false);
+                        let (claim, claim6) = w
+                            .lock()
+                            .map(|pool| {
+                                let now = Instant::now();
+                                (pool.own_claim(now), pool.own_claim_kind6(now))
+                            })
+                            .unwrap_or((false, false));
                         caps_n = caps_n.wrapping_add(1);
                         p.net.publish(Outgoing::caps(claim, caps_n)).await;
+                        p.net.publish(Outgoing::caps_kind6(claim6, caps_n)).await;
                     }
                     caps_next = Instant::now() + crate::log_withdraw::CAPS_EVERY;
                 }
@@ -6327,6 +6423,79 @@ mod producer_loop_tests {
             assert!(Instant::now() < deadline, "{:?}", verified());
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
+    }
+
+    /// The kind-6 claim travels in its own message: the loop gossips it (false before its enclave
+    /// was read) and records the members' kind-6 claims apart from their kind-5 ones, so members that
+    /// only ever sent the kind-5 message (an orchestrator that predates kind 6) stay unverified for
+    /// kind 6 while verified for kind 5.
+    #[tokio::test]
+    async fn the_loop_gossips_its_kind6_claim_and_records_the_members_kind6_claims_apart() {
+        let r = rig(PF::default(), false, None);
+        r.withdrawals.lock().unwrap().set_members(r.peers.clone());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let caps6: Vec<bool> = r
+                .net
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .filter_map(|g| match g {
+                    crate::log_wire::LogGossip::CapsKind6 {
+                        wd_settle_kind6, ..
+                    } => Some(*wd_settle_kind6),
+                    _ => None,
+                })
+                .collect();
+            if !caps6.is_empty() {
+                assert_eq!(caps6, vec![false]);
+                break;
+            }
+            assert!(Instant::now() < deadline, "no kind-6 claim was gossiped");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let send = |author: PeerId, msg: crate::log_wire::Parsed| {
+            let tx = r._in.clone();
+            async move { tx.send(LogInbound { author, msg }).await.unwrap() }
+        };
+        let k5 = |c| crate::log_wire::Parsed::Caps { wd_settle_kind5: c };
+        let k6 = |c| crate::log_wire::Parsed::CapsKind6 { wd_settle_kind6: c };
+        // both members send only the kind-5 claim: verified for kind 5, not for kind 6
+        for m in r.peers.clone() {
+            send(m, k5(true)).await;
+        }
+        let v5 = || {
+            r.withdrawals
+                .lock()
+                .unwrap()
+                .members_verified(Instant::now())
+        };
+        let v6 = || {
+            r.withdrawals
+                .lock()
+                .unwrap()
+                .members_verified_kind6(Instant::now())
+        };
+        while v5().is_err() {
+            assert!(Instant::now() < deadline, "{:?}", v5());
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(v6().unwrap_err().contains("kind-6"), "{:?}", v6());
+        // a non-member's kind-6 claim is not taken
+        send(PeerId::random(), k6(true)).await;
+        send(r.peers[0], k6(true)).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(v6().unwrap_err().contains("has not reported"), "{:?}", v6());
+        send(r.peers[1], k6(true)).await;
+        while v6().is_err() {
+            assert!(Instant::now() < deadline, "{:?}", v6());
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            v5().is_ok(),
+            "the kind-6 claims leave the kind-5 ones alone"
+        );
     }
 
     #[tokio::test]

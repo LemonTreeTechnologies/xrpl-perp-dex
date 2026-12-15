@@ -101,6 +101,16 @@ pub enum LogGossip {
         wd_settle_kind5: bool,
         n: u64,
     },
+    /// Upgrade tooling: "my enclave settles withdrawal kind 6 (R-f proven historically)", from its own
+    /// `/version` `capabilities.wd_settle_kind6`. A message of its own, sent next to [`Self::Caps`],
+    /// rather than a new field in it: `Caps` is parsed with unknown fields refused, so an orchestrator
+    /// that predates kind 6 would refuse a `Caps` carrying one and lose the sender's kind-5 claim too.
+    /// Such an orchestrator refuses this whole message instead (an unknown `type`), which costs it
+    /// nothing; a member that never sends it counts as not kind-6 capable.
+    CapsKind6 {
+        wd_settle_kind6: bool,
+        n: u64,
+    },
 }
 
 fn hex32(s: &str, what: &str) -> Result<[u8; 32]> {
@@ -153,6 +163,10 @@ pub enum Parsed {
     /// A member's capability claim (see [`LogGossip::Caps`]).
     Caps {
         wd_settle_kind5: bool,
+    },
+    /// A member's kind-6 capability claim (see [`LogGossip::CapsKind6`]).
+    CapsKind6 {
+        wd_settle_kind6: bool,
     },
 }
 
@@ -259,6 +273,10 @@ pub fn parse_gossip(data: &[u8]) -> Result<Parsed> {
             wd_settle_kind5,
             n: _,
         } => Ok(Parsed::Caps { wd_settle_kind5 }),
+        LogGossip::CapsKind6 {
+            wd_settle_kind6,
+            n: _,
+        } => Ok(Parsed::CapsKind6 { wd_settle_kind6 }),
     }
 }
 
@@ -287,6 +305,91 @@ mod caps_tests {
         ] {
             assert!(parse_gossip(bad.as_bytes()).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn a_kind6_claim_round_trips_and_is_parsed_strictly() {
+        for cap in [true, false] {
+            let b = serde_json::to_vec(&LogGossip::CapsKind6 {
+                wd_settle_kind6: cap,
+                n: 3,
+            })
+            .unwrap();
+            assert_eq!(
+                String::from_utf8(b.clone()).unwrap(),
+                format!(r#"{{"type":"caps_kind6","wd_settle_kind6":{cap},"n":3}}"#)
+            );
+            assert_eq!(
+                parse_gossip(&b).unwrap(),
+                Parsed::CapsKind6 {
+                    wd_settle_kind6: cap
+                }
+            );
+        }
+        for bad in [
+            r#"{"type":"caps_kind6","wd_settle_kind6":"true","n":1}"#,
+            r#"{"type":"caps_kind6","n":1}"#,
+            r#"{"type":"caps_kind6","wd_settle_kind6":true}"#,
+            r#"{"type":"caps_kind6","wd_settle_kind6":true,"n":1,"extra":0}"#,
+            // a kind-6 claim is never read out of the kind-5 message
+            r#"{"type":"caps","wd_settle_kind5":true,"wd_settle_kind6":true,"n":1}"#,
+        ] {
+            assert!(parse_gossip(bad.as_bytes()).is_err(), "{bad}");
+        }
+    }
+
+    /// Rolling deploy, older sender: the kind-5 message an orchestrator that predates kind 6 sends is
+    /// byte-for-byte what this one still sends and parses; it carries no kind-6 claim, so that member
+    /// stays not kind-6 capable (see log_withdraw's gate tests).
+    #[test]
+    fn an_older_members_caps_message_is_unchanged_and_says_nothing_about_kind6() {
+        let old = r#"{"type":"caps","wd_settle_kind5":true,"n":7}"#;
+        assert_eq!(
+            parse_gossip(old.as_bytes()).unwrap(),
+            Parsed::Caps {
+                wd_settle_kind5: true
+            }
+        );
+        let ours = serde_json::to_vec(&LogGossip::Caps {
+            wd_settle_kind5: true,
+            n: 7,
+        })
+        .unwrap();
+        assert_eq!(ours, old.as_bytes(), "the kind-5 message is not changed");
+    }
+
+    /// Rolling deploy, older receiver: the decoder of an orchestrator that predates kind 6 is this
+    /// same strict, internally tagged enum without the `caps_kind6` variant. Modelled here with only
+    /// the variant that matters: it still takes this node's kind-5 message, and refuses the kind-6
+    /// message as an unknown type (dropped with a warning at the transport, nothing recorded).
+    #[test]
+    fn an_older_members_decoder_keeps_the_kind5_claim_and_refuses_only_the_kind6_message() {
+        #[derive(Debug, Deserialize)]
+        #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+        enum OldGossip {
+            Caps { wd_settle_kind5: bool, n: u64 },
+        }
+        let k5 = serde_json::to_vec(&LogGossip::Caps {
+            wd_settle_kind5: true,
+            n: 1,
+        })
+        .unwrap();
+        assert!(matches!(
+            serde_json::from_slice::<OldGossip>(&k5).unwrap(),
+            OldGossip::Caps {
+                wd_settle_kind5: true,
+                n: 1
+            }
+        ));
+        let k6 = serde_json::to_vec(&LogGossip::CapsKind6 {
+            wd_settle_kind6: true,
+            n: 1,
+        })
+        .unwrap();
+        assert!(serde_json::from_slice::<OldGossip>(&k6).is_err());
+        // what a field added to `Caps` would have done to that decoder: the kind-5 claim lost too
+        let widened = br#"{"type":"caps","wd_settle_kind5":true,"wd_settle_kind6":true,"n":1}"#;
+        assert!(serde_json::from_slice::<OldGossip>(widened).is_err());
     }
 }
 
