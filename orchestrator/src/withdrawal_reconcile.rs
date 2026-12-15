@@ -947,7 +947,7 @@ impl ReconcileLoopConfig {
 }
 
 /// Counts from one sweep, for a single summary log line.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct SweepSummary {
     pub finalized: usize,
     pub rolled_back: usize,
@@ -961,6 +961,11 @@ pub struct SweepSummary {
     /// Log mode: the pass read the listing and the ledger and classified every row (what the cut
     /// preflight may rely on); false when it stopped early on a read failure.
     pub complete: bool,
+    /// Log mode, the crossing rule (crate::log_cut): landed rows proven historically this pass, with
+    /// the historical kind each takes.
+    pub provable: Vec<crate::log_cut::CrossRow>,
+    /// Log mode: landed and stranded rows not proven historically (or not checked), with why.
+    pub not_provable: Vec<crate::log_cut::BlockedRow>,
 }
 
 /// One full pass over the journal — also the BOOT sweep (the loop runs it immediately on
@@ -1301,20 +1306,45 @@ async fn historical_blob(
     .map_err(|e| format!("XHWF proof build failed: {e:#}"))
 }
 
-/// The proof of the tx that consumed S, as (kind, blob). `Err` = not buildable this pass.
-/// `kind6_blocker` is `None` when kind 6 is on cluster-wide (`SettlePool::kind6_blocker`).
-#[allow(clippy::too_many_arguments)]
-async fn consumed_slot_proof(
+/// The historical settle kind the tx at S takes after a cut (the NEW side has none of this host's
+/// buffered validations): the row's own Payment with tes → kind 2, with tec → kind 6. Anything else
+/// (an unreadable result, a different tx at S, a result outside tes/tec) has no historical form.
+pub fn historical_kind(
+    result: Option<u8>,
+    content_matches: bool,
+) -> std::result::Result<u8, String> {
+    match (result, content_matches) {
+        (None, _) => Err("the tx result at S is unreadable".into()),
+        (Some(_), false) => {
+            Err("the tx at S is not the row's own Payment (no historical form)".into())
+        }
+        (Some(0), true) => Ok(crate::log_entry::WD_FINALIZE_HISTORICAL),
+        (Some(100..=199), true) => Ok(crate::log_entry::WD_ROLLBACK_FAILED_HISTORICAL),
+        (Some(r), true) => Err(format!(
+            "the tx at S carries result {r}, neither tes nor tec"
+        )),
+    }
+}
+
+/// The tx that consumed S, located in its validated ledger.
+struct Located {
+    tx_hash: String,
+    ledger_index: u32,
+    ledger: Value,
+    target_index: usize,
+    ledger_hash: String,
+    validations: Option<Vec<Vec<u8>>>,
+    slot: SlotTx,
+    matches: bool,
+}
+
+/// Find the tx at S (account_tx), fetch its ledger and read its result and content.
+async fn locate_consumed(
     entry: &PendingWithdrawal,
     http: &reqwest::Client,
     url: &str,
     buffer: &Arc<Mutex<ValidationBuffer>>,
-    validated_idx: u32,
-    rb_fetch: &SpvFetchConfig,
-    wants_historical: bool,
-    kind5: bool,
-    kind6_blocker: Option<String>,
-) -> std::result::Result<(u8, Vec<u8>), String> {
+) -> std::result::Result<Located, String> {
     let (tx_hash, ledger_index) =
         find_validated_tx_at_sequence(http, url, &entry.escrow, entry.sequence)
             .await
@@ -1351,6 +1381,65 @@ async fn consumed_slot_proof(
         }
     };
     let matches = slot_tx_matches_row(&slot, entry);
+    Ok(Located {
+        tx_hash,
+        ledger_index,
+        ledger,
+        target_index,
+        ledger_hash,
+        validations,
+        slot,
+        matches,
+    })
+}
+
+/// Whether the located row crosses a cut: the historical kind it takes, proven by building its
+/// historical (XHWF) proof now (`built` is this pass's settle proof; one of that kind is reused).
+async fn crossing_of(
+    loc: &Located,
+    built: &std::result::Result<(u8, Vec<u8>), String>,
+    http: &reqwest::Client,
+    url: &str,
+    buffer: &Arc<Mutex<ValidationBuffer>>,
+    rb_fetch: &SpvFetchConfig,
+) -> std::result::Result<u8, String> {
+    let k = historical_kind(loc.slot.result, loc.matches)?;
+    if matches!(built, Ok((kind, _)) if *kind == k) {
+        return Ok(k);
+    }
+    historical_blob(http, url, buffer, rb_fetch, &loc.ledger, loc.target_index)
+        .await
+        .map(|_| k)
+}
+
+/// The proof of the tx that consumed S (located by [`locate_consumed`]), as (kind, blob). `Err` =
+/// not buildable this pass. `kind6_blocker` is `None` when kind 6 is on cluster-wide
+/// (`SettlePool::kind6_blocker`).
+#[allow(clippy::too_many_arguments)]
+async fn consumed_slot_proof(
+    entry: &PendingWithdrawal,
+    loc: &Located,
+    http: &reqwest::Client,
+    url: &str,
+    buffer: &Arc<Mutex<ValidationBuffer>>,
+    validated_idx: u32,
+    rb_fetch: &SpvFetchConfig,
+    wants_historical: bool,
+    kind5: bool,
+    kind6_blocker: Option<String>,
+) -> std::result::Result<(u8, Vec<u8>), String> {
+    let Located {
+        tx_hash,
+        ledger_index,
+        ledger,
+        target_index,
+        ledger_hash,
+        validations,
+        slot,
+        matches,
+    } = loc;
+    let (ledger_index, target_index, matches) = (*ledger_index, *target_index, *matches);
+    let validations = validations.clone();
     let settle = consumed_settle_gated(slot.result, matches, kind5);
     if !kind5 && consumed_settle(slot.result, matches) == ConsumedSettle::FailedLanding {
         warn!(
@@ -1376,13 +1465,13 @@ async fn consumed_slot_proof(
             ) {
                 FailedLandingProof::Direct => {
                     let validations = validations.unwrap_or_default();
-                    let proof = build_deposit_proof(&ledger, target_index, &validations)
+                    let proof = build_deposit_proof(ledger, target_index, &validations)
                         .map_err(|e| format!("XDEP proof build failed: {e:#}"))?;
                     return Ok((crate::log_entry::WD_ROLLBACK_FAILED, proof.blob));
                 }
                 FailedLandingProof::Historical => {
                     let blob =
-                        historical_blob(http, url, buffer, rb_fetch, &ledger, target_index).await?;
+                        historical_blob(http, url, buffer, rb_fetch, ledger, target_index).await?;
                     return Ok((crate::log_entry::WD_ROLLBACK_FAILED_HISTORICAL, blob));
                 }
                 FailedLandingProof::Defer(why) => return Err(why),
@@ -1407,11 +1496,11 @@ async fn consumed_slot_proof(
         "no buffered validations for ledger {ledger_hash} yet"
     ))?;
     if kind == crate::log_entry::WD_FINALIZE_HISTORICAL {
-        let blob = historical_blob(http, url, buffer, rb_fetch, &ledger, target_index).await?;
+        let blob = historical_blob(http, url, buffer, rb_fetch, ledger, target_index).await?;
         return Ok((kind, blob));
     }
     let validations = validations.unwrap_or_default();
-    let proof = build_deposit_proof(&ledger, target_index, &validations)
+    let proof = build_deposit_proof(ledger, target_index, &validations)
         .map_err(|e| format!("XDEP proof build failed: {e:#}"))?;
     Ok((kind, proof.blob))
 }
@@ -1538,6 +1627,11 @@ where
 /// work list; each decidable row gets a fresh SPV proof in the settle pool, which the producing
 /// leader carries as E6. Nothing here calls a settle ecall (they are refused under the log). A row
 /// stays listed until an E6 settles it, so every pass re-offers its proof: nothing is dropped for good.
+///
+/// With `check_crossing` (the producer is quiesced: an upgrade cut may be taken), each landed row is
+/// also checked against the cut's crossing rule (crate::log_cut): its historical proof is built, and
+/// the row goes to `summary.provable` with its historical kind or to `summary.not_provable` with why.
+/// Without it every landed and stranded row is reported as not checked.
 pub async fn reconcile_sweep_log(
     cfg: &ReconcileLoopConfig,
     perp: &PerpClient,
@@ -1545,7 +1639,12 @@ pub async fn reconcile_sweep_log(
     pool: &crate::log_withdraw::SharedSettlePool,
     buffer: &Arc<Mutex<ValidationBuffer>>,
     watermark: &dyn LogWatermark,
+    check_crossing: bool,
 ) -> SweepSummary {
+    let not_checked = |s: u32| crate::log_cut::BlockedRow {
+        sequence: s,
+        reason: "not checked: the producer was not quiesced at the last sweep".into(),
+    };
     let mut summary = SweepSummary::default();
     let (rows, high_water) = match perp.list_pending_withdrawals().await {
         Ok(Some(p)) => (p.rows, p.high_water),
@@ -1588,6 +1687,16 @@ pub async fn reconcile_sweep_log(
             }
             LogVerdict::Stranded => {
                 summary.anomaly += 1;
+                summary.not_provable.push(if check_crossing {
+                    crate::log_cut::BlockedRow {
+                        sequence: s,
+                        reason:
+                            "stranded: no Payment landed at S, so nothing proves it historically"
+                                .into(),
+                    }
+                } else {
+                    not_checked(s)
+                });
                 tracing::error!(
                     sequence = s,
                     escrow_sequence = escrow_seq,
@@ -1602,18 +1711,49 @@ pub async fn reconcile_sweep_log(
                     let now = std::time::Instant::now();
                     (p.wants_historical(s), p.kind5(), p.kind6_blocker(now))
                 };
-                consumed_slot_proof(
-                    &entry,
-                    http,
-                    url,
-                    buffer,
-                    validated,
-                    &cfg.rb_fetch,
-                    historical,
-                    kind5,
-                    kind6_blocker,
-                )
-                .await
+                match locate_consumed(&entry, http, url, buffer).await {
+                    Err(why) => {
+                        summary.not_provable.push(if check_crossing {
+                            crate::log_cut::BlockedRow {
+                                sequence: s,
+                                reason: format!("not provable from the ledger: {why}"),
+                            }
+                        } else {
+                            not_checked(s)
+                        });
+                        Err(why)
+                    }
+                    Ok(loc) => {
+                        let built = consumed_slot_proof(
+                            &entry,
+                            &loc,
+                            http,
+                            url,
+                            buffer,
+                            validated,
+                            &cfg.rb_fetch,
+                            historical,
+                            kind5,
+                            kind6_blocker,
+                        )
+                        .await;
+                        if check_crossing {
+                            match crossing_of(&loc, &built, http, url, buffer, &cfg.rb_fetch).await
+                            {
+                                Ok(kind) => summary
+                                    .provable
+                                    .push(crate::log_cut::CrossRow { sequence: s, kind }),
+                                Err(why) => summary.not_provable.push(crate::log_cut::BlockedRow {
+                                    sequence: s,
+                                    reason: format!("not provable historically: {why}"),
+                                }),
+                            }
+                        } else {
+                            summary.not_provable.push(not_checked(s));
+                        }
+                        built
+                    }
+                }
             }
             LogVerdict::Expired => fetch_spv_bundle(&cfg.rb_fetch)
                 .await
@@ -1693,9 +1833,20 @@ pub async fn run_withdrawal_reconcile_log(
         "log withdrawal sweep started (E6 settle proofs for the replicated log)"
     );
     loop {
-        let s = reconcile_sweep_log(&cfg, &perp, &http, &pool, &buffer, &watermark).await;
+        let check = health.is_quiesced();
+        let s = reconcile_sweep_log(&cfg, &perp, &http, &pool, &buffer, &watermark, check).await;
         if s.complete {
-            health.record_withdrawal_sweep(s.rows as u64, s.landed as u64, s.anomaly as u64);
+            let kind6_flag = pool.lock().unwrap_or_else(|e| e.into_inner()).flag();
+            health.record_withdrawal_sweep(
+                s.rows as u64,
+                s.landed as u64,
+                s.anomaly as u64,
+                crate::log_node::SweepCrossing {
+                    provable: s.provable.clone(),
+                    not_provable: s.not_provable.clone(),
+                    kind6_flag,
+                },
+            );
         }
         if s.pending + s.deferred + s.anomaly > 0 {
             info!(
@@ -2159,6 +2310,27 @@ mod tests {
                 consumed_settle_gated(Some(200), true, k5),
                 NoKind(_)
             ));
+        }
+    }
+
+    /// The cut's crossing rule: only the row's own Payment, with a tes or tec result, has a
+    /// historical form after the cut (kind 2 / kind 6).
+    #[test]
+    fn the_historical_kind_after_a_cut() {
+        use crate::log_entry::{WD_FINALIZE_HISTORICAL as K2, WD_ROLLBACK_FAILED_HISTORICAL as K6};
+        assert_eq!(historical_kind(Some(0), true), Ok(K2));
+        for r in [100u8, 125, 199] {
+            assert_eq!(historical_kind(Some(r), true), Ok(K6), "{r}");
+            assert!(historical_kind(Some(r), false).is_err(), "{r}");
+        }
+        assert!(historical_kind(Some(0), false)
+            .unwrap_err()
+            .contains("not the row's own Payment"));
+        assert!(historical_kind(None, true)
+            .unwrap_err()
+            .contains("unreadable"));
+        for r in [1u8, 99, 200, 255] {
+            assert!(historical_kind(Some(r), true).is_err(), "{r}");
         }
     }
 

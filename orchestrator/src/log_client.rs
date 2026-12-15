@@ -1148,6 +1148,17 @@ impl LogClient {
         Ok(wd_settle_kind5_capability(&v))
     }
 
+    /// One `/version` read for the cut preflight's view of an enclave: its MRENCLAVE and whether it
+    /// settles kind 6. Used on the STAGED enclave (the free slot) as well as this node's own.
+    pub async fn version_kind6(&self) -> Result<([u8; 32], bool), LogError> {
+        let root = self.base_url.strip_suffix("/v1").unwrap_or(&self.base_url);
+        let v = self
+            .send(self.client.get(format!("{root}/version")))
+            .await?;
+        let kind6 = wd_settle_kind6_capability(&v);
+        Self::shape(v, |v| Ok((hex32(v, "mrenclave")?, kind6)))
+    }
+
     /// Both withdrawal-settle capabilities from one `/version` read: (kind 5, kind 6).
     pub async fn wd_settle_caps(&self) -> Result<(bool, bool), LogError> {
         let root = self.base_url.strip_suffix("/v1").unwrap_or(&self.base_url);

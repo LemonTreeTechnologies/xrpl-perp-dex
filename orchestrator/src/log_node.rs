@@ -609,8 +609,12 @@ pub struct LogStatus {
     pub allowlist: Option<AllowlistRead>,
     /// Upgrade tooling: the last complete log withdrawal sweep (None before the first one). The cut
     /// preflight refuses while any reserved withdrawal's Payment has landed on the ledger but is not
-    /// settled yet: its settle proof needs that ledger's validations, which do not cross the cut.
+    /// settled yet, unless the NEW side can settle it from on-chain data after the cut (see
+    /// crate::log_cut): `crossable` / `blocked` split those rows, with the reason for each blocked one.
     pub withdrawals: Option<WithdrawalSweepRead>,
+    /// Upgrade tooling: the last read of the enclave staged in this node's free slot (the NEW of an
+    /// upgrade) and of this node's own, for the crossing rule above. None without a free slot known.
+    pub staged: Option<crate::log_cut::StagedJson>,
     /// D11.3, as this orchestrator knows it: true until a rejoin probe of its own enclave answered
     /// "not amnesic" (`rejoin` with no reports succeeded; a rejoin round's or a follow round's), and
     /// true again whenever a later probe did not (the enclave restarted under this host, a round is
@@ -691,8 +695,31 @@ pub struct WithdrawalSweepRead {
     /// Rows whose Payment can no longer land while the slot below them is unconsumed (an operator case).
     pub stranded: u64,
     pub age_ms: u64,
+    /// Of the landed rows: those the staged NEW can settle after the cut from on-chain data (filled in
+    /// when the status is served, from the sweep's proofs and the latest staged read).
+    pub crossable: Vec<crate::log_cut::CrossRow>,
+    /// The landed and stranded rows that may not cross the cut, each with why.
+    pub blocked: Vec<crate::log_cut::BlockedRow>,
+    /// `crossable`'s length.
+    pub crossable_historical: u64,
+    /// The sweep's historically provable rows and the rows it could not prove.
+    #[serde(skip)]
+    provable: Vec<crate::log_cut::CrossRow>,
+    #[serde(skip)]
+    not_provable: Vec<crate::log_cut::BlockedRow>,
+    /// This orchestrator's --log-wd-kind5 (kind 6 rides it).
+    #[serde(skip)]
+    kind6_flag: bool,
     #[serde(skip)]
     at: Option<Instant>,
+}
+
+/// One sweep's crossing evidence, for [`LogHealth::record_withdrawal_sweep`].
+#[derive(Debug, Clone, Default)]
+pub struct SweepCrossing {
+    pub provable: Vec<crate::log_cut::CrossRow>,
+    pub not_provable: Vec<crate::log_cut::BlockedRow>,
+    pub kind6_flag: bool,
 }
 
 fn age_ms(at: Option<Instant>) -> u64 {
@@ -782,8 +809,20 @@ impl LogHealth {
         if let Some(a) = s.allowlist.as_mut() {
             a.age_ms = age_ms(a.at);
         }
+        if let Some(st) = s.staged.as_mut() {
+            st.age_ms = age_ms(st.at);
+        }
         if let Some(w) = s.withdrawals.as_mut() {
             w.age_ms = age_ms(w.at);
+            let (c, b) = crate::log_cut::member_split(
+                &w.provable,
+                &w.not_provable,
+                s.staged.as_ref(),
+                w.kind6_flag,
+            );
+            w.crossable_historical = u64::try_from(c.len()).unwrap_or(u64::MAX);
+            w.crossable = c;
+            w.blocked = b;
         }
         s.amnesic_age_ms = age_ms(s.amnesic_at);
         if let Some(t) = s.trust_anchor.as_mut() {
@@ -853,16 +892,58 @@ impl LogHealth {
     }
 
     /// Record a complete log withdrawal sweep (for the cut preflight).
-    pub fn record_withdrawal_sweep(&self, rows: u64, landed_unsettled: u64, stranded: u64) {
+    pub fn record_withdrawal_sweep(
+        &self,
+        rows: u64,
+        landed_unsettled: u64,
+        stranded: u64,
+        crossing: SweepCrossing,
+    ) {
         self.update(|s| {
             s.withdrawals = Some(WithdrawalSweepRead {
                 rows,
                 landed_unsettled,
                 stranded,
                 age_ms: 0,
+                provable: crossing.provable,
+                not_provable: crossing.not_provable,
+                kind6_flag: crossing.kind6_flag,
                 at: Some(Instant::now()),
+                ..Default::default()
             })
         });
+    }
+
+    /// Record a read of the staged enclave at `base` (its MRENCLAVE and kind-6 capability) and of this
+    /// node's own MRENCLAVE; `Err` when either read failed.
+    pub fn record_staged(
+        &self,
+        base: &str,
+        read: std::result::Result<([u8; 32], [u8; 32], bool), String>,
+    ) {
+        let st = match read {
+            Ok((new, own, k6)) => crate::log_cut::StagedJson {
+                base: base.to_string(),
+                mrenclave: Some(hex::encode(new)),
+                own_mrenclave: Some(hex::encode(own)),
+                wd_settle_kind6: k6,
+                error: None,
+                age_ms: 0,
+                at: Some(Instant::now()),
+            },
+            Err(e) => crate::log_cut::StagedJson {
+                base: base.to_string(),
+                error: Some(e),
+                at: Some(Instant::now()),
+                ..Default::default()
+            },
+        };
+        self.update(|s| s.staged = Some(st));
+    }
+
+    /// This node's producer is quiesced (the sweep checks the crossing rule only then).
+    pub fn is_quiesced(&self) -> bool {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).quiesced
     }
 
     pub(crate) fn update(&self, f: impl FnOnce(&mut LogStatus)) {

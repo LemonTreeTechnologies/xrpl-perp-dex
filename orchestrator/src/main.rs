@@ -1109,6 +1109,13 @@ struct RunArgs {
     #[arg(long)]
     log_wd_kind5: bool,
 
+    /// Upgrade tooling: the API base of the enclave staged in this node's FREE slot (the NEW of a
+    /// Path-A upgrade), e.g. `https://localhost:9089/v1`. The cut preflight lets a landed withdrawal
+    /// cross the cut only when this staged NEW can settle it. Default: the other slot port
+    /// (9088 <-> 9089) of --enclave-url. Loopback only.
+    #[arg(long)]
+    log_staged_enclave_url: Option<String>,
+
     /// Persistent libp2p identity key path. Auto-generated on first run so
     /// the operator's peer_id is stable across restarts (required for any
     /// allowlist or forensic correlation).
@@ -3874,6 +3881,43 @@ async fn main() -> Result<()> {
                             tokio::time::sleep(log_withdraw::CAPS_EVERY).await;
                         }
                     });
+                }
+                {
+                    // upgrade tooling: read the enclave staged in the free slot (and this node's own
+                    // MRENCLAVE with it) for the cut preflight's crossing rule; a failed read is
+                    // recorded as such (fail-closed: crossing rows block)
+                    let staged = cli
+                        .log_staged_enclave_url
+                        .clone()
+                        .or_else(|| log_cut::staged_base(&cli.enclave_url));
+                    match staged {
+                        None => warn!(
+                            "replicated log: no free enclave slot known (--enclave-url is not on 9088/9089 and no --log-staged-enclave-url): a landed withdrawal never crosses an upgrade cut"
+                        ),
+                        Some(base) => {
+                            let own = log_client.clone();
+                            let health = log_health.clone();
+                            match log_client::LogClient::new(&base) {
+                                Err(e) => warn!(
+                                    "replicated log: the staged enclave base {base} is not usable ({e:#}); a landed withdrawal never crosses an upgrade cut"
+                                ),
+                                Ok(new) => {
+                                    info!("replicated log: the free slot for an upgrade's NEW enclave is {base}");
+                                    tokio::spawn(async move {
+                                        loop {
+                                            let read = match (new.version_kind6().await, own.mrenclave().await) {
+                                                (Ok((m, k6)), Ok(o)) => Ok((m, o, k6)),
+                                                (Err(e), _) => Err(format!("{e}")),
+                                                (_, Err(e)) => Err(format!("own enclave: {e}")),
+                                            };
+                                            health.record_staged(&base, read);
+                                            tokio::time::sleep(log_withdraw::CAPS_EVERY).await;
+                                        }
+                                    });
+                                }
+                            }
+                        }
+                    }
                 }
                 let same_platform = cli.log_xfer_same_platform;
                 let peers = log_node::other_members(&members, &p2p_node.peer_id);

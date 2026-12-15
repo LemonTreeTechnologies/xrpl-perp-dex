@@ -724,6 +724,11 @@ pub struct SettlePool {
 
 impl SettlePool {
     /// A pool with the kind-5 gate set as configured.
+    /// This orchestrator's `--log-wd-kind5` (kinds 5 and 6 ride it).
+    pub fn flag(&self) -> bool {
+        self.kind5
+    }
+
     pub fn new(kind5: bool) -> Self {
         SettlePool {
             kind5,
