@@ -41,7 +41,7 @@ pub struct CutJson {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct WithdrawalsJson {
-    pub pending_rows: u64,
+    pub rows: u64,
     pub landed_unsettled: u64,
     pub stranded: u64,
     pub age_ms: u64,
@@ -451,7 +451,7 @@ mod tests {
             amnesic: Some(serde_json::json!(false)),
             amnesic_age_ms: Some(serde_json::json!(1_000)),
             withdrawals: Some(WithdrawalsJson {
-                pending_rows: 1,
+                rows: 1,
                 age_ms: 5_000,
                 ..Default::default()
             }),
@@ -506,7 +506,7 @@ mod tests {
         );
         // in-flight rows whose slot is not consumed yet are carried (the rehearsal resolves them on NEW)
         let mut m = three();
-        m[0].1.withdrawals.as_mut().unwrap().pending_rows = 5;
+        m[0].1.withdrawals.as_mut().unwrap().rows = 5;
         m[0].1.withdrawals.as_mut().unwrap().age_ms = MAX_WITHDRAWAL_SWEEP_AGE_MS;
         assert!(cut_verdict(&m, MAX_CUT_AGE_MS).is_ok());
     }
@@ -657,7 +657,7 @@ mod tests {
                     "builder_open": false, "fenced": false, "read_while_quiesced": true, "age_ms": 1000},
             "allowlist": {"epoch": 2, "digest": "a".repeat(64), "age_ms": 1000},
             "amnesic": false, "amnesic_age_ms": 1000,
-            "withdrawals": {"pending_rows": 0, "landed_unsettled": 0, "stranded": 0, "age_ms": 1000}
+            "withdrawals": {"rows": 0, "landed_unsettled": 0, "stranded": 0, "age_ms": 1000}
         })
     }
 
@@ -673,7 +673,7 @@ mod tests {
         assert!(serde_json::to_value(h.snapshot()).unwrap()["withdrawals"].is_null());
         h.record_withdrawal_sweep(3, 1, 0);
         let w = read(&h);
-        assert_eq!((w.pending_rows, w.landed_unsettled, w.stranded), (3, 1, 0));
+        assert_eq!((w.rows, w.landed_unsettled, w.stranded), (3, 1, 0));
         assert!(w.age_ms < 5_000, "{w:?}");
         let mut m = three();
         m[0].1.withdrawals = Some(w);

@@ -683,8 +683,8 @@ pub struct AllowlistRead {
 /// One complete log withdrawal sweep, as the cut preflight reads it.
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct WithdrawalSweepRead {
-    /// Reserved withdrawals the enclave still lists as pending.
-    pub pending_rows: u64,
+    /// Every reserved withdrawal the enclave listed in this pass (any verdict).
+    pub rows: u64,
     /// Of those, rows whose escrow Sequence slot is consumed: the Payment landed (tesSUCCESS or a tec
     /// result) and the row waits for its settle (E6) to be carried.
     pub landed_unsettled: u64,
@@ -853,10 +853,10 @@ impl LogHealth {
     }
 
     /// Record a complete log withdrawal sweep (for the cut preflight).
-    pub fn record_withdrawal_sweep(&self, pending_rows: u64, landed_unsettled: u64, stranded: u64) {
+    pub fn record_withdrawal_sweep(&self, rows: u64, landed_unsettled: u64, stranded: u64) {
         self.update(|s| {
             s.withdrawals = Some(WithdrawalSweepRead {
-                pending_rows,
+                rows,
                 landed_unsettled,
                 stranded,
                 age_ms: 0,
