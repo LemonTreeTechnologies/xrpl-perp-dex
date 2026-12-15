@@ -35,7 +35,10 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 
-use crate::log_entry::{WD_FINALIZE, WD_ROLLBACK_EXPIRED, WD_ROLLBACK_FAILED, WD_ROLLBACK_STOLEN};
+use crate::log_entry::{
+    WD_FINALIZE, WD_FINALIZE_HISTORICAL, WD_ROLLBACK_EXPIRED, WD_ROLLBACK_FAILED,
+    WD_ROLLBACK_FAILED_HISTORICAL, WD_ROLLBACK_STOLEN,
+};
 use crate::withdrawal::WithdrawRequest;
 
 /// L = validated + this, as the legacy path (withdrawal.rs WITHDRAWAL_LAST_LEDGER_WINDOW).
@@ -433,7 +436,7 @@ pub mod rc {
     /// above the pin window (an E2 re-anchor moves it)
     pub const ABOVE_WINDOW: i64 = -3081;
     pub const NOT_IN_TREE: i64 = -3087;
-    /// R-f: the tx at S succeeded (tes): it is a finalize
+    /// R-f (kind 5 or 6): the tx at S succeeded (tes): it is a finalize
     pub const RF_ON_LANDED: i64 = -3172;
     /// R-f: the tx at S carries a result that is neither tes nor tec
     pub const RF_NOT_TEC: i64 = -3173;
@@ -484,9 +487,18 @@ pub fn settle_verdict(kind: u8, answer: Result<(), i64>) -> SettleVerdict {
         // finalize ⇄ R-f: the enclave read the tx's result from the proof itself
         Err(rc::TX_FAILED) if kind == WD_FINALIZE => SettleVerdict::Flip(WD_ROLLBACK_FAILED),
         Err(rc::RF_ON_LANDED) if kind == WD_ROLLBACK_FAILED => SettleVerdict::Flip(WD_FINALIZE),
+        // the same pair proven historically (XHWF): kind 2 ⇄ kind 6
+        Err(rc::TX_FAILED) if kind == WD_FINALIZE_HISTORICAL => {
+            SettleVerdict::Flip(WD_ROLLBACK_FAILED_HISTORICAL)
+        }
+        Err(rc::RF_ON_LANDED) if kind == WD_ROLLBACK_FAILED_HISTORICAL => {
+            SettleVerdict::Flip(WD_FINALIZE_HISTORICAL)
+        }
         // a result outside tes/tec is a fact about the tx, not a transient: for an operator
         Err(rc::RF_NOT_TEC) => SettleVerdict::Dropped,
         Err(rc::BELOW_PIN) if kind == WD_FINALIZE => SettleVerdict::NeedsHistorical,
+        // a failed Payment below the pin: R-f's historical form (kind 6) is built by the sweep
+        Err(rc::BELOW_PIN) if kind == WD_ROLLBACK_FAILED => SettleVerdict::NeedsHistorical,
         Err(
             rc::LATCH_SET
             | rc::QUORUM_FLOOR
@@ -543,11 +555,16 @@ pub struct MemberCaps {
     /// member set known means no kind 5.
     members: Vec<libp2p::PeerId>,
     seen: HashMap<libp2p::PeerId, (bool, Instant)>,
+    /// Kind-6 claims ([`crate::log_wire::LogGossip::CapsKind6`]), kept apart from the kind-5 ones: a
+    /// member running an orchestrator that predates kind 6 never sends one, so it stays unknown here
+    /// (not capable) while its kind-5 claim still counts.
+    seen6: HashMap<libp2p::PeerId, (bool, Instant)>,
 }
 
 impl MemberCaps {
     pub fn set_members(&mut self, members: Vec<libp2p::PeerId>) {
         self.seen.retain(|p, _| members.contains(p));
+        self.seen6.retain(|p, _| members.contains(p));
         self.members = members;
     }
 
@@ -560,25 +577,52 @@ impl MemberCaps {
         true
     }
 
+    /// A kind-6 claim from `author`; one from outside the members is ignored.
+    pub fn record_kind6(&mut self, author: libp2p::PeerId, capable: bool, now: Instant) -> bool {
+        if !self.members.contains(&author) {
+            return false;
+        }
+        self.seen6.insert(author, (capable, now));
+        true
+    }
+
     /// `Ok` only when the member set is known and every member's latest claim is `true` and no
     /// older than [`CAPS_MAX_AGE`]; otherwise the first reason it is not.
     pub fn all_capable(&self, now: Instant) -> std::result::Result<(), String> {
+        self.all_capable_in(&self.seen, 5, now)
+    }
+
+    /// [`Self::all_capable`] for kind 6: every member's latest kind-6 claim is `true` and recent.
+    pub fn all_capable_kind6(&self, now: Instant) -> std::result::Result<(), String> {
+        self.all_capable_in(&self.seen6, 6, now)
+    }
+
+    fn all_capable_in(
+        &self,
+        seen: &HashMap<libp2p::PeerId, (bool, Instant)>,
+        kind: u8,
+        now: Instant,
+    ) -> std::result::Result<(), String> {
         if self.members.is_empty() {
             return Err("the member set is not known".into());
         }
         for m in &self.members {
-            match self.seen.get(m) {
-                None => return Err(format!("member {m} has not reported its capability")),
+            match seen.get(m) {
+                None => {
+                    return Err(format!(
+                        "member {m} has not reported its kind-{kind} capability"
+                    ))
+                }
                 Some((false, _)) => {
                     return Err(format!(
-                        "member {m} reports its enclave cannot settle kind 5"
+                        "member {m} reports its enclave cannot settle kind {kind}"
                     ))
                 }
                 Some((true, at)) => {
                     let age = now.saturating_duration_since(*at);
                     if age > CAPS_MAX_AGE {
                         return Err(format!(
-                            "member {m}'s capability report is {}s old (max {}s)",
+                            "member {m}'s kind-{kind} capability report is {}s old (max {}s)",
                             age.as_secs(),
                             CAPS_MAX_AGE.as_secs()
                         ));
@@ -590,9 +634,30 @@ impl MemberCaps {
     }
 }
 
-pub fn settle_verdict_gated(kind: u8, answer: Result<(), i64>, kind5: bool) -> SettleVerdict {
+/// [`settle_verdict`] under the kind-5 and kind-6 gates.
+///
+/// - A flip to kind 5 with kind 5 off is dropped (the pre-R-f handling, unchanged).
+/// - A flip to kind 6 (a historical finalize whose Payment failed) with kind 6 off is HELD, not
+///   dropped, while kind 5 is on: the row is taken out of the pool and marked as wanting the
+///   historical form ([`SettleVerdict::NeedsHistorical`]), so each sweep pass rebuilds it and, while
+///   kind 6 is still off cluster-wide, logs the deferral and leaves the row pending — the same
+///   handling as an R-f the sweep cannot prove yet. As soon as every member reports kind 6 the next
+///   pass offers it. `Dropped` would instead back the row off for [`DROP_BACKOFF`] and re-offer the
+///   historical finalize, which the enclave refuses again: nothing gained, ten minutes lost.
+/// - With kind 5 off too (the flag is off) a historical finalize refused as not succeeded is
+///   dropped, exactly as it was before kind 6 existed.
+pub fn settle_verdict_gated(
+    kind: u8,
+    answer: Result<(), i64>,
+    kind5: bool,
+    kind6: bool,
+) -> SettleVerdict {
     match settle_verdict(kind, answer) {
         SettleVerdict::Flip(WD_ROLLBACK_FAILED) if !kind5 => SettleVerdict::Dropped,
+        SettleVerdict::Flip(WD_ROLLBACK_FAILED_HISTORICAL) if !kind5 => SettleVerdict::Dropped,
+        SettleVerdict::Flip(WD_ROLLBACK_FAILED_HISTORICAL) if !kind6 => {
+            SettleVerdict::NeedsHistorical
+        }
         v => v,
     }
 }
@@ -640,6 +705,12 @@ pub struct SettlePool {
     enclave_kind5: bool,
     /// When `enclave_kind5` was last read; older than [`CAPS_MAX_AGE`] it counts as false.
     enclave_kind5_at: Option<Instant>,
+    /// Whether this node's enclave says it settles kind 6 (R-f proven historically, `/version`
+    /// `capabilities.wd_settle_kind6`; a missing key is false). Kind 6 rides the same flag as kind 5
+    /// and is used only while kind 5 is, this is on, and every other member claims kind 6 too.
+    enclave_kind6: bool,
+    /// When `enclave_kind6` was last read; older than [`CAPS_MAX_AGE`] it counts as false.
+    enclave_kind6_at: Option<Instant>,
     /// The other members' claims: kind 5 is offered only when all of them are capable.
     peers: MemberCaps,
     items: BTreeMap<u32, SettleItem>,
@@ -683,6 +754,60 @@ impl SettlePool {
         self.members_verified(now).err()
     }
 
+    /// Kind 6 is in use now ([`Self::kind6_at`]).
+    pub fn kind6(&self) -> bool {
+        self.kind6_at(Instant::now())
+    }
+
+    /// Kind 6 (R-f proven historically) is in use: kind 5 is ([`Self::kind5_at`]: the flag, this
+    /// node's kind-5 read, every member's kind-5 claim), AND this node's enclave reported kind 6
+    /// within [`CAPS_MAX_AGE`], AND every other member claimed kind 6 within it
+    /// ([`MemberCaps::all_capable_kind6`]). Fail-closed like kind 5.
+    pub fn kind6_at(&self, now: Instant) -> bool {
+        self.kind6_blocker(now).is_none()
+    }
+
+    /// Why kind 6 is off at `now`, or `None` when it is on.
+    pub fn kind6_blocker(&self, now: Instant) -> Option<String> {
+        if let Some(why) = self.kind5_blocker(now) {
+            return Some(format!("kind 5 is off: {why}"));
+        }
+        if !self.own_claim_kind6(now) {
+            return Some("this node's enclave has not reported wd_settle_kind6 recently".into());
+        }
+        self.peers.all_capable_kind6(now).err()
+    }
+
+    /// What this node gossips as its kind-6 claim: its enclave's capability, if read recently.
+    pub fn own_claim_kind6(&self, now: Instant) -> bool {
+        self.enclave_kind6
+            && self
+                .enclave_kind6_at
+                .is_some_and(|t| now.saturating_duration_since(t) <= CAPS_MAX_AGE)
+    }
+
+    /// Record this node's enclave's kind-6 capability; returns whether [`Self::kind6`] changed.
+    pub fn set_enclave_kind6(&mut self, capable: bool) -> bool {
+        self.set_enclave_kind6_at(capable, Instant::now())
+    }
+
+    pub fn set_enclave_kind6_at(&mut self, capable: bool, now: Instant) -> bool {
+        let before = self.kind6_at(now);
+        self.enclave_kind6 = capable;
+        self.enclave_kind6_at = Some(now);
+        before != self.kind6_at(now)
+    }
+
+    /// A member's kind-6 capability claim (gossip); one from outside the members is ignored.
+    pub fn record_member_caps_kind6(
+        &mut self,
+        author: libp2p::PeerId,
+        capable: bool,
+        now: Instant,
+    ) -> bool {
+        self.peers.record_kind6(author, capable, now)
+    }
+
     /// What this node gossips to the members: its enclave's capability, if read recently.
     pub fn own_claim(&self, now: Instant) -> bool {
         self.enclave_kind5
@@ -713,6 +838,11 @@ impl SettlePool {
         self.peers.all_capable(now)
     }
 
+    /// Whether every other member is verified kind-6 capable at `now`.
+    pub fn members_verified_kind6(&self, now: Instant) -> std::result::Result<(), String> {
+        self.peers.all_capable_kind6(now)
+    }
+
     /// A member's capability claim (gossip); one from outside the members is ignored.
     pub fn record_member_caps(
         &mut self,
@@ -732,14 +862,26 @@ impl SettlePool {
             );
             return SettleOffered::Gated;
         }
+        if kind == WD_ROLLBACK_FAILED_HISTORICAL && !self.kind6_at(now) {
+            tracing::warn!(
+                sequence,
+                why = self.kind6_blocker(now).unwrap_or_default(),
+                "log withdrawals: a kind-6 (R-f historical) settle is not pooled: kind 6 is off"
+            );
+            return SettleOffered::Gated;
+        }
         if self.backoff.get(&sequence).is_some_and(|t| now < *t) {
             return SettleOffered::BackingOff;
         }
         self.backoff.remove(&sequence);
         if let Some(i) = self.items.get_mut(&sequence) {
             // a pooled R-a or R-f (flipped by the enclave's own answer) is not undone by the sweep's
-            // finalize; the sweep's R-f (it read a tec result) does replace a pooled finalize
-            if !(matches!(i.kind, WD_ROLLBACK_STOLEN | WD_ROLLBACK_FAILED) && kind == WD_FINALIZE) {
+            // finalize; the sweep's R-f (it read a tec result) does replace a pooled finalize. The
+            // historical pair the same: a pooled kind 6 is not undone by the sweep's kind 2
+            let keep = (matches!(i.kind, WD_ROLLBACK_STOLEN | WD_ROLLBACK_FAILED)
+                && kind == WD_FINALIZE)
+                || (i.kind == WD_ROLLBACK_FAILED_HISTORICAL && kind == WD_FINALIZE_HISTORICAL);
+            if !keep {
                 i.kind = kind;
             }
             i.blob = blob;
@@ -801,10 +943,12 @@ impl SettlePool {
         // a kind-5 proof pooled while kind 5 was on stays pooled, but goes into a batch only while it
         // is still on: a member may have turned unknown or incapable since
         let kind5 = self.kind5_at(now);
+        let kind6 = self.kind6_at(now);
         self.items
             .iter()
             .filter(|(_, i)| i.retry_at.is_none_or(|t| now >= t))
             .filter(|(_, i)| i.kind != WD_ROLLBACK_FAILED || kind5)
+            .filter(|(_, i)| i.kind != WD_ROLLBACK_FAILED_HISTORICAL || kind6)
             .filter_map(|(s, i)| {
                 let entry = crate::log_entry::encode_wd_settle(i.kind, &i.blob).ok()?;
                 Some(SettleLead {
@@ -827,13 +971,23 @@ impl SettlePool {
         now: Instant,
     ) -> SettleVerdict {
         let kind5 = self.kind5_at(now);
-        let v = settle_verdict_gated(kind, answer, kind5);
+        let kind6 = self.kind6_at(now);
+        let v = settle_verdict_gated(kind, answer, kind5, kind6);
         if !kind5 && kind == WD_FINALIZE && answer == Err(rc::TX_FAILED) {
             tracing::warn!(
                 sequence,
                 "log withdrawals: the Payment at S was included and failed (tec); kind 5 (R-f) is off \
                  on this node (--log-wd-kind5), so the row is not rolled back by the log: it backs off \
                  and needs an operator, as before R-f"
+            );
+        }
+        if kind5 && !kind6 && kind == WD_FINALIZE_HISTORICAL && answer == Err(rc::TX_FAILED) {
+            tracing::warn!(
+                sequence,
+                why = self.kind6_blocker(now).unwrap_or_default(),
+                "log withdrawals: the Payment at S was included and failed (tec), proven historically; \
+                 R-f historical (kind 6) is not enabled cluster-wide, so the row stays pending and the \
+                 sweep offers kind 6 once it is"
             );
         }
         match v {
@@ -878,7 +1032,6 @@ pub type SharedSettlePool = Arc<std::sync::Mutex<SettlePool>>;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::log_entry::WD_FINALIZE_HISTORICAL;
 
     const ESCROW: &str = "rsYxPK8SyEeozagj6CiLKAdi1NAi1Y2Bh7";
     const DEST: &str = "rPT1Sjq2YGrBMTttX4GZHjKu9dyfzbpAYe";
@@ -1151,15 +1304,16 @@ mod tests {
             settle_verdict(WD_ROLLBACK_FAILED, Err(rc::RF_NOT_TEC)),
             Dropped
         );
-        // R-f has no historical form: below the pin it backs off, it is never sent as kind 2
+        // R-f below the pin asks for its historical form (kind 6), never for kind 2
         assert_eq!(
             settle_verdict(WD_ROLLBACK_FAILED, Err(rc::BELOW_PIN)),
+            NeedsHistorical
+        );
+        // finalize and historical finalize flip on TX_FAILED (to 5 and 6); R-a does not
+        assert_eq!(
+            settle_verdict(WD_ROLLBACK_STOLEN, Err(rc::TX_FAILED)),
             Dropped
         );
-        // only finalize flips on TX_FAILED; the other kinds do not turn into R-f
-        for k in [WD_ROLLBACK_STOLEN, crate::log_entry::WD_FINALIZE_HISTORICAL] {
-            assert_eq!(settle_verdict(k, Err(rc::TX_FAILED)), Dropped, "kind {k}");
-        }
         assert_eq!(settle_verdict(WD_ROLLBACK_FAILED, Ok(())), Carried);
         assert_eq!(settle_verdict(WD_ROLLBACK_FAILED, Err(rc::NO_ROW)), Gone);
         for c in [-3015, -3071, -3081, -3087, -3208, -3212, -74, -17] {
@@ -1313,20 +1467,23 @@ mod tests {
         use SettleVerdict::*;
         assert!(!SettlePool::default().kind5(), "off by default");
         assert_eq!(
-            settle_verdict_gated(WD_FINALIZE, Err(rc::TX_FAILED), false),
+            settle_verdict_gated(WD_FINALIZE, Err(rc::TX_FAILED), false, false),
             Dropped
         );
         assert_eq!(
-            settle_verdict_gated(WD_FINALIZE, Err(rc::TX_FAILED), true),
+            settle_verdict_gated(WD_FINALIZE, Err(rc::TX_FAILED), true, false),
             Flip(WD_ROLLBACK_FAILED)
         );
         // every other answer is the ungated one, in both modes
         for k5 in [false, true] {
             assert_eq!(
-                settle_verdict_gated(WD_FINALIZE, Err(rc::DIFFERENT_CONTENT), k5),
+                settle_verdict_gated(WD_FINALIZE, Err(rc::DIFFERENT_CONTENT), k5, false),
                 Flip(WD_ROLLBACK_STOLEN)
             );
-            assert_eq!(settle_verdict_gated(WD_FINALIZE, Ok(()), k5), Carried);
+            assert_eq!(
+                settle_verdict_gated(WD_FINALIZE, Ok(()), k5, false),
+                Carried
+            );
         }
         let now = Instant::now();
         let mut p = SettlePool::default();
@@ -1492,5 +1649,241 @@ mod tests {
             p.offer(u32::MAX, WD_FINALIZE, vec![1], now),
             SettleOffered::Full
         );
+    }
+
+    /// Kind 6 is R-f proven historically: the enclave's answers move between kind 2 and kind 6
+    /// exactly as they move between kind 1 and kind 5.
+    #[test]
+    fn historical_failed_landing_codes_map_to_the_right_next_step() {
+        use SettleVerdict::*;
+        let k6 = WD_ROLLBACK_FAILED_HISTORICAL;
+        // a historical finalize on a tx that failed: the same XHWF bundle, as kind 6
+        assert_eq!(
+            settle_verdict(WD_FINALIZE_HISTORICAL, Err(rc::TX_FAILED)),
+            Flip(k6)
+        );
+        // kind 6 on a tx that succeeded: the same bundle, as a historical finalize
+        assert_eq!(
+            settle_verdict(k6, Err(rc::RF_ON_LANDED)),
+            Flip(WD_FINALIZE_HISTORICAL)
+        );
+        // RF_ON_LANDED on kind 6 never goes to kind 1 (the bundle is XHWF), and kind 5's flips are
+        // not kind 6's
+        assert_ne!(settle_verdict(k6, Err(rc::RF_ON_LANDED)), Flip(WD_FINALIZE));
+        assert_eq!(
+            settle_verdict(WD_FINALIZE, Err(rc::TX_FAILED)),
+            Flip(WD_ROLLBACK_FAILED)
+        );
+        // a different tx, or a result outside tec: for an operator, as kind 5
+        assert_eq!(settle_verdict(k6, Err(rc::DIFFERENT_CONTENT)), Dropped);
+        assert_eq!(settle_verdict(k6, Err(rc::RF_NOT_TEC)), Dropped);
+        assert_eq!(settle_verdict(k6, Ok(())), Carried);
+        assert_eq!(settle_verdict(k6, Err(rc::NO_ROW)), Gone);
+        // the codes kind 2 gives for quorum / chain / window: the same verdicts
+        for c in [-3015, -3071, -3081, -3087, -3208, -3212, -74, -17] {
+            assert_eq!(settle_verdict(k6, Err(c)), Retry, "code {c}");
+            assert_eq!(
+                settle_verdict(k6, Err(c)),
+                settle_verdict(WD_FINALIZE_HISTORICAL, Err(c)),
+                "code {c}"
+            );
+        }
+        assert_eq!(
+            settle_verdict(k6, Err(rc::BELOW_PIN)),
+            settle_verdict(WD_FINALIZE_HISTORICAL, Err(rc::BELOW_PIN)),
+        );
+    }
+
+    /// The gate on the flips: a flip to kind 6 while kind 6 is off is held (the row stays pending and
+    /// the sweep is asked for the historical form), never dropped; with the flag off it is the
+    /// pre-kind-6 drop. Kind 5's gating is unchanged.
+    #[test]
+    fn a_flip_to_kind6_is_held_while_kind6_is_off() {
+        use SettleVerdict::*;
+        let k6 = WD_ROLLBACK_FAILED_HISTORICAL;
+        let tec2 =
+            |k5, k6on| settle_verdict_gated(WD_FINALIZE_HISTORICAL, Err(rc::TX_FAILED), k5, k6on);
+        assert_eq!(tec2(true, true), Flip(k6));
+        assert_eq!(tec2(true, false), NeedsHistorical, "held, not dropped");
+        assert_eq!(tec2(false, false), Dropped, "flag off: as before kind 6");
+        // the flip back to kind 2 needs no gate
+        for (k5, k6on) in [(false, false), (true, false), (true, true)] {
+            assert_eq!(
+                settle_verdict_gated(k6, Err(rc::RF_ON_LANDED), k5, k6on),
+                Flip(WD_FINALIZE_HISTORICAL)
+            );
+            // kind 5's gate does not look at kind 6
+            assert_eq!(
+                settle_verdict_gated(WD_FINALIZE, Err(rc::TX_FAILED), k5, k6on),
+                if k5 {
+                    Flip(WD_ROLLBACK_FAILED)
+                } else {
+                    Dropped
+                }
+            );
+        }
+        // in the pool: the historical finalize is taken out, the row is marked for the historical
+        // form, and it is NOT backing off: the sweep's next proof goes straight in
+        let now = Instant::now();
+        let mut p = SettlePool::new(true);
+        members_capable(&mut p, now);
+        p.set_enclave_kind5_at(true, now);
+        assert!(p.kind5_at(now) && !p.kind6_at(now));
+        p.offer(5, WD_FINALIZE_HISTORICAL, vec![1], now);
+        assert_eq!(
+            p.answer(5, WD_FINALIZE_HISTORICAL, Err(rc::TX_FAILED), now),
+            NeedsHistorical
+        );
+        assert!(p.wants_historical(5));
+        assert_eq!(p.kind_of(5), None);
+        assert_eq!(
+            p.offer(5, WD_FINALIZE_HISTORICAL, vec![1], now),
+            SettleOffered::New,
+            "not backing off"
+        );
+    }
+
+    /// A kind-5 settle refused as below the pin asks the sweep for the historical form.
+    #[test]
+    fn a_failed_payment_below_the_pin_asks_for_the_historical_proof() {
+        let now = Instant::now();
+        let mut p = SettlePool::new(true);
+        members_capable(&mut p, now);
+        p.set_enclave_kind5_at(true, now);
+        p.offer(5, WD_ROLLBACK_FAILED, vec![1], now);
+        assert_eq!(
+            p.answer(5, WD_ROLLBACK_FAILED, Err(rc::BELOW_PIN), now),
+            SettleVerdict::NeedsHistorical
+        );
+        assert!(p.wants_historical(5));
+        assert_eq!(p.kind_of(5), None);
+    }
+
+    /// Members with kind-5 and kind-6 claims as given, all at `now`.
+    fn members_with(p: &mut SettlePool, now: Instant, k6: [bool; 2]) -> [libp2p::PeerId; 2] {
+        let m = members_capable(p, now);
+        for (x, c) in m.iter().zip(k6) {
+            assert!(p.record_member_caps_kind6(*x, c, now));
+        }
+        m
+    }
+
+    /// The kind-6 gate: the kind-5 gate, AND this node's enclave reported kind 6 recently, AND every
+    /// other member claimed kind 6 recently. Each missing piece turns it off; kind 5 is not affected.
+    #[test]
+    fn kind6_is_offered_only_when_kind5_is_and_every_member_is_kind6_capable() {
+        let t0 = Instant::now();
+        let full = |flag: bool| {
+            let mut p = SettlePool::new(flag);
+            p.set_enclave_kind5_at(true, t0);
+            p.set_enclave_kind6_at(true, t0);
+            let m = members_with(&mut p, t0, [true, true]);
+            (p, m)
+        };
+        // all capable: on
+        let (p, _) = full(true);
+        assert!(p.kind6_at(t0), "{:?}", p.kind6_blocker(t0));
+        // the flag off: off
+        let (p, _) = full(false);
+        assert!(!p.kind6_at(t0));
+        assert!(p.kind6_blocker(t0).unwrap().contains("kind 5 is off"));
+        // own enclave lacks kind 6: off, kind 5 still on
+        let (mut p, _) = full(true);
+        p.set_enclave_kind6_at(false, t0);
+        assert!(!p.kind6_at(t0) && p.kind5_at(t0));
+        assert!(p.kind6_blocker(t0).unwrap().contains("wd_settle_kind6"));
+        assert!(!p.own_claim_kind6(t0));
+        // own enclave lacks kind 5: off (kind 6 needs kind 5)
+        let (mut p, _) = full(true);
+        p.set_enclave_kind5_at(false, t0);
+        assert!(!p.kind6_at(t0));
+        // one member reports its enclave cannot settle kind 6: off
+        let (mut p, [_, b]) = full(true);
+        p.record_member_caps_kind6(b, false, t0);
+        assert!(!p.kind6_at(t0) && p.kind5_at(t0));
+        assert!(p
+            .kind6_blocker(t0)
+            .unwrap()
+            .contains("cannot settle kind 6"));
+        // an older member: its kind-5 claim arrives, it never sends a kind-6 one
+        let mut p = SettlePool::new(true);
+        p.set_enclave_kind5_at(true, t0);
+        p.set_enclave_kind6_at(true, t0);
+        let [a, _] = members_capable(&mut p, t0);
+        p.record_member_caps_kind6(a, true, t0);
+        assert!(p.kind5_at(t0), "kind 5 unaffected");
+        assert!(!p.kind6_at(t0));
+        assert!(p.kind6_blocker(t0).unwrap().contains("has not reported"));
+        // a non-member's kind-6 claim is not taken
+        assert!(!p.record_member_caps_kind6(libp2p::PeerId::random(), true, t0));
+        // stale: a member's kind-6 claim ages out while its kind-5 one is fresh
+        let (mut p, [a, b]) = full(true);
+        let late = t0 + CAPS_MAX_AGE + Duration::from_secs(1);
+        p.set_enclave_kind5_at(true, late);
+        p.set_enclave_kind6_at(true, late);
+        p.record_member_caps(a, true, late);
+        p.record_member_caps(b, true, late);
+        p.record_member_caps_kind6(a, true, late);
+        assert!(p.kind5_at(late));
+        assert!(!p.kind6_at(late), "b's kind-6 claim is stale");
+        assert!(p.kind6_blocker(late).unwrap().contains("old"));
+        p.record_member_caps_kind6(b, true, late);
+        assert!(p.kind6_at(late));
+        // this node's own kind-6 read gone stale: off, and it claims nothing
+        let later = late + CAPS_MAX_AGE + Duration::from_secs(1);
+        p.set_enclave_kind5_at(true, later);
+        for x in [a, b] {
+            p.record_member_caps(x, true, later);
+            p.record_member_caps_kind6(x, true, later);
+        }
+        assert!(p.kind5_at(later));
+        assert!(!p.kind6_at(later), "own kind-6 read stale");
+        assert!(!p.own_claim_kind6(later));
+    }
+
+    /// A kind-6 proof is pooled and batched only while kind 6 is on; refused at the pool it is not
+    /// put in back-off (nothing is dropped); a pooled kind 6 is not undone by the sweep's kind 2.
+    #[test]
+    fn kind6_is_pooled_and_batched_only_while_kind6_is_on() {
+        let k6 = WD_ROLLBACK_FAILED_HISTORICAL;
+        let t0 = Instant::now();
+        let mut p = SettlePool::new(true);
+        p.set_enclave_kind5_at(true, t0);
+        p.set_enclave_kind6_at(true, t0);
+        let [_, b] = members_with(&mut p, t0, [true, false]);
+        assert_eq!(p.offer(7, k6, vec![5], t0), SettleOffered::Gated);
+        assert!(p.for_batch(t0, 16).is_empty());
+        assert_eq!(
+            p.offer(7, WD_FINALIZE_HISTORICAL, vec![5], t0),
+            SettleOffered::New,
+            "not backing off"
+        );
+        p.record_member_caps_kind6(b, true, t0);
+        assert_eq!(p.offer(7, k6, vec![6], t0), SettleOffered::Replaced);
+        let lead = &p.for_batch(t0, 16)[0];
+        assert_eq!((lead.kind, lead.blob.clone()), (k6, vec![6]));
+        assert_eq!(
+            lead.entry,
+            crate::log_entry::encode_wd_settle(k6, &[6]).unwrap()
+        );
+        // the sweep's historical finalize does not undo the pooled kind 6
+        p.offer(7, WD_FINALIZE_HISTORICAL, vec![7], t0);
+        assert_eq!(p.kind_of(7), Some(k6));
+        // a member turns incapable: the pooled kind 6 stays out of the batch
+        p.record_member_caps_kind6(b, false, t0);
+        assert!(p.for_batch(t0, 16).is_empty());
+        // and a historical finalize the enclave answers as failed flips to kind 6 while it is on
+        p.record_member_caps_kind6(b, true, t0);
+        p.offer(8, WD_FINALIZE_HISTORICAL, vec![8], t0);
+        assert_eq!(
+            p.answer(8, WD_FINALIZE_HISTORICAL, Err(rc::TX_FAILED), t0),
+            SettleVerdict::Flip(k6)
+        );
+        assert_eq!(p.kind_of(8), Some(k6));
+        assert_eq!(
+            p.answer(8, k6, Err(rc::RF_ON_LANDED), t0),
+            SettleVerdict::Flip(WD_FINALIZE_HISTORICAL)
+        );
+        assert_eq!(p.kind_of(8), Some(WD_FINALIZE_HISTORICAL));
     }
 }

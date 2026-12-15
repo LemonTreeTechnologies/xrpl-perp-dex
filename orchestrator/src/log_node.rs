@@ -1902,6 +1902,14 @@ pub async fn run_follower(
                         }
                     }
                 }
+                // upgrade tooling: a member's kind-6 claim (its own message: see LogGossip::CapsKind6)
+                Some(LogInbound { author, msg: Parsed::CapsKind6 { wd_settle_kind6 } }) => {
+                    if let Some(w) = prod.as_ref().and_then(|x| x.withdrawals.as_ref()) {
+                        if let Ok(mut pool) = w.lock() {
+                            pool.record_member_caps_kind6(author, wd_settle_kind6, Instant::now());
+                        }
+                    }
+                }
                 Some(LogInbound { author, msg: Parsed::View(r) }) => {
                     let anchor = f.store().last_seq().unwrap_or(0);
                     let ev = views.add(author, r, anchor);
@@ -2032,13 +2040,20 @@ pub async fn run_follower(
                         }
                     }
                 }
-                // upgrade tooling: tell the members what this node's enclave can settle (kind 5), so
-                // each leader can check that EVERY member is capable before it offers kind 5
+                // upgrade tooling: tell the members what this node's enclave can settle (kinds 5 and
+                // 6), so each leader can check that EVERY member is capable before it offers either
                 if Instant::now() >= caps_next {
                     if let Some(w) = prod.as_ref().and_then(|x| x.withdrawals.as_ref()) {
-                        let claim = w.lock().map(|pool| pool.own_claim(Instant::now())).unwrap_or(false);
+                        let (claim, claim6) = w
+                            .lock()
+                            .map(|pool| {
+                                let now = Instant::now();
+                                (pool.own_claim(now), pool.own_claim_kind6(now))
+                            })
+                            .unwrap_or((false, false));
                         caps_n = caps_n.wrapping_add(1);
                         p.net.publish(Outgoing::caps(claim, caps_n)).await;
+                        p.net.publish(Outgoing::caps_kind6(claim6, caps_n)).await;
                     }
                     caps_next = Instant::now() + crate::log_withdraw::CAPS_EVERY;
                 }
@@ -6327,6 +6342,79 @@ mod producer_loop_tests {
             assert!(Instant::now() < deadline, "{:?}", verified());
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
+    }
+
+    /// The kind-6 claim travels in its own message: the loop gossips it (false before its enclave
+    /// was read) and records the members' kind-6 claims apart from their kind-5 ones, so members that
+    /// only ever sent the kind-5 message (an orchestrator that predates kind 6) stay unverified for
+    /// kind 6 while verified for kind 5.
+    #[tokio::test]
+    async fn the_loop_gossips_its_kind6_claim_and_records_the_members_kind6_claims_apart() {
+        let r = rig(PF::default(), false, None);
+        r.withdrawals.lock().unwrap().set_members(r.peers.clone());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let caps6: Vec<bool> = r
+                .net
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .filter_map(|g| match g {
+                    crate::log_wire::LogGossip::CapsKind6 {
+                        wd_settle_kind6, ..
+                    } => Some(*wd_settle_kind6),
+                    _ => None,
+                })
+                .collect();
+            if !caps6.is_empty() {
+                assert_eq!(caps6, vec![false]);
+                break;
+            }
+            assert!(Instant::now() < deadline, "no kind-6 claim was gossiped");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let send = |author: PeerId, msg: crate::log_wire::Parsed| {
+            let tx = r._in.clone();
+            async move { tx.send(LogInbound { author, msg }).await.unwrap() }
+        };
+        let k5 = |c| crate::log_wire::Parsed::Caps { wd_settle_kind5: c };
+        let k6 = |c| crate::log_wire::Parsed::CapsKind6 { wd_settle_kind6: c };
+        // both members send only the kind-5 claim: verified for kind 5, not for kind 6
+        for m in r.peers.clone() {
+            send(m, k5(true)).await;
+        }
+        let v5 = || {
+            r.withdrawals
+                .lock()
+                .unwrap()
+                .members_verified(Instant::now())
+        };
+        let v6 = || {
+            r.withdrawals
+                .lock()
+                .unwrap()
+                .members_verified_kind6(Instant::now())
+        };
+        while v5().is_err() {
+            assert!(Instant::now() < deadline, "{:?}", v5());
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(v6().unwrap_err().contains("kind-6"), "{:?}", v6());
+        // a non-member's kind-6 claim is not taken
+        send(PeerId::random(), k6(true)).await;
+        send(r.peers[0], k6(true)).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(v6().unwrap_err().contains("has not reported"), "{:?}", v6());
+        send(r.peers[1], k6(true)).await;
+        while v6().is_err() {
+            assert!(Instant::now() < deadline, "{:?}", v6());
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            v5().is_ok(),
+            "the kind-6 claims leave the kind-5 ones alone"
+        );
     }
 
     #[tokio::test]

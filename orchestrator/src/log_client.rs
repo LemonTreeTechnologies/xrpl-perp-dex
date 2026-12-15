@@ -456,8 +456,18 @@ pub struct ApplyInput<'a> {
 /// `capabilities.wd_settle_kind5` of a `/version` answer: true only when present and `true` (a missing
 /// map, a missing key or any other value is false, so an older enclave reads as not capable).
 pub fn wd_settle_kind5_capability(v: &Value) -> bool {
+    capability(v, "wd_settle_kind5")
+}
+
+/// `capabilities.wd_settle_kind6` (R-f proven historically), read the same way: only a present
+/// `true` counts, so an enclave that predates kind 6 reads as not capable.
+pub fn wd_settle_kind6_capability(v: &Value) -> bool {
+    capability(v, "wd_settle_kind6")
+}
+
+fn capability(v: &Value, key: &str) -> bool {
     v.get("capabilities")
-        .and_then(|c| c.get("wd_settle_kind5"))
+        .and_then(|c| c.get(key))
         .and_then(Value::as_bool)
         == Some(true)
 }
@@ -1138,6 +1148,18 @@ impl LogClient {
         Ok(wd_settle_kind5_capability(&v))
     }
 
+    /// Both withdrawal-settle capabilities from one `/version` read: (kind 5, kind 6).
+    pub async fn wd_settle_caps(&self) -> Result<(bool, bool), LogError> {
+        let root = self.base_url.strip_suffix("/v1").unwrap_or(&self.base_url);
+        let v = self
+            .send(self.client.get(format!("{root}/version")))
+            .await?;
+        Ok((
+            wd_settle_kind5_capability(&v),
+            wd_settle_kind6_capability(&v),
+        ))
+    }
+
     /// The attested clock: (ledger seq, close time in seconds since the Ripple epoch); (0, 0) when unset.
     pub async fn attested_clock(&self) -> Result<(u64, u64), LogError> {
         let v = self.get("/perp/attested-clock/status").await?;
@@ -1203,6 +1225,29 @@ mod tests {
         ] {
             assert!(!cap(&v), "{v}");
         }
+    }
+
+    #[test]
+    fn the_kind6_capability_is_true_only_when_the_enclave_says_true() {
+        use serde_json::json;
+        let cap6 = super::wd_settle_kind6_capability;
+        assert!(cap6(
+            &json!({"capabilities":{"wd_settle_kind5":true,"wd_settle_kind6":true}})
+        ));
+        for v in [
+            // an enclave that settles kind 5 but predates kind 6
+            json!({"capabilities":{"wd_settle_kind5":true}}),
+            json!({"mrenclave":"ef"}),
+            json!({"capabilities":{"wd_settle_kind6":false}}),
+            json!({"capabilities":{"wd_settle_kind6":"true"}}),
+            json!({"capabilities":{"wd_settle_kind6":1}}),
+        ] {
+            assert!(!cap6(&v), "{v}");
+        }
+        // and kind 6 says nothing about kind 5
+        assert!(!super::wd_settle_kind5_capability(
+            &json!({"capabilities":{"wd_settle_kind6":true}})
+        ));
     }
 
     use super::*;

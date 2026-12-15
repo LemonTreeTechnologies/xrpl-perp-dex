@@ -131,6 +131,11 @@ impl Outgoing {
     pub fn caps(wd_settle_kind5: bool, n: u64) -> Self {
         Self(crate::log_wire::LogGossip::Caps { wd_settle_kind5, n })
     }
+    /// This node's kind-6 capability claim (upgrade tooling), numbered `n` by its sender. Its own
+    /// message type, so an orchestrator that predates kind 6 still reads the kind-5 claim.
+    pub fn caps_kind6(wd_settle_kind6: bool, n: u64) -> Self {
+        Self(crate::log_wire::LogGossip::CapsKind6 { wd_settle_kind6, n })
+    }
     /// An election message (10d-1b), numbered by its sender.
     pub fn election(m: &crate::log_election::Msg, n: u64) -> Self {
         Self(crate::log_wire::election(m, n))

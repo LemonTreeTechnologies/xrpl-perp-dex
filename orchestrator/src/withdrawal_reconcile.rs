@@ -1228,7 +1228,81 @@ pub fn consumed_settle_gated(
     }
 }
 
+/// How the row's own failed Payment (R-f) is proven this pass.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FailedLandingProof {
+    /// kind 5: the Payment's own ledger, with that ledger's buffered validations (XDEP)
+    Direct,
+    /// kind 6: a quorum over a recent anchor ledger, linked down to the Payment's ledger (XHWF, the
+    /// bundle kind 2 uses)
+    Historical,
+    /// neither applies yet: the row stays pending and the next pass tries again
+    Defer(String),
+}
+
+/// Kind 5 while the Payment's own ledger has buffered validations and the enclave has not refused
+/// it as below the pin; otherwise kind 6 when it is on cluster-wide (`kind6_blocker` is `None`),
+/// else a deferral that names why.
+pub fn failed_landing_proof(
+    have_validations: bool,
+    wants_historical: bool,
+    kind6_blocker: Option<&str>,
+    ledger_hash: &str,
+) -> FailedLandingProof {
+    if have_validations && !wants_historical {
+        return FailedLandingProof::Direct;
+    }
+    match kind6_blocker {
+        None => FailedLandingProof::Historical,
+        Some(why) => FailedLandingProof::Defer(format!(
+            "R-f: {} for ledger {ledger_hash}; R-f historical (kind 6) not enabled cluster-wide: {why}",
+            if wants_historical {
+                "the Payment's ledger is below the pin"
+            } else {
+                "no buffered validations"
+            }
+        )),
+    }
+}
+
+/// The XHWF bundle for the tx at `target_index` of `ledger`, anchored at the newest buffered ledger
+/// with a full quorum (kinds 2 and 6).
+async fn historical_blob(
+    http: &reqwest::Client,
+    url: &str,
+    buffer: &Arc<Mutex<ValidationBuffer>>,
+    rb_fetch: &SpvFetchConfig,
+    ledger: &Value,
+    target_index: usize,
+) -> std::result::Result<Vec<u8>, String> {
+    if !rb_fetch.prefer_getproofpath {
+        return Err("the historical proof needs a patched proof node \
+                    (PERP_WITHDRAWAL_RECONCILE_PROOF_URL)"
+            .into());
+    }
+    let (anchor_hash, anchor_validations) = {
+        let guard = buffer.lock().unwrap_or_else(|p| p.into_inner());
+        guard.newest_with(rb_fetch.quorum)
+    }
+    .ok_or("no recent ledger with a full quorum buffered yet")?;
+    let src = crate::withdrawal_historical::HistoricalSources {
+        history_url: url,
+        proof_url: &rb_fetch.http_url,
+    };
+    crate::withdrawal_historical::build_historical_proof(
+        http,
+        &src,
+        &anchor_hash,
+        &anchor_validations,
+        ledger,
+        target_index,
+    )
+    .await
+    .map_err(|e| format!("XHWF proof build failed: {e:#}"))
+}
+
 /// The proof of the tx that consumed S, as (kind, blob). `Err` = not buildable this pass.
+/// `kind6_blocker` is `None` when kind 6 is on cluster-wide (`SettlePool::kind6_blocker`).
 #[allow(clippy::too_many_arguments)]
 async fn consumed_slot_proof(
     entry: &PendingWithdrawal,
@@ -1239,6 +1313,7 @@ async fn consumed_slot_proof(
     rb_fetch: &SpvFetchConfig,
     wants_historical: bool,
     kind5: bool,
+    kind6_blocker: Option<String>,
 ) -> std::result::Result<(u8, Vec<u8>), String> {
     let (tx_hash, ledger_index) =
         find_validated_tx_at_sequence(http, url, &entry.escrow, entry.sequence)
@@ -1289,14 +1364,29 @@ async fn consumed_slot_proof(
     match settle {
         ConsumedSettle::Finalize => {}
         ConsumedSettle::FailedLanding => {
-            // the row's Payment was included and failed: the finalize transport, kind 5. There is
-            // no historical form, so it needs that ledger's own validations.
-            let validations = validations.ok_or(format!(
-                "R-f: no buffered validations for ledger {ledger_hash} (R-f has no historical form)"
-            ))?;
-            let proof = build_deposit_proof(&ledger, target_index, &validations)
-                .map_err(|e| format!("XDEP proof build failed: {e:#}"))?;
-            return Ok((crate::log_entry::WD_ROLLBACK_FAILED, proof.blob));
+            // the row's Payment was included and failed. With that ledger's own validations: the
+            // finalize transport, kind 5. Without them (an orchestrator restart emptied the buffer,
+            // or the ledger is below the pin): the historical transport, kind 6, when every member
+            // can settle it; until then the row stays pending and is tried again next pass.
+            match failed_landing_proof(
+                validations.is_some(),
+                wants_historical,
+                kind6_blocker.as_deref(),
+                &ledger_hash,
+            ) {
+                FailedLandingProof::Direct => {
+                    let validations = validations.unwrap_or_default();
+                    let proof = build_deposit_proof(&ledger, target_index, &validations)
+                        .map_err(|e| format!("XDEP proof build failed: {e:#}"))?;
+                    return Ok((crate::log_entry::WD_ROLLBACK_FAILED, proof.blob));
+                }
+                FailedLandingProof::Historical => {
+                    let blob =
+                        historical_blob(http, url, buffer, rb_fetch, &ledger, target_index).await?;
+                    return Ok((crate::log_entry::WD_ROLLBACK_FAILED_HISTORICAL, blob));
+                }
+                FailedLandingProof::Defer(why) => return Err(why),
+            }
         }
         ConsumedSettle::NoKind(why) => {
             tracing::error!(
@@ -1317,29 +1407,7 @@ async fn consumed_slot_proof(
         "no buffered validations for ledger {ledger_hash} yet"
     ))?;
     if kind == crate::log_entry::WD_FINALIZE_HISTORICAL {
-        if !rb_fetch.prefer_getproofpath {
-            return Err("the historical proof needs a patched proof node                         (PERP_WITHDRAWAL_RECONCILE_PROOF_URL)"
-                .into());
-        }
-        let (anchor_hash, anchor_validations) = {
-            let guard = buffer.lock().unwrap_or_else(|p| p.into_inner());
-            guard.newest_with(rb_fetch.quorum)
-        }
-        .ok_or("no recent ledger with a full quorum buffered yet")?;
-        let src = crate::withdrawal_historical::HistoricalSources {
-            history_url: url,
-            proof_url: &rb_fetch.http_url,
-        };
-        let blob = crate::withdrawal_historical::build_historical_proof(
-            http,
-            &src,
-            &anchor_hash,
-            &anchor_validations,
-            &ledger,
-            target_index,
-        )
-        .await
-        .map_err(|e| format!("XHWF proof build failed: {e:#}"))?;
+        let blob = historical_blob(http, url, buffer, rb_fetch, &ledger, target_index).await?;
         return Ok((kind, blob));
     }
     let validations = validations.unwrap_or_default();
@@ -1529,9 +1597,10 @@ pub async fn reconcile_sweep_log(
             }
             LogVerdict::Consumed => {
                 summary.landed += 1;
-                let (historical, kind5) = {
+                let (historical, kind5, kind6_blocker) = {
                     let p = pool.lock().unwrap_or_else(|e| e.into_inner());
-                    (p.wants_historical(s), p.kind5())
+                    let now = std::time::Instant::now();
+                    (p.wants_historical(s), p.kind5_at(now), p.kind6_blocker(now))
                 };
                 consumed_slot_proof(
                     &entry,
@@ -1542,6 +1611,7 @@ pub async fn reconcile_sweep_log(
                     &cfg.rb_fetch,
                     historical,
                     kind5,
+                    kind6_blocker,
                 )
                 .await
             }
@@ -2090,6 +2160,97 @@ mod tests {
                 NoKind(_)
             ));
         }
+    }
+
+    /// The R-f transport: kind 5 with the ledger's own validations; kind 6 when they are not
+    /// buffered (an orchestrator restart) or the enclave refused kind 5 as below the pin, if kind 6
+    /// is on cluster-wide; otherwise the row is deferred (stays pending) with the reason named.
+    #[test]
+    fn r_f_is_proven_historically_without_its_ledgers_validations_when_kind6_is_on() {
+        use FailedLandingProof::*;
+        let h = "AB";
+        for k6 in [
+            None,
+            Some("member x has not reported its kind-6 capability"),
+        ] {
+            assert_eq!(failed_landing_proof(true, false, k6, h), Direct, "{k6:?}");
+        }
+        // no buffered validations
+        assert_eq!(failed_landing_proof(false, false, None, h), Historical);
+        // below the pin (kind 5 refused -3077), validations or not
+        assert_eq!(failed_landing_proof(true, true, None, h), Historical);
+        assert_eq!(failed_landing_proof(false, true, None, h), Historical);
+        // kind 6 off: deferred, with the reason; never kind 5 on a ledger the enclave refused
+        let why = "member x has not reported its kind-6 capability";
+        for (have, hist, what) in [
+            (false, false, "no buffered validations"),
+            (true, true, "below the pin"),
+            (false, true, "below the pin"),
+        ] {
+            match failed_landing_proof(have, hist, Some(why), h) {
+                Defer(r) => {
+                    assert!(r.contains(what), "{r}");
+                    assert!(
+                        r.contains("R-f historical (kind 6) not enabled cluster-wide"),
+                        "{r}"
+                    );
+                    assert!(r.contains(why) && r.contains(h), "{r}");
+                }
+                other => panic!("{have} {hist}: {other:?}"),
+            }
+        }
+    }
+
+    /// The sweep's hand-off to the pool for an R-f without its ledger's validations: with kind 6 on
+    /// cluster-wide the kind-6 bundle is pooled and goes into a batch as a kind-6 entry; with it off
+    /// nothing is pooled, nothing backs off, and the row is offered again by the next pass.
+    #[test]
+    fn a_tec_row_without_validations_is_pooled_as_kind6_or_left_pending() {
+        use crate::log_entry::{WD_ROLLBACK_FAILED, WD_ROLLBACK_FAILED_HISTORICAL as K6};
+        use crate::log_withdraw::{SettleOffered, SettlePool};
+        let now = std::time::Instant::now();
+        let blob = vec![0x58, 0x48, 0x57, 0x46, 1];
+        let pool = |k6_members: bool| {
+            let mut p = SettlePool::new(true);
+            let m = [libp2p::PeerId::random(), libp2p::PeerId::random()];
+            p.set_members(m.to_vec());
+            p.set_enclave_kind5_at(true, now);
+            p.set_enclave_kind6_at(true, now);
+            for x in m {
+                p.record_member_caps(x, true, now);
+                p.record_member_caps_kind6(x, k6_members, now);
+            }
+            p
+        };
+        // on: the sweep's plan is the historical one, and the pool carries it as kind 6
+        let mut p = pool(true);
+        let blocker = p.kind6_blocker(now);
+        assert_eq!(
+            failed_landing_proof(false, p.wants_historical(9), blocker.as_deref(), "AB"),
+            FailedLandingProof::Historical
+        );
+        assert_eq!(p.offer(9, K6, blob.clone(), now), SettleOffered::New);
+        let b = p.for_batch(now, 16);
+        assert_eq!(
+            (b[0].sequence, b[0].kind, b[0].blob.clone()),
+            (9, K6, blob.clone())
+        );
+        // off (the members do not report kind 6): deferred, nothing pooled or backing off
+        let mut p = pool(false);
+        let blocker = p.kind6_blocker(now);
+        assert!(matches!(
+            failed_landing_proof(false, false, blocker.as_deref(), "AB"),
+            FailedLandingProof::Defer(_)
+        ));
+        assert!(p.for_batch(now, 16).is_empty());
+        assert!(!p.has_ready(now));
+        // kind 5 is still on; once the members report kind 6 the very next offer goes in
+        assert!(p.kind5());
+        assert_eq!(
+            p.offer(9, WD_ROLLBACK_FAILED, vec![1], now),
+            SettleOffered::New,
+            "not backing off"
+        );
     }
 
     #[test]

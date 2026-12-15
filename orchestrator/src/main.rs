@@ -1102,6 +1102,10 @@ struct RunArgs {
     /// enclave that predates R-f refuses kind 5 at add, and a member that predates it cannot apply a
     /// batch carrying one. Off, a tec-failed row is proposed as a finalize, as before R-f (the enclave
     /// refuses it; the row backs off and needs an operator).
+    /// The same flag also enables kind 6 (R-f proven historically, for a tec row whose own ledger has
+    /// no buffered validations or is below the pin), which is used only while kind 5 is on, this
+    /// node's enclave reports `wd_settle_kind6`, and every other member reports it too; otherwise
+    /// such a row stays pending.
     #[arg(long)]
     log_wd_kind5: bool,
 
@@ -3832,13 +3836,25 @@ async fn main() -> Result<()> {
                     let flag = cli.log_wd_kind5;
                     tokio::spawn(async move {
                         let mut first = true;
+                        let mut last6: Option<bool> = None;
                         loop {
-                            match client.wd_settle_kind5().await {
-                                Ok(cap) => {
+                            match client.wd_settle_caps().await {
+                                Ok((cap, cap6)) => {
                                     let changed = pool
                                         .lock()
-                                        .map(|mut p| p.set_enclave_kind5(cap))
+                                        .map(|mut p| {
+                                            p.set_enclave_kind6(cap6);
+                                            p.set_enclave_kind5(cap)
+                                        })
                                         .unwrap_or(false);
+                                    // kind 6 rides the kind-5 flag; its own line when the reading changes
+                                    if flag && cap && last6.replace(cap6) != Some(cap6) {
+                                        if cap6 {
+                                            info!("replicated log: this enclave reports wd_settle_kind6; kind 6 (R-f proven historically) is offered once kind 5 is on and every member reports kind 6 too");
+                                        } else {
+                                            warn!("replicated log: this enclave does not report capabilities.wd_settle_kind6; kind 6 (R-f proven historically) stays off and an R-f that needs the historical form stays pending");
+                                        }
+                                    }
                                     if changed || std::mem::take(&mut first) {
                                         let on = log_withdraw::kind5_enabled(flag, cap);
                                         if on {
@@ -3851,7 +3867,7 @@ async fn main() -> Result<()> {
                                     }
                                 }
                                 Err(e) => warn!(
-                                    "replicated log: cannot read the enclave's kind-5 capability (its last read ages out after {}s, then kind 5 is off): {e}",
+                                    "replicated log: cannot read the enclave's kind-5/6 capabilities (the last read ages out after {}s, then kinds 5 and 6 are off): {e}",
                                     log_withdraw::CAPS_MAX_AGE.as_secs()
                                 ),
                             }
