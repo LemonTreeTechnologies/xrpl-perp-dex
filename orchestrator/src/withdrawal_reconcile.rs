@@ -1600,7 +1600,7 @@ pub async fn reconcile_sweep_log(
                 let (historical, kind5, kind6_blocker) = {
                     let p = pool.lock().unwrap_or_else(|e| e.into_inner());
                     let now = std::time::Instant::now();
-                    (p.wants_historical(s), p.kind5_at(now), p.kind6_blocker(now))
+                    (p.wants_historical(s), p.kind5(), p.kind6_blocker(now))
                 };
                 consumed_slot_proof(
                     &entry,

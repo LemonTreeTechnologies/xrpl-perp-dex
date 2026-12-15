@@ -754,11 +754,6 @@ impl SettlePool {
         self.members_verified(now).err()
     }
 
-    /// Kind 6 is in use now ([`Self::kind6_at`]).
-    pub fn kind6(&self) -> bool {
-        self.kind6_at(Instant::now())
-    }
-
     /// Kind 6 (R-f proven historically) is in use: kind 5 is ([`Self::kind5_at`]: the flag, this
     /// node's kind-5 read, every member's kind-5 claim), AND this node's enclave reported kind 6
     /// within [`CAPS_MAX_AGE`], AND every other member claimed kind 6 within it
@@ -839,6 +834,7 @@ impl SettlePool {
     }
 
     /// Whether every other member is verified kind-6 capable at `now`.
+    #[cfg(test)]
     pub fn members_verified_kind6(&self, now: Instant) -> std::result::Result<(), String> {
         self.peers.all_capable_kind6(now)
     }
