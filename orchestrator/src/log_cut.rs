@@ -1248,6 +1248,26 @@ mod tests {
         assert_eq!(seqs, vec![1, 4, 5]);
         assert!(b[1].reason.contains("wd_settle_kind6"));
         assert!(b[2].reason.contains("no historical form"));
+        // the member's own split already blocks a kind-2 row without a usable staged NEW, and a
+        // kind-6 row with the flag off (the preflight's re-check is a second line, not the only one)
+        let (c, b) = member_split(&[row(3, K2)], &[], None, true);
+        assert!(c.is_empty() && b[0].reason.contains("no staged-enclave read"));
+        let own = StagedJson {
+            mrenclave: Some("0d".repeat(32)),
+            ..st.clone()
+        };
+        let (c, b) = member_split(&[row(3, K2)], &[], Some(&own), true);
+        assert!(c.is_empty() && b[0].reason.contains("own enclave"));
+        let k6 = StagedJson {
+            wd_settle_kind6: true,
+            ..st
+        };
+        assert_eq!(
+            member_split(&[row(4, K6)], &[], Some(&k6), true).0,
+            vec![row(4, K6)]
+        );
+        let (c, b) = member_split(&[row(4, K6)], &[], Some(&k6), false);
+        assert!(c.is_empty() && b[0].reason.contains("--log-wd-kind5"));
     }
 
     #[test]
