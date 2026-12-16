@@ -415,7 +415,7 @@ Downgrader редко стоит инженерных затрат, если т�
 - **Enclave (C/C++) — `77ph/xrpl-perp-dex-enclave`**
   Держит FROST key shares (примитив под Bitcoin-ветку) и пооператорский XRPL pool-ключ, которым и подписываются XRPL-транзакции, управляет per-user margin ledger (по плану в `plans/jiggly-mapping-starfish.md`), поддерживает vault state, запускает логику ликвидации и funding. Sealed state для shares + vault + margin.
 
-- **Orchestrator (Rust) — `LemonTreeTechnologies/xrpl-perp-dex`**
+- **Orchestrator (Rust) — `postcryptum-research/xrpl-perp-dex`**
   Работает на хосте вне энклейва. Владеет matching engine, user sessions, WebSocket + REST API, XRPL client (мониторит ledger close события, submit'ит подписанные tx, возвращённые из энклейва, relay'ит результаты обратно через ECALL). Не держит key material.
 
 - **Host OS (Ubuntu/Debian на Hetzner + Azure Confidential Computing)**

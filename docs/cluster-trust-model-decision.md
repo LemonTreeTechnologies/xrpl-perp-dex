@@ -109,7 +109,7 @@ Phoenix PM solves the same problem space with an **operator-signed roster**, per
 
 > Two sibling SGX cluster projects with shared C++ enclave lineage have, in response to similar but distinct re-audit findings, converged on **different cluster-trust models**:
 >
-> - **This project (LemonTreeTechnologies/xrpl-perp-dex):** DCAP-based peer cross-attestation. Trust root = Intel SGX + Intel Root CA. No operator key. Implementation referenced in `docs/cluster-trust-model-decision.md` (this file).
+> - **This project (postcryptum-research/xrpl-perp-dex):** DCAP-based peer cross-attestation. Trust root = Intel SGX + Intel Root CA. No operator key. Implementation referenced in `docs/cluster-trust-model-decision.md` (this file).
 > - **Phoenix PM (77ph/SGX_project):** operator-signed roster. Trust root = a long-lived operator ECDSA / ed25519 key. No DCAP cross-attestation. Implementation per their commit `17ecc37` and surrounding Batch B PRs.
 >
 > Both projects' code review trails show the chosen path was the audit-prescribed one for their respective findings. Neither team independently chose its model — each followed direct audit guidance.
