@@ -58,6 +58,6 @@ echo ""
 
 cecho "═══════════════════════════════════════════════"
 cecho "  ✓ Live, audited, open source"
-cecho "  github.com/LemonTreeTechnologies/xrpl-perp-dex"
+cecho "  github.com/postcryptum-research/xrpl-perp-dex"
 cecho "═══════════════════════════════════════════════"
 sleep 2

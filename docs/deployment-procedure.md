@@ -105,7 +105,7 @@ releases/1.4.2/signatures/alex.sig
 releases/1.4.2/signatures/tom.sig
 ```
 
-The release manifest + signatures live in a **dedicated public repository** (e.g. `LemonTreeTechnologies/xrpl-perp-dex-releases`). It is *separate* from the source repo so that release approval cannot be silently mixed with code commits, and so the release repo can have stricter branch protection (no force-push, signed commits required).
+The release manifest + signatures live in a **dedicated public repository** (e.g. `postcryptum-research/xrpl-perp-dex-releases`). It is *separate* from the source repo so that release approval cannot be silently mixed with code commits, and so the release repo can have stricter branch protection (no force-push, signed commits required).
 
 ### 3.4 Per-node deploy agent
 

@@ -415,7 +415,7 @@ From `project_fork_and_deploy.md` and the current codebase:
 - **Enclave (C/C++) — `77ph/xrpl-perp-dex-enclave`**
   Holds FROST key shares (Bitcoin-leg primitive) and the per-operator XRPL pool key that actually signs XRPL transactions, manages the per-user margin ledger (per the plan in `plans/jiggly-mapping-starfish.md`), maintains the vault state, runs the liquidation and funding logic. Sealed state for shares + vault + margin.
 
-- **Orchestrator (Rust) — `LemonTreeTechnologies/xrpl-perp-dex`**
+- **Orchestrator (Rust) — `postcryptum-research/xrpl-perp-dex`**
   Runs on the host outside the enclave. Owns the matching engine, user sessions, WebSocket + REST API, XRPL client (monitors ledger close events, submits signed txs returned from the enclave, relays results back via ECALL). Holds no key material.
 
 - **Host OS (Ubuntu/Debian on Hetzner + Azure Confidential Computing)**
